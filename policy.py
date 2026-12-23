@@ -1,15 +1,20 @@
 import torch
-import torch.nn.functional as F
+
 
 class Policy:
-    def __init__(self, encoder_model, policy_model):
+    """Lightweight inference wrapper around PolicyModel (and optional encoder model)."""
+
+    def __init__(self, policy_model, encoder_model=None, deterministic: bool = False):
         self.policy_model = policy_model
         self.encoder_model = encoder_model
-    
-    def __call__(self, obs):
-        obs = torch.tensor(obs, dtype=torch.float32)
-        encoded_state = self.encoder_model.encode(obs)
-        action_logits = self.policy_model(encoded_state)
-        action_probs = F.softmax(action_logits, dim=-1)
-        categorical_dist = torch.distributions.Categorical(probs=action_probs)
-        return int(categorical_dist.sample().detach())
+        self.deterministic = deterministic
+
+    def __call__(self, obs) -> int:
+        with torch.no_grad():
+            obs_tensor = torch.as_tensor(obs, dtype=torch.float32)
+            state = self.encoder_model.encode(obs_tensor) if self.encoder_model is not None else obs_tensor
+            action_logits = self.policy_model(state)
+            if self.deterministic:
+                return int(torch.argmax(action_logits, dim=-1).item())
+            categorical_dist = torch.distributions.Categorical(logits=action_logits)
+            return int(categorical_dist.sample().item())
