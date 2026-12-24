@@ -424,7 +424,7 @@ class StrategyCriticModel(nn.Module):
         return_transform: str = "symlog",
         return_mean: float = 0.0,
         return_std: float = 1.0,
-        num_value_heads: int = 4,
+        num_value_heads: int = 1,
         prior_scale: float = 0.25,
         bootstrap_prob: float = 0.75,
     ):

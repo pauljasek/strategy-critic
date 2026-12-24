@@ -457,7 +457,7 @@ def parse_args(argv=None):
     parser.add_argument("--critic-d-edge", type=int, default=8)
     parser.add_argument("--critic-num-layers", type=int, default=3)
     parser.add_argument("--critic-num-heads", type=int, default=4)
-    parser.add_argument("--critic-value-heads", type=int, default=4, help="Multi-head epistemic disagreement heads per critic")
+    parser.add_argument("--critic-value-heads", type=int, default=1, help="Multi-head epistemic disagreement heads per critic (set >1 to enable randomized-prior UCB/LCB)")
     parser.add_argument("--critic-prior-scale", type=float, default=0.25, help="Frozen randomized prior scale for OOD epistemic disagreement")
     parser.add_argument("--critic-bootstrap-prob", type=float, default=0.75, help="Per-head bootstrap mask probability")
     parser.add_argument("--critic-dropout", type=float, default=0.0)
@@ -1281,7 +1281,7 @@ def train(argv=None):
                     es, ee = exp_slice
                     use_rate = (step_reward_shift == 0.0) and (qd_novelty_weight < 0.80) and (ep_lengths is not None)
                     if use_rate:
-                        smooth_rate = returns_tensor / (ep_lengths + 100.0)
+                        smooth_rate = returns_tensor / (ep_lengths + 25.0)
                         exp_q_p = smooth_rate[es : es + n_exp_pairs]
                         exp_q_n = smooth_rate[es + n_exp_pairs : ee]
                         main_q_mean = float(smooth_rate[: 2 * n_main_pairs].mean().item())
@@ -1306,9 +1306,8 @@ def train(argv=None):
                         )
                         nov_scores = diversity_archive.functional_novelty(exp_sigs, k=5)
 
-                    # MAP-Elites stepping-stone emitter: periodically or on stall, re-seed theta_exp from a protected
-                    # high-excursion/high-rate MAP-Elites cell (excluding theta's own cell) to cross return valleys.
-                    if main_q_mean > 0.0 and qd_novelty_weight < 0.80 and exp_q_mean < 0.55 * main_q_mean:
+                    # MAP-Elites stepping-stone emitter: only re-seed theta_exp on genuine stall (never interrupt a climbing emitter!).
+                    if main_q_mean > 0.0 and qd_novelty_weight < 0.80 and exp_q_mean < 0.80 * main_q_mean:
                         exp_stall_iters += 1
                     else:
                         exp_stall_iters = 0
@@ -1317,7 +1316,7 @@ def train(argv=None):
                         (not args.no_map_elites)
                         and (qd_novelty_weight < 0.80)
                         and (len(map_archive) >= 2)
-                        and ((exp_stall_iters >= 8) or (post_iter % 15 == 0))
+                        and (exp_stall_iters >= 12)
                     )
                     if emit_from_map:
                         main_len = float(ep_lengths[: 2 * n_main_pairs].mean().item()) if ep_lengths is not None else 0.0

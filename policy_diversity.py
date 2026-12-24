@@ -353,7 +353,7 @@ class MAPElitesArchive:
                     "ret": r_val,
                     "ep_len": ep_l,
                     "excursion": exc,
-                    "rate": r_val / (ep_l + 100.0),
+                    "rate": r_val / (ep_l + 25.0),
                 }
                 updates += 1
         return updates
@@ -374,12 +374,12 @@ class MAPElitesArchive:
         scores = []
         for k in keys:
             c = self.cells[k]
-            s = float(k[1]) * 0.5 + (float(c["rate"]) if prefer_high_rate else 0.0)
+            s = float(k[1]) * 0.35 + (float(c["rate"]) * 2.0 if prefer_high_rate else 0.0)
             scores.append(s)
         arr = np.asarray(scores, dtype=np.float64)
         if np.std(arr) > 1e-6:
             z = (arr - arr.mean()) / (arr.std() + 1e-8)
-            logits = np.clip(z, -3.0, 3.0)
+            logits = np.clip(2.5 * z, -5.0, 5.0)
             probs = np.exp(logits - logits.max())
             probs /= probs.sum()
         else:
@@ -411,7 +411,7 @@ class MAPElitesArchive:
                 "ret": float(v["ret"]),
                 "ep_len": float(v["ep_len"]),
                 "excursion": float(v["excursion"]),
-                "rate": float(v.get("rate", float(v["ret"]) / (float(v["ep_len"]) + 100.0))),
+                "rate": float(v.get("rate", float(v["ret"]) / (float(v["ep_len"]) + 25.0))),
             }
 
 
