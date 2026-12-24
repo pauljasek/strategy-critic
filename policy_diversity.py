@@ -353,7 +353,7 @@ class MAPElitesArchive:
                     "ret": r_val,
                     "ep_len": ep_l,
                     "excursion": exc,
-                    "rate": r_val / (ep_l + 25.0),
+                    "rate": r_val / ((ep_l + 25.0) ** 0.7),
                 }
                 updates += 1
         return updates
@@ -411,7 +411,7 @@ class MAPElitesArchive:
                 "ret": float(v["ret"]),
                 "ep_len": float(v["ep_len"]),
                 "excursion": float(v["excursion"]),
-                "rate": float(v.get("rate", float(v["ret"]) / (float(v["ep_len"]) + 25.0))),
+                "rate": float(v["ret"]) / ((float(v["ep_len"]) + 25.0) ** 0.7),
             }
 
 

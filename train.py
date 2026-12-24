@@ -1281,7 +1281,7 @@ def train(argv=None):
                     es, ee = exp_slice
                     use_rate = (step_reward_shift == 0.0) and (qd_novelty_weight < 0.80) and (ep_lengths is not None)
                     if use_rate:
-                        smooth_rate = returns_tensor / (ep_lengths + 25.0)
+                        smooth_rate = returns_tensor / ((ep_lengths + 25.0) ** 0.7)
                         exp_q_p = smooth_rate[es : es + n_exp_pairs]
                         exp_q_n = smooth_rate[es + n_exp_pairs : ee]
                         main_q_mean = float(smooth_rate[: 2 * n_main_pairs].mean().item())
