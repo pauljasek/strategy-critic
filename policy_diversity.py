@@ -381,9 +381,10 @@ class MAPElitesArchive:
             j, d_min = self.nearest_index(bd)
             radius = self._adaptive_radius()
             if d_min <= radius:
-                # Local Voronoi niche competition on pure raw return R.
+                # Local Voronoi niche competition on pure raw return R (preserve emitter visits & curiosity).
                 if r_val > self.elites[j]["ret"]:
-                    entry["curiosity"] = min(5.0, float(self.elites[j]["curiosity"]) + 0.5)
+                    entry["visits"] = int(self.elites[j]["visits"])
+                    entry["curiosity"] = float(self.elites[j]["curiosity"])
                     self.elites[j] = entry
                     updates += 1
             elif len(self.elites) < self.max_elites:
@@ -403,7 +404,8 @@ class MAPElitesArchive:
                     self.elites[evict] = entry
                     updates += 1
                 elif r_val > self.elites[j]["ret"]:
-                    entry["curiosity"] = min(5.0, float(self.elites[j]["curiosity"]) + 0.5)
+                    entry["visits"] = int(self.elites[j]["visits"])
+                    entry["curiosity"] = float(self.elites[j]["curiosity"])
                     self.elites[j] = entry
                     updates += 1
         return updates
@@ -427,7 +429,7 @@ class MAPElitesArchive:
             bds = torch.stack([e["bd"] for e in self.elites], dim=0)
             if bds.shape[1] == exclude_bd.numel():
                 dists = torch.cdist(exclude_bd.unsqueeze(0), bds).squeeze(0)
-                excl_r = 1.5 * self._adaptive_radius()
+                excl_r = max(1.5 * self._adaptive_radius(), float(torch.quantile(dists, 0.25).item()))
                 far = [i for i in range(len(self.elites)) if float(dists[i].item()) > excl_r]
                 if far:
                     cand_indices = far
@@ -437,7 +439,7 @@ class MAPElitesArchive:
 
         weights = np.array(
             [
-                max(0.05, float(self.elites[i]["curiosity"]) / (1.0 + 0.5 * float(self.elites[i]["visits"])))
+                max(0.05, float(self.elites[i]["curiosity"]) / (1.0 + float(self.elites[i]["visits"])))
                 for i in cand_indices
             ],
             dtype=np.float64,
