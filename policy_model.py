@@ -236,3 +236,27 @@ class CNNPolicyModel(nn.Module):
 
     def num_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters())
+
+
+def compute_layerwise_param_scales(
+    policy: PolicyModel | CNNPolicyModel,
+    ref_fan_in: float = 32.0,
+    min_scale: float = 0.20,
+    max_scale: float = 1.50,
+    bias_scale: float = 0.50,
+) -> torch.Tensor:
+    """Compute a 1D per-parameter scale vector aligned with `policy.flatten_parameters()`.
+
+    Scales each Linear/Conv2d weight tensor by `clip(sqrt(ref_fan_in / fan_in), min_scale, max_scale)`
+    so perturbation pre-activation magnitudes stay O(1) across any input dimension, hidden width,
+    or conv kernel size without per-environment sigma/lr tuning. Exact permutation-equivariant.
+    """
+    chunks = []
+    for layer in policy.layers:
+        w_shape = layer.weight.shape
+        fan_in = float(math.prod(w_shape[1:]))
+        w_scale = max(float(min_scale), min(float(max_scale), math.sqrt(float(ref_fan_in) / max(fan_in, 1.0))))
+        chunks.append(torch.full((layer.weight.numel(),), w_scale, dtype=torch.float32))
+        chunks.append(torch.full((layer.bias.numel(),), float(bias_scale), dtype=torch.float32))
+    return torch.cat(chunks, dim=0)
+

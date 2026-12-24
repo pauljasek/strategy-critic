@@ -308,7 +308,6 @@ def rollout_worker_fn(args):
     ep_lens = []
     bdescs = []
     has_cfg = isinstance(payload, tuple) and len(payload) == 4
-    step_reward_shift = float(cfg.get("step_reward_shift", 0.0)) if has_cfg else 0.0
     collect_bdesc = bool(cfg.get("collect_behavior_desc", False)) if has_cfg else False
     collect_obs_stats = bool(cfg.get("collect_obs_stats", False)) if has_cfg else False
     b_obs_mean = cfg.get("obs_mean") if has_cfg else None
@@ -349,7 +348,7 @@ def rollout_worker_fn(args):
         while True:
             action = policy(obs) if policy is not None else env.action_space.sample()
             next_obs, reward, terminated, truncated, info = env.step(action)
-            total_return += float(reward) - step_reward_shift
+            total_return += float(reward)
             n_steps += 1
 
             if collect_obs_stats and is_vec_obs and (not (terminated or truncated)):
@@ -434,7 +433,6 @@ class RolloutManager:
         cnn_kwargs: dict | None = None,
         obs_mean: np.ndarray | None = None,
         obs_std: np.ndarray | None = None,
-        step_reward_shift: float = 0.0,
         collect_behavior_desc: bool = False,
         collect_obs_stats: bool = False,
     ) -> tuple[list[dict], list[float], list[list[float]]]:
@@ -454,7 +452,6 @@ class RolloutManager:
             "action_noise_std": action_noise_std,
             "obs_mean": obs_mean,
             "obs_std": obs_std,
-            "step_reward_shift": float(step_reward_shift),
             "collect_behavior_desc": bool(collect_behavior_desc),
             "collect_obs_stats": bool(collect_obs_stats),
         }

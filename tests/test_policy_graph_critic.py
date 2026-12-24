@@ -723,7 +723,17 @@ def test_true_full_state_resume_equivalence(tmp_path):
     for pid in s_full:
         assert torch.allclose(s_full[pid]["exp_avg"], s_split[pid]["exp_avg"], atol=1e-6)
         assert torch.allclose(s_full[pid]["exp_avg_sq"], s_split[pid]["exp_avg_sq"], atol=1e-6)
-    assert set(c_full["map_archive_state"]["cells"].keys()) == set(c_split["map_archive_state"]["cells"].keys())
+    e_full = c_full["map_archive_state"]["elites"]
+    e_split = c_split["map_archive_state"]["elites"]
+    assert len(e_full) == len(e_split)
+    for a, b in zip(e_full, e_split):
+        assert torch.allclose(a["params"], b["params"], atol=1e-6)
+        assert torch.allclose(a["bd"], b["bd"], atol=1e-6)
+        assert abs(a["ret"] - b["ret"]) < 1e-6
+        assert abs(a["curiosity"] - b["curiosity"]) < 1e-6
+    assert c_full["exp_stall_iters"] == c_split["exp_stall_iters"]
+    assert c_full["exp_parent_idx"] == c_split["exp_parent_idx"]
+    assert c_full["exp_improved_archive"] == c_split["exp_improved_archive"]
 
 
 def test_multihead_epistemic_disagreement_and_map_elites():
@@ -787,12 +797,13 @@ def test_multihead_epistemic_disagreement_and_map_elites():
         f"Expected OOD epistemic std > 1.5x ID std: ood={std_ood.mean():.3f} vs id={std_id.mean():.3f}"
     )
 
-    # 3. MAP-Elites protects high-excursion/high-rate stepping stones from stand-still elites.
-    ma = MAPElitesArchive()
+    # 3. Scale-free Voronoi MAP-Elites protects distinct niches on pure raw return R + Curiosity Score.
+    ma = MAPElitesArchive(max_elites=4)
     p_stand = torch.ones(1, 8)
     p_hop = torch.full((1, 8), 2.0)
-    sd_stand = np.array([[0.0, 0.0, 0.1, 0.1, 0.0, 0.0]], dtype=np.float32)  # tiny excursion
-    sd_hop = np.array([[-2.0, -2.0, 2.0, 2.0, 1.5, 1.0]], dtype=np.float32)  # large excursion
+    p_hop_better = torch.full((1, 8), 2.5)
+    sd_stand = np.array([[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+    sd_hop = np.array([[0.0, 1.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32)
     ma.add_batch(
         flat_params=torch.cat([p_stand, p_hop], dim=0),
         returns=torch.tensor([1100.0, 650.0]),
@@ -800,23 +811,52 @@ def test_multihead_epistemic_disagreement_and_map_elites():
         state_descs=np.concatenate([sd_stand, sd_hop], axis=0),
     )
     assert len(ma) == 2
-    stand_exc, _ = ma.compute_excursion(state_desc=sd_stand[0])
-    stand_key = ma.cell_key(1000.0, stand_exc, is_state_exc=True)
-    picked = ma.sample_stepping_stone(exclude_key=stand_key, prefer_high_rate=True)
-    assert picked is not None and torch.allclose(picked[1], p_hop[0])
+    # Local niche competition on pure raw return R replaces weaker elite in the same niche.
+    updated = ma.add_batch(
+        flat_params=p_hop_better,
+        returns=torch.tensor([720.0]),
+        ep_lengths=torch.tensor([210.0]),
+        state_descs=sd_hop,
+    )
+    assert updated == 1 and len(ma) == 2
+    stand_bd = ma.build_behavior_descriptor(1000.0, state_desc=sd_stand[0])
+    picked = ma.sample_stepping_stone(exclude_bd=stand_bd)
+    assert picked is not None and torch.allclose(picked[1], p_hop_better[0])
 
-    # Sign-safe smoothed_rate: positive returns penalize passive survival, negative returns never invert via large T.
-    assert MAPElitesArchive.smoothed_rate(650.0, 200.0) > MAPElitesArchive.smoothed_rate(1100.0, 1000.0)
-    assert MAPElitesArchive.smoothed_rate(-15.0, 2000.0) == -15.0
-    assert MAPElitesArchive.smoothed_rate(-70.0, 300.0) == -70.0
-    assert MAPElitesArchive.smoothed_rate(-70.0, 300.0) < MAPElitesArchive.smoothed_rate(-15.0, 2000.0)
-    assert MAPElitesArchive.smoothed_rate(-20.0, 300.0) > MAPElitesArchive.smoothed_rate(-25.0, 2000.0)
+    # Curiosity Score update (Cully & Demiris, 2018)
+    c_before = ma.elites[picked[0]]["curiosity"]
+    ma.record_emitter_outcome(picked[0], improved_archive=True)
+    assert ma.elites[picked[0]]["curiosity"] > c_before
+    c_after_pos = ma.elites[picked[0]]["curiosity"]
+    ma.record_emitter_outcome(picked[0], improved_archive=False)
+    assert ma.elites[picked[0]]["curiosity"] < c_after_pos
+
+    # Coverage expansion when full (max_elites=4)
+    extra_sds = np.array(
+        [
+            [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    ma.add_batch(
+        flat_params=torch.randn(3, 8),
+        returns=torch.tensor([300.0, 310.0, 320.0]),
+        ep_lengths=torch.tensor([100.0, 100.0, 100.0]),
+        state_descs=extra_sds,
+    )
+    assert len(ma) == 4
 
     # State dict round-trip
     ma2 = MAPElitesArchive()
     ma2.load_state_dict(ma.state_dict())
-    assert len(ma2) == 2
-    assert set(ma2.cells.keys()) == set(ma.cells.keys())
+    assert len(ma2) == len(ma)
+    for a, b in zip(ma.elites, ma2.elites):
+        assert torch.allclose(a["params"], b["params"])
+        assert torch.allclose(a["bd"], b["bd"])
+        assert abs(a["ret"] - b["ret"]) < 1e-6
+        assert abs(a["curiosity"] - b["curiosity"]) < 1e-6
 
 
 def test_online_obs_norm_stats_and_full_state_resume(tmp_path):
@@ -1016,6 +1056,61 @@ def test_ars_line_search_full_state_resume(tmp_path):
     c_res = torch.load(s2_dir / "latest_checkpoint.pt", map_location="cpu", weights_only=False)
     assert torch.allclose(c_full["theta"], c_res["theta"], atol=1e-6)
     assert torch.allclose(c_full["v_mom"], c_res["v_mom"], atol=1e-6)
+
+
+def test_layerwise_param_scales_and_universal_setup():
+    """Verify fan-in param scales are permutation-equivariant for MLP & CNN and ENV_PRESETS has zero algo overrides."""
+    import math
+    from policy_model import CNNPolicyModel, compute_layerwise_param_scales
+    from train import ENV_PRESETS, _ars_step
+
+    # 1. ENV_PRESETS must ONLY specify architecture and solve_return (no env-specific algorithm hyperparameters).
+    allowed_keys = {"hidden_dims", "solve_return", "policy_type", "conv_specs", "pool_grid"}
+    for env_id, cfg in ENV_PRESETS.items():
+        extra = set(cfg.keys()) - allowed_keys
+        assert not extra, f"ENV_PRESETS[{env_id!r}] has disallowed algorithm overrides: {extra}"
+
+    # 2. Exact MLP fan-in scaling values & hidden-neuron permutation equivariance.
+    mlp = PolicyModel(input_dim=348, hidden_dims=(128, 64), action_dim=17, activation="tanh")
+    scales = compute_layerwise_param_scales(mlp)
+    assert scales.shape == (mlp.num_parameters(),)
+    # Layer 0: fan_in=348 -> sqrt(32/348) ≈ 0.30324
+    w0_n = mlp.layers[0].weight.numel()
+    b0_n = mlp.layers[0].bias.numel()
+    assert torch.allclose(scales[:w0_n], torch.full((w0_n,), math.sqrt(32.0 / 348.0)), atol=1e-5)
+    assert torch.allclose(scales[w0_n : w0_n + b0_n], torch.full((b0_n,), 0.50), atol=1e-5)
+    # Permuting hidden layers leaves scales identical (every weight within a layer shares the same fan-in scale).
+    scale_model = PolicyModel(input_dim=348, hidden_dims=(128, 64), action_dim=17, activation="tanh")
+    scale_model.load_flat_parameters(scales)
+    p0 = torch.randperm(128)
+    p1 = torch.randperm(64)
+    scale_perm = permute_hidden_layer(permute_hidden_layer(scale_model, 0, p0), 1, p1).flatten_parameters().detach()
+    assert torch.allclose(scales, scale_perm, atol=1e-6)
+
+    # 3. CNNPolicyModel fan-in scaling values (Conv2d receptive field fan_in = C_in * kH * kW).
+    cnn = CNNPolicyModel(
+        in_channels=3,
+        conv_specs=((8, 5, 2, 2), (16, 3, 2, 1)),
+        pool_grid=(2, 2),
+        mlp_hidden_dims=(32,),
+        action_dim=3,
+    )
+    cnn_scales = compute_layerwise_param_scales(cnn)
+    assert cnn_scales.shape == (cnn.num_parameters(),)
+    # First conv layer: fan_in = 3 * 5 * 5 = 75 -> sqrt(32/75) ≈ 0.65320
+    cw0_n = cnn.layers[0].weight.numel()
+    assert torch.allclose(cnn_scales[:cw0_n], torch.full((cw0_n,), math.sqrt(32.0 / 75.0)), atol=1e-5)
+
+    # 4. _ars_step honors param_scale exactly.
+    theta0 = torch.zeros(4)
+    eps = torch.eye(4)[:3]
+    rp = torch.tensor([1.0, 2.0, 3.0])
+    rn = torch.tensor([0.0, 0.0, 0.0])
+    ps = torch.tensor([0.2, 0.5, 1.0, 1.5])
+    th_unscaled, _ = _ars_step(theta0, torch.zeros(4), eps, rp, rn, cur_lr=0.1, momentum=0.0, weight_decay=0.0, top_frac=1.0)
+    th_scaled, _ = _ars_step(theta0, torch.zeros(4), eps, rp, rn, cur_lr=0.1, momentum=0.0, weight_decay=0.0, top_frac=1.0, param_scale=ps)
+    assert torch.allclose(th_scaled, th_unscaled * ps, atol=1e-6)
+
 
 
 

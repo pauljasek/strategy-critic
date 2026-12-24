@@ -18,40 +18,37 @@ from policy_diversity import (
     select_diverse_policies_functional,
 )
 from policy_graph import PolicyGraphSpec
-from policy_model import CNNPolicyModel, PolicyModel
+from policy_model import CNNPolicyModel, PolicyModel, compute_layerwise_param_scales
 from replay_buffer import PolicyReplayBuffer
 from rollout_manager import RolloutManager, inspect_env
 from strategy_critic_model import StrategyCriticEnsemble
 from world_model import WorldModel
 
 
-# Standard RL benchmark policy sizes (matching CleanRL / SB3 PPO conventions)
+# Standard RL benchmark policy architectures & solve thresholds (universal algorithm hyperparameters everywhere)
 ENV_PRESETS: dict[str, dict] = {
-    "CartPole-v1": {"hidden_dims": [64, 64], "solve_return": 475.0, "deterministic": False, "sigma": 0.04, "lr": 0.03},
-    "Acrobot-v1": {"hidden_dims": [64, 64], "solve_return": -100.0, "deterministic": False, "sigma": 0.04, "lr": 0.03},
-    "Pendulum-v1": {"hidden_dims": [64, 64], "solve_return": -200.0, "deterministic": True, "sigma": 0.03, "lr": 0.025},
-    "MountainCarContinuous-v0": {"hidden_dims": [64, 64], "solve_return": 90.0, "deterministic": True, "sigma": 0.05, "lr": 0.03, "qd_explorer": True, "qd_novelty_weight": 0.90},
-    "LunarLander-v3": {"hidden_dims": [64, 64], "solve_return": 200.0, "deterministic": True, "sigma": 0.03, "lr": 0.025},
-    "LunarLanderContinuous-v3": {"hidden_dims": [64, 64], "solve_return": 200.0, "deterministic": True, "sigma": 0.03, "lr": 0.025},
-    "InvertedPendulum-v5": {"hidden_dims": [64, 64], "solve_return": 950.0, "deterministic": True, "sigma": 0.03, "lr": 0.025},
-    "InvertedDoublePendulum-v5": {"hidden_dims": [64, 64], "solve_return": 9000.0, "deterministic": True, "sigma": 0.03, "lr": 0.025},
-    "Reacher-v5": {"hidden_dims": [64, 64], "solve_return": -6.0, "deterministic": True, "sigma": 0.015, "lr": 0.012},
-    "Swimmer-v5": {"hidden_dims": [64, 64], "solve_return": 120.0, "deterministic": True, "sigma": 0.03, "lr": 0.025},
-    "Hopper-v5": {"hidden_dims": [64, 64], "solve_return": 2500.0, "deterministic": True, "sigma": 0.03, "lr": 0.025, "qd_explorer": True, "qd_novelty_weight": 0.15},
-    "Walker2d-v5": {"hidden_dims": [64, 64], "solve_return": 2500.0, "deterministic": True, "sigma": 0.03, "lr": 0.025, "qd_explorer": True, "qd_novelty_weight": 0.15},
-    "HalfCheetah-v5": {"hidden_dims": [128, 128], "solve_return": 3000.0, "deterministic": True, "sigma": 0.025, "lr": 0.02},
-    "BipedalWalker-v3": {"hidden_dims": [128, 128], "solve_return": 300.0, "deterministic": True, "sigma": 0.025, "lr": 0.02},
-    "BipedalWalkerHardcore-v3": {"hidden_dims": [128, 128], "solve_return": 300.0, "deterministic": True, "sigma": 0.03, "lr": 0.025, "qd_explorer": True, "qd_novelty_weight": 0.25},
-    "Humanoid-v5": {"hidden_dims": [128, 128], "solve_return": 5000.0, "deterministic": True, "sigma": 0.008, "lr": 0.008, "qd_explorer": True, "qd_novelty_weight": 0.15},
+    "CartPole-v1": {"hidden_dims": [64, 64], "solve_return": 475.0},
+    "Acrobot-v1": {"hidden_dims": [64, 64], "solve_return": -100.0},
+    "Pendulum-v1": {"hidden_dims": [64, 64], "solve_return": -200.0},
+    "MountainCarContinuous-v0": {"hidden_dims": [64, 64], "solve_return": 90.0},
+    "LunarLander-v3": {"hidden_dims": [64, 64], "solve_return": 200.0},
+    "LunarLanderContinuous-v3": {"hidden_dims": [64, 64], "solve_return": 200.0},
+    "InvertedPendulum-v5": {"hidden_dims": [64, 64], "solve_return": 950.0},
+    "InvertedDoublePendulum-v5": {"hidden_dims": [64, 64], "solve_return": 9000.0},
+    "Reacher-v5": {"hidden_dims": [64, 64], "solve_return": -6.0},
+    "Swimmer-v5": {"hidden_dims": [64, 64], "solve_return": 120.0},
+    "Hopper-v5": {"hidden_dims": [64, 64], "solve_return": 2500.0},
+    "Walker2d-v5": {"hidden_dims": [64, 64], "solve_return": 2500.0},
+    "HalfCheetah-v5": {"hidden_dims": [128, 128], "solve_return": 3000.0},
+    "BipedalWalker-v3": {"hidden_dims": [128, 128], "solve_return": 300.0},
+    "BipedalWalkerHardcore-v3": {"hidden_dims": [128, 128], "solve_return": 300.0},
+    "Humanoid-v5": {"hidden_dims": [128, 128], "solve_return": 5000.0},
     "CarRacing-v3": {
         "policy_type": "cnn",
         "conv_specs": [(16, 5, 2, 2), (32, 3, 2, 1), (32, 3, 2, 1)],
         "pool_grid": (2, 2),
         "hidden_dims": [64],
         "solve_return": 800.0,
-        "deterministic": True,
-        "sigma": 0.03,
-        "lr": 0.025,
     },
     "CarRacing-v3-Discrete": {
         "policy_type": "cnn",
@@ -59,9 +56,6 @@ ENV_PRESETS: dict[str, dict] = {
         "pool_grid": (2, 2),
         "hidden_dims": [64],
         "solve_return": 800.0,
-        "deterministic": True,
-        "sigma": 0.03,
-        "lr": 0.025,
     },
 }
 
@@ -431,9 +425,9 @@ def parse_args(argv=None):
     parser.add_argument("--episodes-per-policy", type=int, default=2, help="Rollout episodes averaged per policy")
     parser.add_argument("--num-rollout-workers", type=int, default=4, help="Parallel rollout worker processes")
     parser.add_argument("--no-shared-eval-seeds", action="store_true", help="Disable Common Random Numbers per iter")
-    parser.add_argument("--no-obs-norm", action="store_true", help="Disable warmup-frozen vector observation normalization")
-    parser.add_argument("--online-obs-norm", action="store_true", help="Update vector obs_mean/obs_std online via pooled running stats (Mania V2)")
-    parser.add_argument("--step-reward-shift", type=float, default=None, help="Training-only per-step survival bonus shift (e.g. 1.0 on Hopper/Walker2d; eval always uses exact raw return)")
+    parser.add_argument("--no-obs-norm", action="store_true", help="Disable vector observation normalization")
+    parser.add_argument("--frozen-obs-norm", action="store_true", help="Freeze vector obs_mean/obs_std after warmup probe instead of online updates")
+    parser.add_argument("--online-obs-norm", action="store_true", help="Enable online vector obs_mean/obs_std updates (default: on)")
     parser.add_argument("--action-temperature", type=float, default=1.0, help="Softmax temperature for discrete rollouts")
     parser.add_argument("--action-noise-std", type=float, default=0.0, help="Gaussian noise std for continuous rollouts")
     parser.add_argument("--seed", type=int, default=42)
@@ -476,7 +470,7 @@ def parse_args(argv=None):
     parser.add_argument("--critic-grad-clip", type=float, default=1.0)
     parser.add_argument("--buffer-size", type=int, default=8000)
 
-    # Confidence-gated direct GT critic leaps + principled policy diversity + hybrid-shaped ARS
+    # Confidence-gated direct GT critic leaps + principled policy diversity + scale-free ARS
     parser.add_argument("--gt-leap-every", type=int, default=4, help="Propose multi-scale direct GT leaps every K iters")
     parser.add_argument("--gt-gate-r", type=float, default=0.15, help="Min rolling OOS r required to trigger GT leaps")
     parser.add_argument("--num-policy-update-iters", type=int, default=15)
@@ -486,12 +480,13 @@ def parse_args(argv=None):
     parser.add_argument("--policy-grad-clip", type=float, default=1.0)
     parser.add_argument("--no-diverse-warmup", action="store_true", help="Disable functional action-space k-center warmup")
     parser.add_argument("--diversity-weight", type=float, default=0.35, help="Hypersphere embedding repulsion weight on exploration probes")
-    parser.add_argument("--qd-explorer", action="store_true", help="Enable secondary Quality-Diversity explorer anchor repelled from visited archive")
-    parser.add_argument("--no-qd-explorer", action="store_true", help="Disable preset Quality-Diversity explorer anchor")
-    parser.add_argument("--no-map-elites", action="store_true", help="Disable MAP-Elites stepping-stone archive and PGA-ME emitters")
-    parser.add_argument("--qd-novelty-weight", type=float, default=None, help="Novelty rank weight for QD explorer anchor")
-    parser.add_argument("--ars-sigma", type=float, default=None, help="Per-weight exploration std for unbiased ARS pairs")
-    parser.add_argument("--ars-lr", type=float, default=None, help="Momentum-SGD step size for unbiased ARS update")
+    parser.add_argument("--qd-explorer", action="store_true", help="Enable secondary Quality-Diversity explorer anchor (default: on)")
+    parser.add_argument("--no-qd-explorer", action="store_true", help="Disable secondary Quality-Diversity explorer anchor")
+    parser.add_argument("--no-map-elites", action="store_true", help="Disable Voronoi MAP-Elites stepping-stone archive and PGA-ME emitters")
+    parser.add_argument("--qd-novelty-weight", type=float, default=None, help="Override adaptive novelty rank weight for QD explorer anchor (default: auto)")
+    parser.add_argument("--ars-sigma", type=float, default=0.035, help="Universal base exploration std (auto-scaled per layer by fan-in)")
+    parser.add_argument("--ars-lr", type=float, default=0.030, help="Universal base momentum-SGD step size (auto-scaled per layer by fan-in)")
+    parser.add_argument("--no-layerwise-scale", action="store_true", help="Disable layer-wise fan-in scaling of ARS sigma/lr")
     parser.add_argument("--ars-momentum", type=float, default=0.5)
     parser.add_argument("--ars-weight-decay", type=float, default=1e-4)
     parser.add_argument("--ars-top-frac", type=float, default=0.5)
@@ -535,6 +530,7 @@ def _ars_step(
     extra_scores_p: torch.Tensor | None = None,
     extra_scores_n: torch.Tensor | None = None,
     extra_weight: float = 0.0,
+    param_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     n_p = eps.shape[0]
     b = max(2, int(round(n_p * top_frac)))
@@ -586,7 +582,8 @@ def _ars_step(
         w = (rp[idx] - rn[idx]) / (r_std * idx.numel())
     g = (w.unsqueeze(-1) * eps[idx]).sum(dim=0)
     v_new = momentum * v_mom + g
-    theta_new = theta * (1.0 - weight_decay) + cur_lr * v_new
+    step_vec = v_new if param_scale is None else (v_new * param_scale)
+    theta_new = theta * (1.0 - weight_decay) + cur_lr * step_vec
     return theta_new, v_new
 
 
@@ -600,30 +597,23 @@ def train(argv=None):
 
     hidden_dims = tuple(args.hidden_dims if args.hidden_dims is not None else preset.get("hidden_dims", [64, 64]))
     solve_return = float(args.solve_return if args.solve_return is not None else preset.get("solve_return", 1e9))
-    ars_sigma = float(args.ars_sigma if args.ars_sigma is not None else preset.get("sigma", 0.03))
-    ars_lr = float(args.ars_lr if args.ars_lr is not None else preset.get("lr", 0.025))
-    step_reward_shift = float(
-        args.step_reward_shift if args.step_reward_shift is not None else preset.get("step_reward_shift", 0.0)
-    )
-    use_qd_explorer = bool(args.qd_explorer or ((not args.no_qd_explorer) and preset.get("qd_explorer", False)))
-    qd_novelty_weight = float(
-        args.qd_novelty_weight if args.qd_novelty_weight is not None else preset.get("qd_novelty_weight", 0.55)
-    )
-    if args.deterministic_rollouts:
-        deterministic = True
-    elif args.stochastic_rollouts:
+    ars_sigma = float(args.ars_sigma)
+    ars_lr = float(args.ars_lr)
+    use_qd_explorer = not bool(args.no_qd_explorer)
+    if args.stochastic_rollouts:
         deterministic = False
     else:
-        deterministic = bool(preset.get("deterministic", env_info["action_type"] == "continuous"))
+        deterministic = True
 
     obs_dim = env_info["obs_dim"]
     action_dim = env_info["action_dim"]
     is_cnn = (env_info.get("obs_type") == "image") or (preset.get("policy_type") == "cnn")
+    nov_str = "auto" if args.qd_novelty_weight is None else f"{args.qd_novelty_weight:.2f}"
     print(
         f"Device: {device} | Env: {args.env_id} (obs={env_info['obs_type']}:{obs_dim}, "
         f"{env_info['action_type']}({action_dim})) | det={deterministic} | solve>={solve_return:.1f} "
-        f"| sigma={ars_sigma} lr={ars_lr} shift={step_reward_shift} shaping={args.ars_shaping} "
-        f"div_w={args.diversity_weight} qd={use_qd_explorer}({qd_novelty_weight:.2f}) | Workers: {args.num_rollout_workers}",
+        f"| sigma={ars_sigma} lr={ars_lr} lw_scale={not args.no_layerwise_scale} shaping={args.ars_shaping} "
+        f"div_w={args.diversity_weight} qd={use_qd_explorer}({nov_str}) | Workers: {args.num_rollout_workers}",
         flush=True,
     )
 
@@ -717,13 +707,21 @@ def train(argv=None):
     map_archive = MAPElitesArchive()
     guided_subspace = GuidedESSubspace(max_k=args.guided_es_k)
 
-    # Persistent policy vector theta (exploiter) + optional secondary Quality-Diversity explorer anchor.
+    # Persistent policy vector theta (exploiter) + secondary Quality-Diversity explorer anchor.
     theta = template_policy.flatten_parameters().detach().clone()
+    param_scale = (
+        torch.ones_like(theta)
+        if args.no_layerwise_scale
+        else compute_layerwise_param_scales(template_policy)
+    )
     v_mom = torch.zeros_like(theta)
     theta_exp = theta.clone()
     v_mom_exp = torch.zeros_like(theta)
     qd_promotions = 0
+    exp_best_ret = -float("inf")
     exp_stall_iters = 0
+    exp_parent_idx = -1
+    exp_improved_archive = False
     best_return = -float("inf")
     best_eval_return = -float("inf")
     best_eval_params: torch.Tensor | None = None
@@ -761,7 +759,11 @@ def train(argv=None):
         if ckpt.get("v_mom_exp") is not None:
             v_mom_exp = ckpt["v_mom_exp"].detach().cpu().float().clone()
         qd_promotions = int(ckpt.get("qd_promotions", 0))
+        if ckpt.get("exp_best_ret") is not None:
+            exp_best_ret = float(ckpt["exp_best_ret"])
         exp_stall_iters = int(ckpt.get("exp_stall_iters", 0))
+        exp_parent_idx = int(ckpt.get("exp_parent_idx", -1))
+        exp_improved_archive = bool(ckpt.get("exp_improved_archive", False))
         if ckpt.get("best_return") is not None:
             best_return = float(ckpt["best_return"])
         if ckpt.get("best_eval_return") is not None:
@@ -852,7 +854,7 @@ def train(argv=None):
         if torch.cuda.is_available() and "cuda" in states:
             torch.cuda.set_rng_state_all(states["cuda"])
 
-    use_online_obs_norm = bool(args.online_obs_norm) and (not args.no_obs_norm) and (not is_cnn) and (world_model is None)
+    use_online_obs_norm = (not args.frozen_obs_norm) and (not args.no_obs_norm) and (not is_cnn) and (world_model is None)
 
     with RolloutManager(num_rollout_workers=args.num_rollout_workers, env_id=args.env_id) as rollout_manager:
         obs_mean = resumed_obs_mean
@@ -920,7 +922,10 @@ def train(argv=None):
                 "theta_exp": theta_exp.detach().cpu().clone(),
                 "v_mom_exp": v_mom_exp.detach().cpu().clone(),
                 "qd_promotions": qd_promotions,
-                "exp_stall_iters": exp_stall_iters,
+                "exp_best_ret": float(exp_best_ret),
+                "exp_stall_iters": int(exp_stall_iters),
+                "exp_parent_idx": int(exp_parent_idx),
+                "exp_improved_archive": bool(exp_improved_archive),
                 "best_policy_params": (best_eval_params if best_eval_params is not None else theta).detach().cpu().clone(),
                 "best_eval_return": best_eval_return,
                 "best_return": best_return,
@@ -959,7 +964,10 @@ def train(argv=None):
 
             # 1. Build candidate batch
             n_pairs = args.num_pairs
-            n_exp_pairs = max(4, n_pairs // 3) if (use_qd_explorer and not is_warmup and ref_obs.shape[0] > 0) else 0
+            if use_qd_explorer and (not is_warmup) and ref_obs.shape[0] > 0 and n_pairs >= 4:
+                n_exp_pairs = max(4, n_pairs // 4) if n_pairs >= 12 else 2
+            else:
+                n_exp_pairs = 0
             n_main_pairs = n_pairs - n_exp_pairs
             eps_main = None
             eps_exp = None
@@ -1014,17 +1022,17 @@ def train(argv=None):
                     )
                 else:
                     eps_main = torch.randn(n_main_pairs, graph_spec.total_params)
-                pos = theta.unsqueeze(0) + cur_sigma * eps_main
-                neg = theta.unsqueeze(0) - cur_sigma * eps_main
+                pos = theta.unsqueeze(0) + cur_sigma * (eps_main * param_scale.unsqueeze(0))
+                neg = theta.unsqueeze(0) - cur_sigma * (eps_main * param_scale.unsqueeze(0))
                 parts.append(pos)
                 parts.append(neg)
                 cursor = 2 * n_main_pairs
 
-                # (a2) Optional Quality-Diversity explorer pairs around theta_exp
+                # (a2) Quality-Diversity explorer pairs around theta_exp
                 if n_exp_pairs > 0:
                     eps_exp = torch.randn(n_exp_pairs, graph_spec.total_params)
-                    exp_pos = theta_exp.unsqueeze(0) + (cur_sigma * 1.25) * eps_exp
-                    exp_neg = theta_exp.unsqueeze(0) - (cur_sigma * 1.25) * eps_exp
+                    exp_pos = theta_exp.unsqueeze(0) + (cur_sigma * 1.25) * (eps_exp * param_scale.unsqueeze(0))
+                    exp_neg = theta_exp.unsqueeze(0) - (cur_sigma * 1.25) * (eps_exp * param_scale.unsqueeze(0))
                     exp_slice = (cursor, cursor + 2 * n_exp_pairs)
                     parts.append(exp_pos)
                     parts.append(exp_neg)
@@ -1047,9 +1055,9 @@ def train(argv=None):
                         policy_cls=policy_cls,
                     )
                     f_radii = 0.40 * f_inits.norm(dim=-1).clamp(min=1.0)
-                    # PGA-ME: seed one epistemic-UCB GT probe from a protected MAP-Elites stepping-stone cell.
+                    # PGA-ME: seed one epistemic-UCB GT probe from a protected Voronoi MAP-Elites stepping-stone niche.
                     if (not args.no_map_elites) and len(map_archive) >= 2:
-                        ss_pick = map_archive.sample_stepping_stone(prefer_high_rate=(step_reward_shift == 0.0))
+                        ss_pick = map_archive.sample_stepping_stone()
                         if ss_pick is not None:
                             f_inits[0] = ss_pick[1]
                             f_radii[0] = 0.25 * f_inits[0].norm().clamp(min=1.0)
@@ -1121,7 +1129,6 @@ def train(argv=None):
                     cnn_kwargs=cnn_kwargs,
                     obs_mean=obs_mean,
                     obs_std=obs_std,
-                    step_reward_shift=step_reward_shift,
                     collect_behavior_desc=collect_bdesc,
                     collect_obs_stats=use_online_obs_norm,
                 )
@@ -1292,7 +1299,6 @@ def train(argv=None):
                                     cnn_kwargs=cnn_kwargs,
                                     obs_mean=obs_mean,
                                     obs_std=obs_std,
-                                    step_reward_shift=step_reward_shift,
                                 )
                                 confirmed = ver_rets[0] > ver_rets[1] + margin
                             if confirmed:
@@ -1313,6 +1319,7 @@ def train(argv=None):
                         weight_decay=args.ars_weight_decay,
                         top_frac=args.ars_top_frac,
                         shaping=args.ars_shaping,
+                        param_scale=param_scale,
                     )
                     if args.ars_line_search and encoder_cpu is None:
                         theta_small, v_small = _ars_step(
@@ -1326,6 +1333,7 @@ def train(argv=None):
                             weight_decay=args.ars_weight_decay,
                             top_frac=args.ars_top_frac,
                             shaping=args.ars_shaping,
+                            param_scale=param_scale,
                         )
                         best_pert_idx = int(torch.argmax(returns_tensor[: 2 * n_main_pairs]).item())
                         best_pert = candidate_params[best_pert_idx].clone()
@@ -1348,7 +1356,6 @@ def train(argv=None):
                             cnn_kwargs=cnn_kwargs,
                             obs_mean=obs_mean,
                             obs_std=obs_std,
-                            step_reward_shift=step_reward_shift,
                         )
                         replay_buffer.add_batch(
                             ls_cands[1:3],
@@ -1391,25 +1398,23 @@ def train(argv=None):
                         bdescs[: 2 * n_main_pairs].mean(axis=0), force=(post_iter % 8 == 0)
                     )
 
-                # Update secondary Quality-Diversity explorer anchor (smoothed reward rate + rollout state-trajectory novelty).
+                # Update secondary Quality-Diversity explorer anchor (pure raw return R + adaptive novelty + Voronoi Curiosity Emitter).
                 if n_exp_pairs > 0 and eps_exp is not None:
                     es, ee = exp_slice
-                    use_rate = (step_reward_shift == 0.0) and (qd_novelty_weight < 0.80) and (ep_lengths is not None)
-                    if use_rate:
-                        smooth_rate = torch.where(
-                            returns_tensor > 0.0,
-                            returns_tensor / ((ep_lengths + 25.0) ** 0.7),
-                            returns_tensor,
-                        )
-                        exp_q_p = smooth_rate[es : es + n_exp_pairs]
-                        exp_q_n = smooth_rate[es + n_exp_pairs : ee]
-                        main_q_mean = float(smooth_rate[: 2 * n_main_pairs].mean().item())
-                        exp_q_mean = float(smooth_rate[es:ee].mean().item())
+                    r_exp = returns_tensor[es:ee]
+                    exp_q_p = returns_tensor[es : es + n_exp_pairs]
+                    exp_q_n = returns_tensor[es + n_exp_pairs : ee]
+                    if args.qd_novelty_weight is not None:
+                        eff_nov_w = float(args.qd_novelty_weight)
                     else:
-                        exp_q_p = returns_tensor[es : es + n_exp_pairs]
-                        exp_q_n = returns_tensor[es + n_exp_pairs : ee]
-                        main_q_mean = float(returns_tensor[: 2 * n_main_pairs].mean().item())
-                        exp_q_mean = float(returns_tensor[es:ee].mean().item())
+                        r_exp_std = float(r_exp.std(unbiased=False).item())
+                        r_exp_span = float((r_exp.max() - r_exp.min()).item())
+                        r_exp_max = float(r_exp.max().item())
+                        if r_exp_std < 0.25 or (r_exp_max <= 0.0 and r_exp_span < 5.0):
+                            eff_nov_w = 0.85
+                        else:
+                            eff_nov_w = 0.18
+
                     if bdescs is not None and len(diversity_archive.state_descs) > 0:
                         nov_scores = diversity_archive.state_novelty(bdescs[es:ee], k=5)
                         diversity_archive.add_state_desc(bdescs[es + int(torch.argmax(nov_scores).item())])
@@ -1425,37 +1430,48 @@ def train(argv=None):
                         )
                         nov_scores = diversity_archive.functional_novelty(exp_sigs, k=5)
 
-                    # MAP-Elites stepping-stone emitter: only re-seed theta_exp on genuine stall (never interrupt a climbing emitter!).
-                    stall_thresh = main_q_mean - max(0.5, 0.20 * abs(main_q_mean))
-                    if qd_novelty_weight < 0.80 and exp_q_mean < stall_thresh:
-                        exp_stall_iters += 1
-                    else:
+                    # Self-stall detection: let stepping-stone emitters climb uninterrupted as long as they beat their own best raw return.
+                    best_exp_rel = int(torch.argmax(r_exp).item())
+                    best_exp_ret = float(r_exp[best_exp_rel].item())
+                    if not math.isfinite(exp_best_ret):
+                        exp_best_ret = best_exp_ret
                         exp_stall_iters = 0
+                    elif best_exp_ret > exp_best_ret + max(0.5, 0.01 * abs(exp_best_ret)):
+                        exp_best_ret = best_exp_ret
+                        exp_stall_iters = 0
+                        exp_improved_archive = True
+                    else:
+                        exp_stall_iters += 1
 
                     emit_from_map = (
                         (not args.no_map_elites)
-                        and (qd_novelty_weight < 0.80)
+                        and (eff_nov_w < 0.80)
                         and (len(map_archive) >= 2)
                         and (exp_stall_iters >= 12)
                     )
                     if emit_from_map:
+                        map_archive.record_emitter_outcome(exp_parent_idx, exp_improved_archive)
                         main_len = float(ep_lengths[: 2 * n_main_pairs].mean().item()) if ep_lengths is not None else 0.0
                         main_sd = None if bdescs is None else bdescs[: 2 * n_main_pairs].mean(axis=0)
-                        m_exc, m_is_s = map_archive.compute_excursion(state_desc=main_sd)
-                        main_key = map_archive.cell_key(main_len, m_exc, is_state_exc=m_is_s)
-                        ss_pick = map_archive.sample_stepping_stone(
-                            exclude_key=main_key, prefer_high_rate=(step_reward_shift == 0.0)
-                        )
+                        main_bd = map_archive.build_behavior_descriptor(main_len, state_desc=main_sd)
+                        ss_pick = map_archive.sample_stepping_stone(exclude_bd=main_bd)
                         if ss_pick is not None:
-                            theta_exp = ss_pick[1] + (cur_sigma * 1.5) * torch.randn_like(theta)
+                            exp_parent_idx = int(ss_pick[0])
+                            theta_exp = ss_pick[1] + (cur_sigma * 1.5) * param_scale * torch.randn_like(theta)
                         else:
-                            theta_exp = theta.clone() + (cur_sigma * 2.0) * torch.randn_like(theta)
+                            exp_parent_idx = -1
+                            theta_exp = theta.clone() + (cur_sigma * 2.0) * param_scale * torch.randn_like(theta)
                         v_mom_exp.zero_()
+                        exp_best_ret = -float("inf")
                         exp_stall_iters = 0
-                    elif exp_stall_iters >= 10:
-                        theta_exp = theta.clone() + (cur_sigma * 2.0) * torch.randn_like(theta)
+                        exp_improved_archive = False
+                    elif (eff_nov_w < 0.80) and (exp_stall_iters >= 12):
+                        exp_parent_idx = -1
+                        theta_exp = theta.clone() + (cur_sigma * 2.0) * param_scale * torch.randn_like(theta)
                         v_mom_exp.zero_()
+                        exp_best_ret = -float("inf")
                         exp_stall_iters = 0
+                        exp_improved_archive = False
                     else:
                         theta_exp, v_mom_exp = _ars_step(
                             theta=theta_exp,
@@ -1470,12 +1486,11 @@ def train(argv=None):
                             shaping="rank",
                             extra_scores_p=nov_scores[:n_exp_pairs],
                             extra_scores_n=nov_scores[n_exp_pairs:],
-                            extra_weight=qd_novelty_weight,
+                            extra_weight=eff_nov_w,
+                            param_scale=param_scale,
                         )
 
                     # Promote QD explorer if it discovers a strictly stronger basin than exploiter theta!
-                    best_exp_rel = int(torch.argmax(returns_tensor[es:ee]).item())
-                    best_exp_ret = float(returns_tensor[es + best_exp_rel].item())
                     main_max_ret = float(returns_tensor[: 2 * n_main_pairs].max().item())
                     if best_exp_ret > main_max_ret + max(5.0, 0.05 * abs(main_max_ret)) and encoder_cpu is None:
                         cand_exp = candidate_params[es + best_exp_rel].clone()
@@ -1496,10 +1511,10 @@ def train(argv=None):
                             cnn_kwargs=cnn_kwargs,
                             obs_mean=obs_mean,
                             obs_std=obs_std,
-                            step_reward_shift=step_reward_shift,
                         )
                         if ver_rets[0] > ver_rets[1] + max(5.0, 0.03 * abs(ver_rets[1])):
-                            # Archive old theta basin, promote explorer, and branch a fresh novel explorer!
+                            # Archive old theta basin, reward curiosity score, promote explorer, and branch a fresh novel explorer!
+                            map_archive.record_emitter_outcome(exp_parent_idx, True)
                             old_sig = compute_action_signatures(
                                 theta, ref_obs, policy_cls, policy_kwargs, env_info["action_type"], obs_mean, obs_std
                             )[0]
@@ -1518,6 +1533,10 @@ def train(argv=None):
                             fp_nov = diversity_archive.functional_novelty(fp_sigs, k=5)
                             theta_exp = fresh_pool[int(torch.argmax(fp_nov).item())].clone()
                             v_mom_exp.zero_()
+                            exp_best_ret = -float("inf")
+                            exp_stall_iters = 0
+                            exp_parent_idx = -1
+                            exp_improved_archive = False
 
             # 7. Concise logging (every warmup iter, every 5 post-warmup iters, on GT leap, or eval iter).
             should_eval = (not is_warmup) and (
@@ -1572,8 +1591,7 @@ def train(argv=None):
                     f"mean={eval_mean:.2f} std={eval_std:.2f}",
                     flush=True,
                 )
-                if step_reward_shift == 0.0:
-                    replay_buffer.add_batch(theta.unsqueeze(0), torch.tensor([eval_mean], dtype=torch.float32))
+                replay_buffer.add_batch(theta.unsqueeze(0), torch.tensor([eval_mean], dtype=torch.float32))
                 if eval_mean > best_eval_return:
                     best_eval_return = eval_mean
                     best_eval_params = theta.clone()

@@ -275,64 +275,69 @@ class PolicyDiversityArchive:
 
 
 class MAPElitesArchive:
-    """Universal 5x5 MAP-Elites stepping-stone archive indexed by (episode_duration, behavioral_excursion).
+    """Scale-free Unstructured / Voronoi MAP-Elites archive (AURORA / CVT-style, pure raw return R).
 
-    Protects high-excursion / high-rate stepping stones across return valleys (e.g., short fast hopping
-    policies vs. full-horizon stand-still policies) with zero environment-specific assumptions.
+    Maintains up to `max_elites` behaviorally diverse elites directly in normalized behavioral space
+    (state-trajectory descriptor or action signature + log episode duration) with:
+      - Zero hardcoded duration/excursion bin edges (automatically adapts to any env scale/horizon).
+      - Pure raw return R local competition (zero tuned reward-rate exponents).
+      - Standard Curiosity-weighted parent sampling (Cully & Demiris, 2018) so under-explored
+        stepping-stone niches are sampled fairly without hand-tuned heuristics.
     """
 
-    LEN_EDGES: tuple[float, ...] = (35.0, 100.0, 260.0, 600.0)
-    EXCURSION_EDGES_STATE: tuple[float, ...] = (0.8, 1.6, 2.6, 4.0)
-    EXCURSION_EDGES_ACTION: tuple[float, ...] = (0.15, 0.30, 0.50, 0.70)
-
-    def __init__(self):
-        # Maps (len_bin, exc_bin) -> dict(params, ret, ep_len, excursion, rate)
-        self.cells: dict[tuple[int, int], dict] = {}
+    def __init__(self, max_elites: int = 25):
+        self.max_elites = max(4, int(max_elites))
+        # List of dicts: params (Tensor[D]), bd (Tensor[B]), ret (float), ep_len (float), visits (int), curiosity (float)
+        self.elites: list[dict] = []
 
     def __len__(self) -> int:
-        return len(self.cells)
+        return len(self.elites)
 
     @staticmethod
-    def _bin_index(val: float, edges: tuple[float, ...]) -> int:
-        for idx, edge in enumerate(edges):
-            if val < edge:
-                return idx
-        return len(edges)
-
-    @staticmethod
-    def compute_excursion(
+    def build_behavior_descriptor(
+        ep_len: float,
         state_desc: np.ndarray | torch.Tensor | None = None,
         action_sig: torch.Tensor | None = None,
-    ) -> tuple[float, bool]:
-        """Compute scalar behavioral excursion from [obs_min, obs_max, obs_final] or action_sig."""
+    ) -> torch.Tensor:
+        """Build a compact, scale-free behavioral descriptor vector in a bounded Euclidean space."""
+        len_feat = torch.tensor([0.35 * math.log1p(max(float(ep_len), 0.0)) / 8.0], dtype=torch.float32)
         if state_desc is not None:
-            arr = np.asarray(
-                state_desc.detach().cpu().numpy() if hasattr(state_desc, "detach") else state_desc,
-                dtype=np.float32,
-            ).reshape(-1)
-            d = arr.size // 3
-            if d > 0:
-                span = arr[d : 2 * d] - arr[:d]
-                return float(np.linalg.norm(span) / max(float(d) ** 0.5, 1.0)), True
-        if action_sig is not None and action_sig.numel() > 1:
-            return float(action_sig.detach().cpu().float().std(unbiased=False).item()), False
-        return 0.0, False
+            vec = torch.as_tensor(state_desc, dtype=torch.float32).detach().cpu().reshape(-1)
+            norm = float(vec.norm().item())
+            if norm > 1e-6:
+                vec = vec / norm
+            return torch.cat([vec, len_feat], dim=0)
+        if action_sig is not None and action_sig.numel() > 0:
+            vec = action_sig.detach().cpu().float().reshape(-1)
+            norm = float(vec.norm().item())
+            if norm > 1e-6:
+                vec = vec / norm
+            return torch.cat([vec, len_feat], dim=0)
+        return len_feat
 
-    @staticmethod
-    def smoothed_rate(ret: float, ep_len: float) -> float:
-        """Sublinear duration-adjusted rate for positive returns; raw return for non-positive returns.
+    def _adaptive_radius(self) -> float:
+        """Scale-free local niche radius estimated from median pairwise distance of current elites."""
+        if len(self.elites) < 4:
+            return 0.15
+        bds = torch.stack([e["bd"] for e in self.elites], dim=0)
+        dists = torch.cdist(bds, bds)
+        n = dists.shape[0]
+        tri = dists[torch.triu(torch.ones(n, n, dtype=torch.bool), diagonal=1)]
+        if tri.numel() == 0:
+            return 0.15
+        med = float(tri.median().item())
+        return max(0.05, 0.30 * med)
 
-        Prevents dividing negative returns by large episode length T, which would otherwise
-        make passive full-horizon timeouts look better than active exploratory falls.
-        """
-        r = float(ret)
-        if r > 0.0:
-            return r / ((float(ep_len) + 25.0) ** 0.7)
-        return r
-
-    def cell_key(self, ep_len: float, excursion: float, is_state_exc: bool = True) -> tuple[int, int]:
-        edges = self.EXCURSION_EDGES_STATE if is_state_exc else self.EXCURSION_EDGES_ACTION
-        return (self._bin_index(float(ep_len), self.LEN_EDGES), self._bin_index(float(excursion), edges))
+    def nearest_index(self, bd: torch.Tensor) -> tuple[int, float]:
+        if not self.elites:
+            return -1, float("inf")
+        bds = torch.stack([e["bd"] for e in self.elites], dim=0)
+        if bds.shape[1] != bd.numel():
+            # Dimension safety fallback if descriptor source ever changed.
+            return 0, float("inf")
+        dists = torch.cdist(bd.unsqueeze(0), bds).squeeze(0)
+        idx = int(torch.argmin(dists).item())
+        return idx, float(dists[idx].item())
 
     @torch.no_grad()
     def add_batch(
@@ -343,7 +348,7 @@ class MAPElitesArchive:
         state_descs: np.ndarray | None = None,
         action_sigs: torch.Tensor | None = None,
     ) -> int:
-        """Insert policies into their behavioral cells whenever they improve a cell's elite return."""
+        """Insert policies using scale-free Voronoi local elitism on pure raw return R."""
         n = flat_params.shape[0]
         if n == 0:
             return 0
@@ -356,77 +361,115 @@ class MAPElitesArchive:
         for i in range(n):
             sd = None if state_descs is None else state_descs[i]
             asig = None if action_sigs is None else action_sigs[i]
-            exc, is_state = self.compute_excursion(state_desc=sd, action_sig=asig)
             ep_l = float(lens[i])
             r_val = float(rets[i].item())
-            key = self.cell_key(ep_l, exc, is_state_exc=is_state)
-            cur = self.cells.get(key)
-            if cur is None or r_val > cur["ret"]:
-                self.cells[key] = {
-                    "params": flat_params[i].detach().cpu().float().clone(),
-                    "ret": r_val,
-                    "ep_len": ep_l,
-                    "excursion": exc,
-                    "rate": self.smoothed_rate(r_val, ep_l),
-                }
+            bd = self.build_behavior_descriptor(ep_l, state_desc=sd, action_sig=asig)
+            entry = {
+                "params": flat_params[i].detach().cpu().float().clone(),
+                "bd": bd,
+                "ret": r_val,
+                "ep_len": ep_l,
+                "visits": 0,
+                "curiosity": 1.0,
+            }
+            if not self.elites:
+                self.elites.append(entry)
                 updates += 1
+                continue
+
+            j, d_min = self.nearest_index(bd)
+            radius = self._adaptive_radius()
+            if d_min <= radius:
+                # Local Voronoi niche competition on pure raw return R.
+                if r_val > self.elites[j]["ret"]:
+                    entry["curiosity"] = min(5.0, float(self.elites[j]["curiosity"]) + 0.5)
+                    self.elites[j] = entry
+                    updates += 1
+            elif len(self.elites) < self.max_elites:
+                self.elites.append(entry)
+                updates += 1
+            else:
+                # Archive full: expand behavioral coverage if candidate is farther than the closest existing pair.
+                bds = torch.stack([e["bd"] for e in self.elites], dim=0)
+                pdist = torch.cdist(bds, bds)
+                pdist.fill_diagonal_(float("inf"))
+                flat_min = int(torch.argmin(pdist).item())
+                m = pdist.shape[0]
+                a, b = flat_min // m, flat_min % m
+                min_pair_d = float(pdist[a, b].item())
+                if d_min > min_pair_d:
+                    evict = a if self.elites[a]["ret"] <= self.elites[b]["ret"] else b
+                    self.elites[evict] = entry
+                    updates += 1
+                elif r_val > self.elites[j]["ret"]:
+                    entry["curiosity"] = min(5.0, float(self.elites[j]["curiosity"]) + 0.5)
+                    self.elites[j] = entry
+                    updates += 1
         return updates
+
+    def record_emitter_outcome(self, parent_idx: int, improved_archive: bool) -> None:
+        """Standard Curiosity Score update (Cully & Demiris, 2018) for the chosen parent niche."""
+        if 0 <= parent_idx < len(self.elites):
+            c = float(self.elites[parent_idx]["curiosity"])
+            self.elites[parent_idx]["curiosity"] = min(5.0, c + 1.0) if improved_archive else max(0.2, c - 0.15)
 
     @torch.no_grad()
     def sample_stepping_stone(
         self,
-        exclude_key: tuple[int, int] | None = None,
-        prefer_high_rate: bool = True,
-    ) -> tuple[tuple[int, int], torch.Tensor] | None:
-        """Sample a diverse stepping-stone elite biased toward high excursion and high smoothed reward rate."""
-        if not self.cells:
+        exclude_bd: torch.Tensor | None = None,
+    ) -> tuple[int, torch.Tensor] | None:
+        """Sample a diverse stepping-stone parent via standard curiosity / inverse-visit weighting."""
+        if not self.elites:
             return None
-        keys = [k for k in self.cells.keys() if k != exclude_key]
-        if not keys:
-            keys = list(self.cells.keys())
-        # Rank-score cells by excursion + smoothed reward rate so dynamic stepping stones are sampled frequently.
-        scores = []
-        for k in keys:
-            c = self.cells[k]
-            s = float(k[1]) * 0.35 + (float(c["rate"]) * 2.0 if prefer_high_rate else 0.0)
-            scores.append(s)
-        arr = np.asarray(scores, dtype=np.float64)
-        if np.std(arr) > 1e-6:
-            z = (arr - arr.mean()) / (arr.std() + 1e-8)
-            logits = np.clip(2.5 * z, -5.0, 5.0)
-            probs = np.exp(logits - logits.max())
-            probs /= probs.sum()
-        else:
-            probs = np.full(len(keys), 1.0 / len(keys), dtype=np.float64)
-        idx = int(np.random.choice(len(keys), p=probs))
-        chosen = keys[idx]
-        return chosen, self.cells[chosen]["params"].clone()
+        exclude_idx = -1
+        if exclude_bd is not None and len(self.elites) > 1:
+            exclude_idx, _ = self.nearest_index(exclude_bd)
+        cand_indices = [i for i in range(len(self.elites)) if i != exclude_idx]
+        if not cand_indices:
+            cand_indices = list(range(len(self.elites)))
+
+        weights = np.array(
+            [
+                max(0.05, float(self.elites[i]["curiosity"]) / (1.0 + 0.5 * float(self.elites[i]["visits"])))
+                for i in cand_indices
+            ],
+            dtype=np.float64,
+        )
+        probs = weights / weights.sum()
+        chosen = int(cand_indices[int(np.random.choice(len(cand_indices), p=probs))])
+        self.elites[chosen]["visits"] = int(self.elites[chosen]["visits"]) + 1
+        return chosen, self.elites[chosen]["params"].clone()
 
     def state_dict(self) -> dict:
         return {
-            "cells": {
-                k: {
-                    "params": v["params"].clone(),
-                    "ret": float(v["ret"]),
-                    "ep_len": float(v["ep_len"]),
-                    "excursion": float(v["excursion"]),
-                    "rate": float(v["rate"]),
+            "max_elites": self.max_elites,
+            "elites": [
+                {
+                    "params": e["params"].clone(),
+                    "bd": e["bd"].clone(),
+                    "ret": float(e["ret"]),
+                    "ep_len": float(e["ep_len"]),
+                    "visits": int(e["visits"]),
+                    "curiosity": float(e["curiosity"]),
                 }
-                for k, v in self.cells.items()
-            }
+                for e in self.elites
+            ],
         }
 
     def load_state_dict(self, state: dict) -> None:
-        self.cells = {}
-        for k, v in state.get("cells", {}).items():
-            key = (int(k[0]), int(k[1]))
-            self.cells[key] = {
-                "params": v["params"].detach().cpu().float().clone(),
-                "ret": float(v["ret"]),
-                "ep_len": float(v["ep_len"]),
-                "excursion": float(v["excursion"]),
-                "rate": self.smoothed_rate(float(v["ret"]), float(v["ep_len"])),
-            }
+        self.max_elites = max(4, int(state.get("max_elites", self.max_elites)))
+        self.elites = []
+        for e in state.get("elites", []):
+            self.elites.append(
+                {
+                    "params": e["params"].detach().cpu().float().clone(),
+                    "bd": e["bd"].detach().cpu().float().clone(),
+                    "ret": float(e["ret"]),
+                    "ep_len": float(e["ep_len"]),
+                    "visits": int(e.get("visits", 0)),
+                    "curiosity": float(e.get("curiosity", 1.0)),
+                }
+            )
 
 
 class GuidedESSubspace:
