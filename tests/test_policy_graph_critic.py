@@ -1220,6 +1220,60 @@ def test_r14_critic_architectures_invariance_gradients_and_resume(tmp_path):
         assert torch.allclose(v, c_res["critic_state_dict"][k], atol=1e-6)
 
 
+def test_multi_niche_emitter_pool_and_resume():
+    """Verify MultiNicheEmitterPool allocates budget to climbing niches, preserves state_dict, and excludes sibling niches."""
+    from policy_diversity import MAPElitesArchive, MultiNicheEmitterPool
+
+    pool = MultiNicheEmitterPool(num_emitters=3, ucb_c=0.4, stall_limit=4)
+    pool.init_slots([torch.zeros(6), torch.ones(6), torch.full((6,), 2.0)])
+
+    # First 3 pulls visit every slot once (round-robin initialization)
+    assert [pool.select_slot() for _ in range(3)] == [0, 0, 0]  # before record_step pulls stay 0
+    for i in range(3):
+        idx = pool.select_slot()
+        assert idx == i
+        pool.record_step(idx, best_ret=10.0, mean_bd=torch.tensor([float(i), 0.0]))
+
+    # Slot 1 keeps climbing while slots 0 & 2 stall -> bandit allocates more pulls to slot 1!
+    counts = [0, 0, 0]
+    ret_1 = 10.0
+    for _ in range(12):
+        idx = pool.select_slot()
+        counts[idx] += 1
+        if idx == 1:
+            ret_1 += 25.0
+            stalled = pool.record_step(idx, best_ret=ret_1)
+            assert not stalled
+        else:
+            pool.record_step(idx, best_ret=10.0)
+    assert counts[1] > counts[0] and counts[1] > counts[2]
+
+    # Sibling basin exclusion in MAPElitesArchive.sample_stepping_stone
+    ma = MAPElitesArchive(max_elites=8)
+    sds = np.array([[2.0, 0.0], [0.0, 2.0], [-2.0, 0.0]], dtype=np.float32)
+    ma.add_batch(
+        flat_params=torch.tensor([[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]]),
+        returns=torch.tensor([100.0, 50.0, 40.0]),
+        ep_lengths=torch.tensor([100.0, 100.0, 100.0]),
+        state_descs=sds,
+    )
+    bd0 = ma.build_behavior_descriptor(100.0, state_desc=sds[0])
+    bd1 = ma.build_behavior_descriptor(100.0, state_desc=sds[1])
+    pick = ma.sample_stepping_stone(exclude_bd=bd0, extra_exclude_bds=[bd1])
+    assert pick is not None and torch.allclose(pick[1], torch.tensor([-1.0, 0.0]))
+
+    # Exact state_dict round-trip
+    pool2 = MultiNicheEmitterPool()
+    pool2.load_state_dict(pool.state_dict())
+    assert len(pool2) == len(pool) == 3
+    assert pool2.total_pulls == pool.total_pulls
+    for a, b in zip(pool.slots, pool2.slots):
+        assert torch.allclose(a["theta"], b["theta"])
+        assert a["pulls"] == b["pulls"]
+        assert abs(a["ema_progress"] - b["ema_progress"]) < 1e-6
+
+
+
 
 
 

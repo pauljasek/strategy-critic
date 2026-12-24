@@ -420,21 +420,29 @@ class MAPElitesArchive:
     def sample_stepping_stone(
         self,
         exclude_bd: torch.Tensor | None = None,
+        extra_exclude_bds: list[torch.Tensor] | None = None,
     ) -> tuple[int, torch.Tensor] | None:
         """Sample a diverse stepping-stone parent via standard curiosity / inverse-visit weighting."""
         if not self.elites:
             return None
         cand_indices = list(range(len(self.elites)))
-        if exclude_bd is not None and len(self.elites) > 1:
+        excl_list = []
+        if exclude_bd is not None:
+            excl_list.append(exclude_bd)
+        if extra_exclude_bds:
+            excl_list.extend(extra_exclude_bds)
+        if excl_list and len(self.elites) > 1:
             bds = torch.stack([e["bd"] for e in self.elites], dim=0)
-            if bds.shape[1] == exclude_bd.numel():
-                dists = torch.cdist(exclude_bd.unsqueeze(0), bds).squeeze(0)
-                excl_r = max(1.5 * self._adaptive_radius(), float(torch.quantile(dists, 0.25).item()))
-                far = [i for i in range(len(self.elites)) if float(dists[i].item()) > excl_r]
+            valid_excl = [b for b in excl_list if b.numel() == bds.shape[1]]
+            if valid_excl:
+                excl_mat = torch.stack(valid_excl, dim=0)
+                min_dists = torch.cdist(bds, excl_mat).min(dim=1).values
+                excl_r = max(1.5 * self._adaptive_radius(), float(torch.quantile(min_dists, 0.25).item()))
+                far = [i for i in range(len(self.elites)) if float(min_dists[i].item()) > excl_r]
                 if far:
                     cand_indices = far
                 else:
-                    nearest = int(torch.argmin(dists).item())
+                    nearest = int(torch.argmin(min_dists).item())
                     cand_indices = [i for i in range(len(self.elites)) if i != nearest]
 
         weights = np.array(
@@ -556,7 +564,158 @@ class GuidedESSubspace:
 
     def load_state_dict(self, state: dict) -> None:
         self.max_k = max(1, int(state.get("max_k", self.max_k)))
-        self.grads = [g.detach().cpu().float().clone() for g in state.get("grads", [])][-self.max_k :]
+        self.grads = [g.detach().cpu().float().clone() for g in state.get("grads", [])]
+
+
+class MultiNicheEmitterPool:
+    """Bandit-allocated multi-niche pure-return emitter pool (ME-ES / Progress-UCB).
+
+    Maintains `num_emitters` persistent explorer lineages (each with its own weights, ARS momentum,
+    and pure-return climb state) across non-overlapping Voronoi behavioral niches. Each iteration,
+    UCB1 allocates the explorer rollout budget to whichever lineage is actively making pure-return
+    progress, while retiring and re-seeding only genuinely stalled lineages.
+    """
+
+    def __init__(self, num_emitters: int = 3, ucb_c: float = 0.45, stall_limit: int = 12):
+        self.num_emitters = max(1, int(num_emitters))
+        self.ucb_c = float(ucb_c)
+        self.stall_limit = max(2, int(stall_limit))
+        self.slots: list[dict] = []
+        self.active_idx: int = 0
+        self.total_pulls: int = 0
+
+    def __len__(self) -> int:
+        return len(self.slots)
+
+    def init_slots(self, init_thetas: list[torch.Tensor]) -> None:
+        self.slots = []
+        for idx in range(self.num_emitters):
+            th = init_thetas[idx % len(init_thetas)].detach().cpu().float().clone()
+            self.slots.append(
+                {
+                    "theta": th,
+                    "v_mom": torch.zeros_like(th),
+                    "best_ret": -float("inf"),
+                    "stall_iters": 0,
+                    "pulls": 0,
+                    "ema_progress": 0.5,
+                    "parent_idx": -1,
+                    "improved_archive": False,
+                    "last_bd": None,
+                }
+            )
+        self.active_idx = 0
+        self.total_pulls = 0
+
+    def select_slot(self) -> int:
+        if not self.slots:
+            return 0
+        if len(self.slots) == 1:
+            self.active_idx = 0
+            return 0
+        for i, s in enumerate(self.slots):
+            if s["pulls"] == 0:
+                self.active_idx = i
+                return i
+        log_n = math.log(1.0 + max(1, self.total_pulls))
+        best_i = 0
+        best_score = -float("inf")
+        for i, s in enumerate(self.slots):
+            score = float(s["ema_progress"]) + self.ucb_c * math.sqrt(log_n / (1.0 + float(s["pulls"])))
+            if score > best_score:
+                best_score = score
+                best_i = i
+        self.active_idx = best_i
+        return best_i
+
+    def record_step(self, slot_idx: int, best_ret: float, mean_bd: torch.Tensor | None = None) -> bool:
+        s = self.slots[slot_idx]
+        s["pulls"] = int(s["pulls"]) + 1
+        self.total_pulls += 1
+        if mean_bd is not None:
+            s["last_bd"] = mean_bd.detach().cpu().float().clone()
+        cur_best = float(s["best_ret"])
+        if not math.isfinite(cur_best):
+            s["best_ret"] = float(best_ret)
+            s["stall_iters"] = 0
+            prog = 0.5
+        elif float(best_ret) > cur_best + max(0.5, 0.01 * abs(cur_best)):
+            s["best_ret"] = float(best_ret)
+            s["stall_iters"] = 0
+            s["improved_archive"] = True
+            prog = 1.0
+        else:
+            s["stall_iters"] = int(s["stall_iters"]) + 1
+            prog = 0.0
+        s["ema_progress"] = 0.75 * float(s["ema_progress"]) + 0.25 * prog
+        return int(s["stall_iters"]) >= self.stall_limit
+
+    def reseed_slot(self, slot_idx: int, new_theta: torch.Tensor, parent_idx: int = -1) -> None:
+        th = new_theta.detach().cpu().float().clone()
+        self.slots[slot_idx] = {
+            "theta": th,
+            "v_mom": torch.zeros_like(th),
+            "best_ret": -float("inf"),
+            "stall_iters": 0,
+            "pulls": 0,
+            "ema_progress": 0.5,
+            "parent_idx": int(parent_idx),
+            "improved_archive": False,
+            "last_bd": None,
+        }
+
+    def other_bds(self, exclude_slot_idx: int) -> list[torch.Tensor]:
+        out = []
+        for i, s in enumerate(self.slots):
+            if i != exclude_slot_idx and s.get("last_bd") is not None:
+                out.append(s["last_bd"])
+        return out
+
+    def state_dict(self) -> dict:
+        return {
+            "num_emitters": self.num_emitters,
+            "ucb_c": self.ucb_c,
+            "stall_limit": self.stall_limit,
+            "active_idx": int(self.active_idx),
+            "total_pulls": int(self.total_pulls),
+            "slots": [
+                {
+                    "theta": s["theta"].clone(),
+                    "v_mom": s["v_mom"].clone(),
+                    "best_ret": float(s["best_ret"]),
+                    "stall_iters": int(s["stall_iters"]),
+                    "pulls": int(s["pulls"]),
+                    "ema_progress": float(s["ema_progress"]),
+                    "parent_idx": int(s["parent_idx"]),
+                    "improved_archive": bool(s["improved_archive"]),
+                    "last_bd": None if s["last_bd"] is None else s["last_bd"].clone(),
+                }
+                for s in self.slots
+            ],
+        }
+
+    def load_state_dict(self, state: dict) -> None:
+        self.num_emitters = max(1, int(state.get("num_emitters", self.num_emitters)))
+        self.ucb_c = float(state.get("ucb_c", self.ucb_c))
+        self.stall_limit = max(2, int(state.get("stall_limit", self.stall_limit)))
+        self.active_idx = int(state.get("active_idx", 0))
+        self.total_pulls = int(state.get("total_pulls", 0))
+        self.slots = []
+        for s in state.get("slots", []):
+            self.slots.append(
+                {
+                    "theta": s["theta"].detach().cpu().float().clone(),
+                    "v_mom": s["v_mom"].detach().cpu().float().clone(),
+                    "best_ret": float(s["best_ret"]),
+                    "stall_iters": int(s["stall_iters"]),
+                    "pulls": int(s["pulls"]),
+                    "ema_progress": float(s["ema_progress"]),
+                    "parent_idx": int(s["parent_idx"]),
+                    "improved_archive": bool(s["improved_archive"]),
+                    "last_bd": None if s.get("last_bd") is None else s["last_bd"].detach().cpu().float().clone(),
+                }
+            )
+
 
 
 

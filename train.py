@@ -12,6 +12,7 @@ from policy import Policy
 from policy_diversity import (
     GuidedESSubspace,
     MAPElitesArchive,
+    MultiNicheEmitterPool,
     PolicyDiversityArchive,
     compute_action_signatures,
     hypersphere_repulsion_loss,
@@ -481,9 +482,11 @@ def parse_args(argv=None):
     parser.add_argument("--policy-grad-clip", type=float, default=1.0)
     parser.add_argument("--no-diverse-warmup", action="store_true", help="Disable functional action-space k-center warmup")
     parser.add_argument("--diversity-weight", type=float, default=0.35, help="Hypersphere embedding repulsion weight on exploration probes")
+    parser.add_argument("--probe-pool-size", type=int, default=2, help="In-silico global random/stepping-stone probe batch size optimized via critic before rolling out top-2 diverse winners")
     parser.add_argument("--qd-explorer", action="store_true", help="Enable secondary Quality-Diversity explorer anchor (default: on)")
     parser.add_argument("--no-qd-explorer", action="store_true", help="Disable secondary Quality-Diversity explorer anchor")
     parser.add_argument("--no-map-elites", action="store_true", help="Disable Voronoi MAP-Elites stepping-stone archive and PGA-ME emitters")
+    parser.add_argument("--num-emitters", type=int, default=3, help="Number of bandit-allocated multi-niche pure-return explorer lineages")
     parser.add_argument("--qd-novelty-weight", type=float, default=None, help="Override adaptive novelty rank weight for QD explorer anchor (default: auto)")
     parser.add_argument("--ars-sigma", type=float, default=0.035, help="Universal base exploration std (auto-scaled per layer by fan-in)")
     parser.add_argument("--ars-lr", type=float, default=0.030, help="Universal base momentum-SGD step size (auto-scaled per layer by fan-in)")
@@ -708,8 +711,9 @@ def train(argv=None):
     diversity_archive = PolicyDiversityArchive(max_size=128, min_action_dist=0.03)
     map_archive = MAPElitesArchive()
     guided_subspace = GuidedESSubspace(max_k=args.guided_es_k)
+    emitter_pool = MultiNicheEmitterPool(num_emitters=args.num_emitters, stall_limit=12)
 
-    # Persistent policy vector theta (exploiter) + secondary Quality-Diversity explorer anchor.
+    # Persistent policy vector theta (exploiter) + bandit-allocated multi-niche pure-return explorers.
     theta = template_policy.flatten_parameters().detach().clone()
     param_scale = (
         torch.ones_like(theta)
@@ -719,6 +723,7 @@ def train(argv=None):
     v_mom = torch.zeros_like(theta)
     theta_exp = theta.clone()
     v_mom_exp = torch.zeros_like(theta)
+    emitter_pool.init_slots([theta])
     qd_promotions = 0
     exp_best_ret = -float("inf")
     exp_stall_iters = 0
@@ -801,6 +806,15 @@ def train(argv=None):
             map_archive.load_state_dict(ckpt["map_archive_state"])
         if ckpt.get("guided_subspace_state") is not None:
             guided_subspace.load_state_dict(ckpt["guided_subspace_state"])
+        if ckpt.get("emitter_pool_state") is not None:
+            emitter_pool.load_state_dict(ckpt["emitter_pool_state"])
+        else:
+            emitter_pool.init_slots([theta_exp])
+            emitter_pool.slots[0]["v_mom"] = v_mom_exp.clone()
+            emitter_pool.slots[0]["best_ret"] = float(exp_best_ret)
+            emitter_pool.slots[0]["stall_iters"] = int(exp_stall_iters)
+            emitter_pool.slots[0]["parent_idx"] = int(exp_parent_idx)
+            emitter_pool.slots[0]["improved_archive"] = bool(exp_improved_archive)
 
         resumed_obs_mean = ckpt.get("obs_mean")
         resumed_obs_std = ckpt.get("obs_std")
@@ -946,6 +960,7 @@ def train(argv=None):
                 "diversity_archive_state": diversity_archive.state_dict(),
                 "map_archive_state": map_archive.state_dict(),
                 "guided_subspace_state": guided_subspace.state_dict(),
+                "emitter_pool_state": emitter_pool.state_dict(),
                 "next_iter_num": int(next_iter_num),
                 "orig_warmup_iters": int(warmup_iters),
                 "schedule_iters": int(schedule_iters),
@@ -1033,8 +1048,13 @@ def train(argv=None):
                 parts.append(neg)
                 cursor = 2 * n_main_pairs
 
-                # (a2) Quality-Diversity explorer pairs around theta_exp
+                # (a2) Bandit-allocated multi-niche Quality-Diversity explorer pairs around active emitter slot
+                active_emitter_idx = 0
                 if n_exp_pairs > 0:
+                    active_emitter_idx = emitter_pool.select_slot()
+                    cur_slot = emitter_pool.slots[active_emitter_idx]
+                    theta_exp = cur_slot["theta"]
+                    v_mom_exp = cur_slot["v_mom"]
                     eps_exp = torch.randn(n_exp_pairs, graph_spec.total_params)
                     exp_pos = theta_exp.unsqueeze(0) + (cur_sigma * 1.25) * (eps_exp * param_scale.unsqueeze(0))
                     exp_neg = theta_exp.unsqueeze(0) - (cur_sigma * 1.25) * (eps_exp * param_scale.unsqueeze(0))
@@ -1051,8 +1071,9 @@ def train(argv=None):
                     base_r = max(float(theta.norm().item()), 1.0)
                     radii_elite = torch.tensor([0.01, 0.03, 0.08, 0.15], dtype=torch.float32) * base_r
                     e_inits = theta.unsqueeze(0).expand(4, -1).clone()
+                    n_probe_pool = max(2, int(args.probe_pool_size))
                     f_inits = make_random_policy_params(
-                        2,
+                        n_probe_pool,
                         policy_kwargs,
                         gains=(0.8, 1.0, math.sqrt(2.0)),
                         output_gains=(0.05, 0.1, 0.25),
@@ -1060,17 +1081,20 @@ def train(argv=None):
                         policy_cls=policy_cls,
                     )
                     f_radii = 0.40 * f_inits.norm(dim=-1).clamp(min=1.0)
-                    # PGA-ME: seed one epistemic-UCB GT probe from a protected Voronoi MAP-Elites stepping-stone niche.
+                    # PGA-ME: seed up to half the probe pool (min 1, max 4) from Voronoi stepping-stone niches,
+                    # keeping the remainder as brand-new random-weight global probes.
                     if (not args.no_map_elites) and len(map_archive) >= 2:
-                        ss_pick = map_archive.sample_stepping_stone()
-                        if ss_pick is not None:
-                            f_inits[0] = ss_pick[1]
-                            f_radii[0] = 0.25 * f_inits[0].norm().clamp(min=1.0)
+                        n_ss = min(max(1, n_probe_pool // 2), 4, len(map_archive))
+                        for ss_i in range(n_ss):
+                            ss_pick = map_archive.sample_stepping_stone()
+                            if ss_pick is not None:
+                                f_inits[ss_i] = ss_pick[1]
+                                f_radii[ss_i] = 0.25 * f_inits[ss_i].norm().clamp(min=1.0)
 
                     opt_inits = torch.cat([e_inits, f_inits], dim=0)
                     opt_radii = torch.cat([radii_elite, f_radii], dim=0)
                     # Elite leaps stay 100% return-focused (LCB, no repulsion); fresh probes use UCB + hypersphere repulsion.
-                    probe_mask = torch.tensor([False, False, False, False, True, True], dtype=torch.bool)
+                    probe_mask = torch.tensor([False] * 4 + [True] * n_probe_pool, dtype=torch.bool)
                     arch_z = diversity_archive.get_embeddings_tensor(device=device)
                     gt_pols, _, _, _ = optimize_policies_via_critic(
                         critic=critic,
@@ -1089,9 +1113,26 @@ def train(argv=None):
                         ucb_mask=probe_mask,
                         div_mask=probe_mask,
                     )
+                    elite_pols = gt_pols[:4]
+                    probe_pols = gt_pols[4:]
+                    if n_probe_pool > 2:
+                        critic.eval()
+                        with torch.no_grad():
+                            p_mean, p_std, p_z = critic.forward_mean_std_embed(probe_pols.to(device))
+                            p_ucb = (p_mean + args.lcb_beta * p_std).cpu()
+                            p_z_cpu = p_z.cpu()
+                        critic.train()
+                        best1 = int(torch.argmax(p_ucb).item())
+                        p_norm = (p_ucb - p_ucb.mean()) / p_ucb.std(unbiased=False).clamp(min=1e-4)
+                        cos_sim = (p_z_cpu @ p_z_cpu[best1]).clamp(-1.0, 1.0)
+                        score2 = p_norm + 0.5 * (1.0 - cos_sim)
+                        score2[best1] = -float("inf")
+                        best2 = int(torch.argmax(score2).item())
+                        probe_pols = probe_pols[[best1, best2]]
+                    selected_gt = torch.cat([elite_pols, probe_pols], dim=0)
                     gt_slice = (cursor, cursor + 4)
                     fresh_slice = (cursor + 4, cursor + 6)
-                    parts.append(gt_pols)
+                    parts.append(selected_gt)
                     cursor += 6
 
                     # Anchor current theta on identical CRN seeds for strict head-to-head leap acceptance.
@@ -1270,7 +1311,12 @@ def train(argv=None):
                                 candidate_params, ref_obs, policy_cls, policy_kwargs, env_info["action_type"], obs_mean, obs_std
                             )
                             nov = diversity_archive.functional_novelty(cand_sigs, k=1)
-                        theta_exp = candidate_params[int(torch.argmax(nov).item())].clone()
+                        k_init = min(emitter_pool.num_emitters, candidate_params.shape[0])
+                        top_nov_idx = torch.topk(nov, k=k_init).indices.tolist()
+                        init_thetas = [candidate_params[int(i)].clone() for i in top_nov_idx]
+                        emitter_pool.init_slots(init_thetas)
+                        theta_exp = emitter_pool.slots[0]["theta"].clone()
+                        v_mom_exp = emitter_pool.slots[0]["v_mom"].clone()
             else:
                 # Check if any direct Graph Transformer ascent candidate strictly beat anchor on CRN seeds.
                 if idx_anchor >= 0:
@@ -1418,11 +1464,15 @@ def train(argv=None):
                         if r_exp_std < 0.25 or (r_exp_max <= 0.0 and r_exp_span < 5.0):
                             eff_nov_w = 0.85
                         else:
-                            eff_nov_w = 0.25
+                            eff_nov_w = 0.35
 
                     if bdescs is not None and len(diversity_archive.state_descs) > 0:
                         nov_scores = diversity_archive.state_novelty(bdescs[es:ee], k=5)
-                        diversity_archive.add_state_desc(bdescs[es + int(torch.argmax(nov_scores).item())])
+                        # On flat plateaus (pure novelty search), archive every frontier state to push outward;
+                        # during active return climbing, only archive retired/stalled basins + theta so an active
+                        # climber is never repelled off its own climbing trajectory back toward theta's basin.
+                        if eff_nov_w >= 0.80:
+                            diversity_archive.add_state_desc(bdescs[es + int(torch.argmax(nov_scores).item())])
                     else:
                         exp_sigs = compute_action_signatures(
                             candidate_params[es:ee],
@@ -1435,24 +1485,16 @@ def train(argv=None):
                         )
                         nov_scores = diversity_archive.functional_novelty(exp_sigs, k=5)
 
-                    # Self-stall + emitter-budget rotation: let promising emitters threatening main climb freely,
-                    # otherwise rotate across distinct Voronoi stepping stones so every niche is explored.
+                    # Bandit-allocated multi-niche pure-return progress tracking & self-stall rotation.
                     best_exp_rel = int(torch.argmax(r_exp).item())
                     best_exp_ret = float(r_exp[best_exp_rel].item())
                     main_max_ret = float(returns_tensor[: 2 * n_main_pairs].max().item())
-                    exp_age_iters += 1
-                    if not math.isfinite(exp_best_ret):
-                        exp_best_ret = best_exp_ret
-                        exp_stall_iters = 0
-                    elif best_exp_ret > exp_best_ret + max(0.5, 0.01 * abs(exp_best_ret)):
-                        exp_best_ret = best_exp_ret
-                        exp_stall_iters = 0
-                        exp_improved_archive = True
-                    else:
-                        exp_stall_iters += 1
+                    exp_len = float(ep_lengths[es:ee].mean().item()) if ep_lengths is not None else 0.0
+                    exp_sd = None if bdescs is None else bdescs[es:ee].mean(axis=0)
+                    exp_bd = map_archive.build_behavior_descriptor(exp_len, state_desc=exp_sd)
+                    cur_slot = emitter_pool.slots[active_emitter_idx]
+                    should_rotate = emitter_pool.record_step(active_emitter_idx, best_exp_ret, mean_bd=exp_bd)
 
-                    threatening_main = best_exp_ret >= main_max_ret - max(1.0, 0.15 * abs(main_max_ret))
-                    should_rotate = (exp_stall_iters >= 8) or (exp_age_iters >= 18 and not threatening_main)
                     emit_from_map = (
                         (not args.no_map_elites)
                         and (eff_nov_w < 0.80)
@@ -1460,34 +1502,31 @@ def train(argv=None):
                         and should_rotate
                     )
                     if emit_from_map:
-                        map_archive.record_emitter_outcome(exp_parent_idx, exp_improved_archive)
+                        if bdescs is not None:
+                            diversity_archive.add_state_desc(exp_sd, force=True)
+                        map_archive.record_emitter_outcome(cur_slot["parent_idx"], cur_slot["improved_archive"])
                         main_len = float(ep_lengths[: 2 * n_main_pairs].mean().item()) if ep_lengths is not None else 0.0
                         main_sd = None if bdescs is None else bdescs[: 2 * n_main_pairs].mean(axis=0)
                         main_bd = map_archive.build_behavior_descriptor(main_len, state_desc=main_sd)
-                        ss_pick = map_archive.sample_stepping_stone(exclude_bd=main_bd)
+                        ss_pick = map_archive.sample_stepping_stone(
+                            exclude_bd=main_bd,
+                            extra_exclude_bds=emitter_pool.other_bds(active_emitter_idx),
+                        )
                         if ss_pick is not None:
-                            exp_parent_idx = int(ss_pick[0])
-                            theta_exp = ss_pick[1] + (cur_sigma * 1.5) * param_scale * torch.randn_like(theta)
+                            new_th = ss_pick[1] + (cur_sigma * 1.5) * param_scale * torch.randn_like(theta)
+                            emitter_pool.reseed_slot(active_emitter_idx, new_th, parent_idx=int(ss_pick[0]))
                         else:
-                            exp_parent_idx = -1
-                            theta_exp = theta.clone() + (cur_sigma * 2.0) * param_scale * torch.randn_like(theta)
-                        v_mom_exp.zero_()
-                        exp_best_ret = -float("inf")
-                        exp_stall_iters = 0
-                        exp_age_iters = 0
-                        exp_improved_archive = False
+                            new_th = theta.clone() + (cur_sigma * 2.0) * param_scale * torch.randn_like(theta)
+                            emitter_pool.reseed_slot(active_emitter_idx, new_th, parent_idx=-1)
                     elif (eff_nov_w < 0.80) and should_rotate:
-                        exp_parent_idx = -1
-                        theta_exp = theta.clone() + (cur_sigma * 2.0) * param_scale * torch.randn_like(theta)
-                        v_mom_exp.zero_()
-                        exp_best_ret = -float("inf")
-                        exp_stall_iters = 0
-                        exp_age_iters = 0
-                        exp_improved_archive = False
+                        if bdescs is not None:
+                            diversity_archive.add_state_desc(exp_sd, force=True)
+                        new_th = theta.clone() + (cur_sigma * 2.0) * param_scale * torch.randn_like(theta)
+                        emitter_pool.reseed_slot(active_emitter_idx, new_th, parent_idx=-1)
                     else:
-                        theta_exp, v_mom_exp = _ars_step(
-                            theta=theta_exp,
-                            v_mom=v_mom_exp,
+                        new_th, new_v = _ars_step(
+                            theta=cur_slot["theta"],
+                            v_mom=cur_slot["v_mom"],
                             eps=eps_exp,
                             rp=exp_q_p,
                             rn=exp_q_n,
@@ -1501,6 +1540,8 @@ def train(argv=None):
                             extra_weight=eff_nov_w,
                             param_scale=param_scale,
                         )
+                        cur_slot["theta"] = new_th
+                        cur_slot["v_mom"] = new_v
 
                     # Promote QD explorer if it discovers a strictly stronger basin than exploiter theta!
                     if best_exp_ret > main_max_ret + max(5.0, 0.05 * abs(main_max_ret)) and encoder_cpu is None:
@@ -1524,8 +1565,8 @@ def train(argv=None):
                             obs_std=obs_std,
                         )
                         if ver_rets[0] > ver_rets[1] + max(5.0, 0.03 * abs(ver_rets[1])):
-                            # Archive old theta basin, reward curiosity score, promote explorer, and branch a fresh novel explorer!
-                            map_archive.record_emitter_outcome(exp_parent_idx, True)
+                            # Archive old theta basin, reward curiosity score, promote explorer, and reseed this emitter!
+                            map_archive.record_emitter_outcome(emitter_pool.slots[active_emitter_idx]["parent_idx"], True)
                             old_sig = compute_action_signatures(
                                 theta, ref_obs, policy_cls, policy_kwargs, env_info["action_type"], obs_mean, obs_std
                             )[0]
@@ -1542,13 +1583,20 @@ def train(argv=None):
                                 fresh_pool, ref_obs, policy_cls, policy_kwargs, env_info["action_type"], obs_mean, obs_std
                             )
                             fp_nov = diversity_archive.functional_novelty(fp_sigs, k=5)
-                            theta_exp = fresh_pool[int(torch.argmax(fp_nov).item())].clone()
-                            v_mom_exp.zero_()
-                            exp_best_ret = -float("inf")
-                            exp_stall_iters = 0
-                            exp_age_iters = 0
-                            exp_parent_idx = -1
-                            exp_improved_archive = False
+                            emitter_pool.reseed_slot(
+                                active_emitter_idx,
+                                fresh_pool[int(torch.argmax(fp_nov).item())].clone(),
+                                parent_idx=-1,
+                            )
+
+                    # Keep legacy single-slot mirrors synced with active slot for checkpoint compatibility
+                    cur_slot = emitter_pool.slots[active_emitter_idx]
+                    theta_exp = cur_slot["theta"]
+                    v_mom_exp = cur_slot["v_mom"]
+                    exp_best_ret = float(cur_slot["best_ret"])
+                    exp_stall_iters = int(cur_slot["stall_iters"])
+                    exp_parent_idx = int(cur_slot["parent_idx"])
+                    exp_improved_archive = bool(cur_slot["improved_archive"])
 
             # 7. Concise logging (every warmup iter, every 5 post-warmup iters, on GT leap, or eval iter).
             should_eval = (not is_warmup) and (
