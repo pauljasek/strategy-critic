@@ -3,7 +3,7 @@ from typing import Sequence
 import torch
 import torch.nn as nn
 
-from policy_model import PolicyModel
+from policy_model import CNNPolicyModel, PolicyModel
 
 
 ACT_TO_ID = {
@@ -29,18 +29,33 @@ class LayerParamSlice:
     out_dim: int
     src_layer: int
     dst_layer: int
+    spatial_h: int = 1
+    spatial_w: int = 1
+    edge_kind: str = "linear"
+
+    @property
+    def spatial_size(self) -> int:
+        return self.spatial_h * self.spatial_w
 
 
 class PolicyGraphSpec(nn.Module):
-    """Exact neuron-graph topology derived dynamically from an MLP PolicyModel.
+    """Exact neuron/channel graph topology derived dynamically from an MLP or CNN+MLP policy.
 
-    Nodes correspond to neurons across all layers (index 0 in sequence tensors is
-    reserved for the [CLS] global readout token; neurons occupy indices 1..N).
-    Hidden neurons intentionally carry no within-layer index embedding so models
-    built on this spec remain strictly invariant to hidden-neuron permutations.
+    - For MLP layers (`Linear`), nodes are neurons and edges carry a 1x1 scalar weight (`spatial_size=1`).
+    - For Conv2d layers, nodes are channels and edges carry a `(k_h, k_w)` spatial kernel (`spatial_size=k_h*k_w`).
+    - For `AdaptiveAvgPool2d(p_h, p_w) -> Linear` bridge layers, edges connect conv channel nodes to
+      MLP hidden neuron nodes with a `(p_h, p_w)` spatial weight vector (`spatial_size=p_h*p_w`).
+
+    Hidden channels and hidden MLP neurons intentionally carry NO within-layer index embedding so models
+    built on this spec are strictly invariant to both conv-channel permutations and MLP-neuron permutations.
     """
 
-    def __init__(self, layer_dims: Sequence[int], activation: str = "tanh"):
+    def __init__(
+        self,
+        layer_dims: Sequence[int],
+        activation: str = "tanh",
+        edge_specs: Sequence[tuple[int, int, str]] | None = None,
+    ):
         super().__init__()
         if len(layer_dims) < 2:
             raise ValueError("layer_dims must contain at least input and output sizes.")
@@ -51,10 +66,18 @@ class PolicyGraphSpec(nn.Module):
         self.activation = activation
         self.num_layers = len(self.layer_dims)
         self.num_weight_layers = self.num_layers - 1
+        if edge_specs is None:
+            self.edge_specs = tuple((1, 1, "linear") for _ in range(self.num_weight_layers))
+        else:
+            if len(edge_specs) != self.num_weight_layers:
+                raise ValueError(
+                    f"Expected {self.num_weight_layers} edge_specs, got {len(edge_specs)}."
+                )
+            self.edge_specs = tuple((int(sh), int(sw), str(kind)) for sh, sw, kind in edge_specs)
+
         self.num_nodes = sum(self.layer_dims)
         self.num_seq_nodes = self.num_nodes + 1  # prepend [CLS] token at index 0
 
-        # Neuron slices (0-indexed over neuron nodes, and +1 for sequence tensors with [CLS])
         layer_offsets = []
         cursor = 0
         for d in self.layer_dims:
@@ -63,19 +86,20 @@ class PolicyGraphSpec(nn.Module):
         self.layer_offsets = tuple(layer_offsets)
         self.seq_layer_offsets = tuple((s + 1, e + 1) for s, e in layer_offsets)
 
-        # Canonical flat parameter slices aligned with PolicyModel.flatten_parameters()
         param_slices = []
         p_cursor = 0
         num_fwd_edges = 0
         for layer_idx in range(self.num_weight_layers):
             in_dim = self.layer_dims[layer_idx]
             out_dim = self.layer_dims[layer_idx + 1]
-            w_size = out_dim * in_dim
+            sh, sw, kind = self.edge_specs[layer_idx]
+            spatial_size = sh * sw
+            w_size = out_dim * in_dim * spatial_size
             w_start, w_end = p_cursor, p_cursor + w_size
             p_cursor = w_end
             b_start, b_end = p_cursor, p_cursor + out_dim
             p_cursor = b_end
-            num_fwd_edges += w_size
+            num_fwd_edges += out_dim * in_dim
             param_slices.append(
                 LayerParamSlice(
                     w_start=w_start,
@@ -86,6 +110,9 @@ class PolicyGraphSpec(nn.Module):
                     out_dim=out_dim,
                     src_layer=layer_idx,
                     dst_layer=layer_idx + 1,
+                    spatial_h=sh,
+                    spatial_w=sw,
+                    edge_kind=kind,
                 )
             )
         self.param_slices = tuple(param_slices)
@@ -127,7 +154,7 @@ class PolicyGraphSpec(nn.Module):
         self.register_buffer("node_act_ids", node_act_ids)
 
         # Pair type matrix for Graphormer structural attention bias:
-        # groups: 0 = [CLS], 1..num_layers = neuron layers 0..num_layers-1
+        # groups: 0 = [CLS], 1..num_layers = layers 0..num_layers-1
         num_groups = self.num_layers + 1
         seq_group_ids = torch.zeros(self.num_seq_nodes, dtype=torch.long)
         for layer_idx, (s_start, s_end) in enumerate(self.seq_layer_offsets):
@@ -139,19 +166,22 @@ class PolicyGraphSpec(nn.Module):
         self.register_buffer("is_self", is_self)
 
     @classmethod
-    def from_policy_model(cls, policy_model: PolicyModel) -> "PolicyGraphSpec":
-        return cls(layer_dims=policy_model.layer_dims, activation=policy_model.activation_name)
+    def from_policy_model(cls, policy_model: PolicyModel | CNNPolicyModel) -> "PolicyGraphSpec":
+        return cls(
+            layer_dims=policy_model.layer_dims,
+            activation=policy_model.activation_name,
+            edge_specs=getattr(policy_model, "edge_specs", None),
+        )
 
-    def pack_models(self, policy_models: Sequence[PolicyModel]) -> torch.Tensor:
-        """Stack canonical flat parameter tensors from a sequence of PolicyModels while preserving autograd."""
+    def pack_models(self, policy_models: Sequence[PolicyModel | CNNPolicyModel]) -> torch.Tensor:
         return torch.stack([model.flatten_parameters() for model in policy_models], dim=0)
 
-    def unpack_to_graph(self, flat_params: torch.Tensor) -> tuple[torch.Tensor, list[torch.Tensor]]:
-        """Slice flat parameter batch [B, P] into differentiable node biases [B, N] and layer weight blocks.
+    def unpack_to_spatial_graph(self, flat_params: torch.Tensor) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        """Slice flat parameter batch [B, P] into differentiable node biases [B, N] and 4D spatial edge blocks.
 
         Returns:
-            node_biases: [B, num_nodes] (zeros on input layer neurons)
-            weight_blocks: list of length num_weight_layers, each [B, out_dim, in_dim]
+            node_biases: [B, num_nodes] (zeros on input layer)
+            spatial_weight_blocks: list of length num_weight_layers, each [B, out_dim, in_dim, spatial_size]
         """
         if flat_params.dim() == 1:
             flat_params = flat_params.unsqueeze(0)
@@ -164,9 +194,22 @@ class PolicyGraphSpec(nn.Module):
         bias_parts = [flat_params.new_zeros(batch_size, self.layer_dims[0])]
         weight_blocks = []
         for sl in self.param_slices:
-            w = flat_params[:, sl.w_start : sl.w_end].view(batch_size, sl.out_dim, sl.in_dim)
+            w = flat_params[:, sl.w_start : sl.w_end].view(batch_size, sl.out_dim, sl.in_dim, sl.spatial_size)
             b = flat_params[:, sl.b_start : sl.b_end]
             weight_blocks.append(w)
             bias_parts.append(b)
         node_biases = torch.cat(bias_parts, dim=1)
         return node_biases, weight_blocks
+
+    def unpack_to_graph(self, flat_params: torch.Tensor) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        """Backwards-compatible unpack returning [B, out_dim, in_dim] for linear layers and native shapes for conv."""
+        node_biases, spatial_blocks = self.unpack_to_spatial_graph(flat_params)
+        out_blocks = []
+        for sl, w4 in zip(self.param_slices, spatial_blocks):
+            if sl.edge_kind == "linear":
+                out_blocks.append(w4.squeeze(-1))
+            elif sl.edge_kind == "conv2d":
+                out_blocks.append(w4.view(w4.shape[0], sl.out_dim, sl.in_dim, sl.spatial_h, sl.spatial_w))
+            else:
+                out_blocks.append(w4.view(w4.shape[0], sl.out_dim, sl.in_dim * sl.spatial_size))
+        return node_biases, out_blocks

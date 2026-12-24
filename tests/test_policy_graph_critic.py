@@ -1,20 +1,22 @@
 import time
+import numpy as np
 import torch
 
+from policy import Policy
 from policy_graph import PolicyGraphSpec
-from policy_model import PolicyModel
-from replay_buffer import PolicyReplayBuffer
-from rollout_manager import RolloutManager
+from policy_model import CNNPolicyModel, PolicyModel
+from replay_buffer import AntitheticPairBuffer, PolicyReplayBuffer
+from rollout_manager import RolloutManager, inspect_env
 from strategy_critic_model import (
     StrategyCriticEnsemble,
     StrategyCriticModel,
-    hl_gauss_targets,
     pairwise_ranking_loss,
+    symexp,
+    symlog,
 )
 
 
 def permute_hidden_layer(model: PolicyModel, hidden_idx: int, perm: torch.Tensor) -> PolicyModel:
-    """Return a copy of `model` with hidden layer `hidden_idx` (0-indexed among hidden layers) permuted."""
     clone = PolicyModel(
         input_dim=model.input_dim,
         hidden_dims=model.hidden_dims,
@@ -29,25 +31,6 @@ def permute_hidden_layer(model: PolicyModel, hidden_idx: int, perm: torch.Tensor
         in_layer.weight.copy_(in_layer.weight[perm])
         in_layer.bias.copy_(in_layer.bias[perm])
         out_layer.weight.copy_(out_layer.weight[:, perm])
-    return clone
-
-
-def flip_hidden_signs(model: PolicyModel, hidden_idx: int, signs: torch.Tensor) -> PolicyModel:
-    """Return a copy of `model` with hidden neuron signs flipped (exact symmetry for odd activations like tanh)."""
-    clone = PolicyModel(
-        input_dim=model.input_dim,
-        hidden_dims=model.hidden_dims,
-        action_dim=model.action_dim,
-        activation=model.activation_name,
-        orthogonal_init=False,
-    )
-    clone.load_state_dict(model.state_dict())
-    with torch.no_grad():
-        in_layer = clone.layers[hidden_idx]
-        out_layer = clone.layers[hidden_idx + 1]
-        in_layer.weight.mul_(signs.unsqueeze(1))
-        in_layer.bias.mul_(signs)
-        out_layer.weight.mul_(signs.unsqueeze(0))
     return clone
 
 
@@ -79,7 +62,7 @@ def test_topology_bijection_standard_cartpole():
 
 def test_hidden_neuron_permutation_invariance():
     torch.manual_seed(7)
-    model = PolicyModel(input_dim=4, hidden_dims=(8, 6), action_dim=2, activation="tanh")
+    model = PolicyModel(input_dim=8, hidden_dims=(12, 10), action_dim=4, activation="tanh")
     with torch.no_grad():
         for layer in model.layers:
             layer.weight.normal_(std=0.7)
@@ -92,60 +75,22 @@ def test_hidden_neuron_permutation_invariance():
         d_edge=8,
         num_layers=3,
         num_heads=4,
-        num_probes=16,
-        sign_equivariant=True,
         dropout=0.0,
         head_dropout=0.0,
     )
     critic.eval()
 
-    perm0 = torch.randperm(8)
-    perm1 = torch.randperm(6)
+    perm0 = torch.randperm(12)
+    perm1 = torch.randperm(10)
     permuted = permute_hidden_layer(permute_hidden_layer(model, 0, perm0), 1, perm1)
 
-    obs = torch.randn(10, 4)
+    obs = torch.randn(10, 8)
     assert torch.allclose(model(obs), permuted(obs), atol=1e-5)
 
     with torch.no_grad():
         y_orig = critic(model.flatten_parameters())
         y_perm = critic(permuted.flatten_parameters())
     assert torch.allclose(y_orig, y_perm, atol=1e-5), f"orig={y_orig.item()} perm={y_perm.item()}"
-
-
-def test_hidden_neuron_sign_flip_invariance():
-    """Verify exact invariance to all 2^H hidden-neuron sign flips for tanh policies."""
-    torch.manual_seed(13)
-    model = PolicyModel(input_dim=4, hidden_dims=(8, 6), action_dim=2, activation="tanh")
-    with torch.no_grad():
-        for layer in model.layers:
-            layer.weight.normal_(std=0.7)
-            layer.bias.normal_(std=0.3)
-
-    spec = PolicyGraphSpec.from_policy_model(model)
-    critic = StrategyCriticModel(
-        graph_spec=spec,
-        d_model=24,
-        d_edge=8,
-        num_layers=3,
-        num_heads=4,
-        num_probes=16,
-        sign_equivariant=True,
-        dropout=0.0,
-        head_dropout=0.0,
-    )
-    critic.eval()
-
-    signs0 = torch.where(torch.rand(8) > 0.5, 1.0, -1.0)
-    signs1 = torch.where(torch.rand(6) > 0.5, 1.0, -1.0)
-    flipped = flip_hidden_signs(flip_hidden_signs(model, 0, signs0), 1, signs1)
-
-    obs = torch.randn(10, 4)
-    assert torch.allclose(model(obs), flipped(obs), atol=1e-5)
-
-    with torch.no_grad():
-        y_orig = critic(model.flatten_parameters())
-        y_flip = critic(flipped.flatten_parameters())
-    assert torch.allclose(y_orig, y_flip, atol=1e-5), f"orig={y_orig.item()} flip={y_flip.item()}"
 
 
 def test_input_and_output_non_invariance():
@@ -158,7 +103,7 @@ def test_input_and_output_non_invariance():
 
     spec = PolicyGraphSpec.from_policy_model(model)
     critic = StrategyCriticModel(
-        graph_spec=spec, d_model=24, d_edge=8, num_layers=3, num_heads=4, num_probes=16, head_dropout=0.0
+        graph_spec=spec, d_model=24, d_edge=8, num_layers=3, num_heads=4, head_dropout=0.0
     )
     critic.eval()
 
@@ -183,7 +128,7 @@ def test_input_and_output_non_invariance():
 
 def test_ensemble_lcb_differentiability_and_batch_independence():
     torch.manual_seed(19)
-    models = [PolicyModel(input_dim=4, hidden_dims=(8, 6), action_dim=2, activation="tanh") for _ in range(4)]
+    models = [PolicyModel(input_dim=11, hidden_dims=(8, 6), action_dim=3, activation="tanh") for _ in range(4)]
     spec = PolicyGraphSpec.from_policy_model(models[0])
     ensemble = StrategyCriticEnsemble(
         graph_spec=spec,
@@ -192,19 +137,16 @@ def test_ensemble_lcb_differentiability_and_batch_independence():
         d_edge=8,
         num_layers=3,
         num_heads=4,
-        num_probes=16,
         head_dropout=0.0,
     )
     ensemble.eval()
 
-    # Batch independence
     batch_flat = spec.pack_models(models).detach()
     with torch.no_grad():
         y_batch = ensemble(batch_flat, lcb_beta=0.5)
         y_singles = torch.cat([ensemble(batch_flat[i : i + 1], lcb_beta=0.5) for i in range(4)], dim=0)
     assert torch.allclose(y_batch, y_singles, atol=1e-5)
 
-    # Differentiability w.r.t. every policy weight and bias through LCB, with critic frozen
     for p in ensemble.parameters():
         p.requires_grad_(False)
     live_batch = spec.pack_models(models)
@@ -221,19 +163,54 @@ def test_ensemble_lcb_differentiability_and_batch_independence():
         assert c_p.grad is None, f"Frozen critic param {c_name} unexpectedly got grad"
 
 
-def test_hl_gauss_and_ranking_losses():
-    edges = torch.linspace(0.0, 6.0, 33)
-    centers = 0.5 * (edges[:-1] + edges[1:])
-    targets = torch.tensor([0.5, 2.5, 5.5])
-    probs = hl_gauss_targets(targets, edges, sigma=0.75 * float(edges[1] - edges[0]))
-    assert probs.shape == (3, 32)
-    assert torch.allclose(probs.sum(dim=-1), torch.ones(3), atol=1e-5)
-    expected = (probs * centers.unsqueeze(0)).sum(dim=-1)
-    assert torch.allclose(expected, targets, atol=0.08)
+def test_symlog_signed_returns_and_ranking_loss():
+    vals = torch.tensor([-1500.0, -500.0, -5.0, 0.0, 10.0, 500.0, 9000.0])
+    rec = symexp(symlog(vals))
+    assert torch.allclose(rec, vals, rtol=1e-4, atol=1e-4)
 
-    good_preds = torch.tensor([1.0, 3.0, 5.0])
-    bad_preds = torch.tensor([5.0, 3.0, 1.0])
+    targets = torch.tensor([-2.0, 0.0, 2.0])
+    good_preds = torch.tensor([-1.5, 0.1, 1.8])
+    bad_preds = torch.tensor([1.8, 0.1, -1.5])
     assert pairwise_ranking_loss(good_preds, targets) < pairwise_ranking_loss(bad_preds, targets)
+
+
+def test_continuous_env_inspect_and_rollout():
+    info = inspect_env("Pendulum-v1")
+    assert info["obs_dim"] == 3
+    assert info["action_type"] == "continuous"
+    assert info["action_dim"] == 1
+    assert np.allclose(info["action_low"], [-2.0])
+    assert np.allclose(info["action_high"], [2.0])
+
+    model = PolicyModel(input_dim=3, hidden_dims=(16, 16), action_dim=1, activation="tanh")
+    pol = Policy(
+        policy_model=model,
+        deterministic=True,
+        action_type="continuous",
+        action_low=info["action_low"],
+        action_high=info["action_high"],
+    )
+    act = pol(np.zeros(3, dtype=np.float32))
+    assert act.shape == (1,)
+    assert -2.0 <= float(act[0]) <= 2.0
+
+    flat = model.flatten_parameters().detach().unsqueeze(0).expand(2, -1)
+    with RolloutManager(num_rollout_workers=1, env_id="Pendulum-v1") as rm:
+        _, mean_rets, _ = rm.rollout_flat(
+            flat_params_cpu=flat,
+            layer_dims=model.layer_dims,
+            activation="tanh",
+            deterministic=True,
+            episodes_per_policy=1,
+            base_seed=42,
+            shared_env_seeds=True,
+            action_type="continuous",
+            action_low=info["action_low"],
+            action_high=info["action_high"],
+        )
+    assert len(mean_rets) == 2
+    assert abs(mean_rets[0] - mean_rets[1]) < 1e-4
+    assert mean_rets[0] < 0.0
 
 
 class _ConstantPolicy:
@@ -253,7 +230,6 @@ def test_rollout_manager_alignment_and_truncated_flag():
 
     assert len(trajs) == 4
     assert len(mean_rets) == 4
-    # Shared env seeds ensure identical initial observation for all 4 policies.
     for idx in range(1, 4):
         assert torch.allclose(trajs[0]["obs"][0], trajs[idx]["obs"][0])
     for idx, traj in enumerate(trajs):
@@ -275,53 +251,17 @@ def test_replay_buffer_ring_wrap_and_top_k():
     assert top_p.shape == (2, 3)
 
 
-def test_cpu_forward_backward_speed_standard_cartpole():
-    model = PolicyModel(input_dim=4, hidden_dims=(64, 64), action_dim=2, activation="tanh")
-    spec = PolicyGraphSpec.from_policy_model(model)
-    critic = StrategyCriticModel(
-        graph_spec=spec, d_model=24, d_edge=8, num_layers=3, num_heads=4, num_probes=32, num_bins=32
-    )
-    params = torch.randn(16, spec.total_params, requires_grad=True)
-
-    out = critic(params)
-    out.sum().backward()
-    params.grad = None
-
-    t0 = time.perf_counter()
-    out = critic(params)
-    out.sum().backward()
-    elapsed = time.perf_counter() - t0
-    assert torch.isfinite(out).all()
-    assert torch.isfinite(params.grad).all()
-    print(f"\n[Benchmark] B=16, SignEq Probing GT (d=24, e=8, L=3, K=32) fwd+bwd on CPU: {elapsed*1000:.1f} ms")
-
-
-def test_nonlinear_policy_behavior_generalization():
-    """Verify the upgraded critic generalizes out-of-sample on a nonlinear policy-behavior target."""
+def test_three_hop_composition_generalization():
     torch.manual_seed(0)
     kw = dict(input_dim=4, hidden_dims=(16, 16), action_dim=2, activation="tanh")
     models = [PolicyModel(**kw) for _ in range(192)]
     spec = PolicyGraphSpec.from_policy_model(models[0])
     flat = spec.pack_models(models).detach()
 
-    # Nonlinear ground-truth score depending on policy action probabilities on CartPole-like states
-    eval_states = torch.tensor(
-        [
-            [0.0, 0.0, 0.08, 0.4],
-            [0.0, 0.0, -0.08, -0.4],
-            [0.2, 0.5, 0.05, 0.2],
-            [-0.2, -0.5, -0.05, -0.2],
-        ],
-        dtype=torch.float32,
-    )
-    desired_actions = torch.tensor([1, 0, 1, 0], dtype=torch.long)
-    targets = []
     with torch.no_grad():
-        for m in models:
-            probs = torch.softmax(m(eval_states), dim=-1)
-            score = probs[torch.arange(4), desired_actions].mean()
-            targets.append(float(10.0 + 490.0 * (score ** 2)))
-    targets_t = torch.tensor(targets, dtype=torch.float32)
+        _, wb = spec.unpack_to_graph(flat)
+        eff = wb[2] @ wb[1] @ wb[0]
+        target = -200.0 + 150.0 * ((eff[:, 1, 2] - eff[:, 0, 2]) + 0.5 * (eff[:, 1, 3] - eff[:, 0, 3]))
 
     critic = StrategyCriticModel(
         graph_spec=spec,
@@ -329,14 +269,13 @@ def test_nonlinear_policy_behavior_generalization():
         d_edge=8,
         num_layers=3,
         num_heads=4,
-        num_probes=16,
-        num_bins=32,
+        return_transform="symlog",
         head_dropout=0.0,
     )
-    critic.init_probing_states_from_obs(eval_states.repeat(4, 1), noise_std=0.05)
-    opt = torch.optim.AdamW(critic.parameters(), lr=3e-3, weight_decay=1e-4)
     tr_x, va_x = flat[:128], flat[128:]
-    tr_y, va_y = targets_t[:128], targets_t[128:]
+    tr_y, va_y = target[:128], target[128:]
+    critic.set_return_stats_from_raw(tr_y)
+    opt = torch.optim.AdamW(critic.parameters(), lr=3e-3, weight_decay=1e-4)
 
     for _ in range(25):
         critic.train()
@@ -352,8 +291,312 @@ def test_nonlinear_policy_behavior_generalization():
     critic.eval()
     with torch.no_grad():
         pred = critic(va_x)
-        tgt = critic.transform_return(va_y)
+        tgt = critic.normalize_return(va_y)
         p_c = pred - pred.mean()
         y_c = tgt - tgt.mean()
         corr = float((p_c * y_c).sum() / (torch.sqrt((p_c * p_c).sum() * (y_c * y_c).sum()) + 1e-8))
-    assert corr > 0.90, f"Expected out-of-sample nonlinear policy correlation > 0.90, got {corr:.3f}"
+    assert corr > 0.85, f"Expected out-of-sample 3-hop correlation > 0.85, got {corr:.3f}"
+
+
+def test_cpu_forward_backward_speed_standard_cartpole():
+    model = PolicyModel(input_dim=4, hidden_dims=(64, 64), action_dim=2, activation="tanh")
+    spec = PolicyGraphSpec.from_policy_model(model)
+    critic = StrategyCriticModel(graph_spec=spec, d_model=24, d_edge=8, num_layers=3, num_heads=4)
+    params = torch.randn(16, spec.total_params, requires_grad=True)
+
+    out = critic(params)
+    out.sum().backward()
+    params.grad = None
+
+    t0 = time.perf_counter()
+    out = critic(params)
+    out.sum().backward()
+    elapsed = time.perf_counter() - t0
+    assert torch.isfinite(out).all()
+    assert torch.isfinite(params.grad).all()
+    print(f"\n[Benchmark] B=16, Simplified GT (d=24, e=8, L=3) fwd+bwd on CPU: {elapsed*1000:.1f} ms")
+
+
+def _permute_cnn_model(model: CNNPolicyModel, conv_perms: list[torch.Tensor], mlp_perms: list[torch.Tensor]) -> CNNPolicyModel:
+    clone = CNNPolicyModel(
+        in_channels=model.in_channels,
+        conv_specs=model.conv_specs,
+        pool_grid=model.pool_grid,
+        mlp_hidden_dims=model.mlp_hidden_dims,
+        action_dim=model.action_dim,
+        activation=model.activation_name,
+        orthogonal_init=False,
+    )
+    clone.load_state_dict(model.state_dict())
+    p_h, p_w = model.pool_grid
+    with torch.no_grad():
+        for i, perm in enumerate(conv_perms):
+            # Permute output channels of conv i
+            clone.conv_layers[i].weight.copy_(clone.conv_layers[i].weight[perm])
+            clone.conv_layers[i].bias.copy_(clone.conv_layers[i].bias[perm])
+            if i + 1 < len(clone.conv_layers):
+                # Permute input channels of conv i+1
+                clone.conv_layers[i + 1].weight.copy_(clone.conv_layers[i + 1].weight[:, perm, :, :])
+            else:
+                # Permute channel blocks of AdaptiveAvgPool2d -> Linear bridge
+                w_lin = clone.linear_layers[0].weight
+                out_d = w_lin.shape[0]
+                c_last = perm.numel()
+                w_view = w_lin.view(out_d, c_last, p_h * p_w)
+                clone.linear_layers[0].weight.copy_(w_view[:, perm, :].reshape(out_d, -1))
+        for j, perm in enumerate(mlp_perms):
+            clone.linear_layers[j].weight.copy_(clone.linear_layers[j].weight[perm])
+            clone.linear_layers[j].bias.copy_(clone.linear_layers[j].bias[perm])
+            clone.linear_layers[j + 1].weight.copy_(clone.linear_layers[j + 1].weight[:, perm])
+    return clone
+
+
+def test_cnn_topology_and_exact_channel_permutation_invariance():
+    torch.manual_seed(31)
+    model = CNNPolicyModel(
+        in_channels=3,
+        conv_specs=((6, 5, 2, 2), (8, 3, 2, 1), (10, 3, 2, 1)),
+        pool_grid=(2, 2),
+        mlp_hidden_dims=(12,),
+        action_dim=3,
+        activation="tanh",
+    )
+    with torch.no_grad():
+        for layer in model.layers:
+            layer.weight.normal_(std=0.2)
+            layer.bias.normal_(std=0.1)
+
+    spec = PolicyGraphSpec.from_policy_model(model)
+    assert spec.layer_dims == (3, 6, 8, 10, 12, 3)
+    assert spec.num_nodes == 42
+    assert spec.total_params == model.num_parameters()
+
+    critic = StrategyCriticModel(
+        graph_spec=spec, d_model=24, d_edge=8, num_layers=3, num_heads=4, head_dropout=0.0
+    )
+    critic.eval()
+
+    conv_perms = [torch.randperm(6), torch.randperm(8), torch.randperm(10)]
+    mlp_perms = [torch.randperm(12)]
+    permuted = _permute_cnn_model(model, conv_perms, mlp_perms)
+
+    # Confirm the two CNN policies compute the exact same function on random images.
+    imgs = torch.randn(4, 3, 48, 48)
+    assert torch.allclose(model(imgs), permuted(imgs), atol=1e-5)
+
+    # Confirm the Graph Transformer critic is strictly invariant to ALL conv-channel & MLP permutations.
+    with torch.no_grad():
+        y_orig = critic(model.flatten_parameters())
+        y_perm = critic(permuted.flatten_parameters())
+    assert torch.allclose(y_orig, y_perm, atol=1e-5), f"orig={y_orig.item()} perm={y_perm.item()}"
+
+
+def test_cnn_io_non_invariance_and_full_differentiability():
+    torch.manual_seed(41)
+    model = CNNPolicyModel(
+        in_channels=3,
+        conv_specs=((8, 5, 2, 2), (10, 3, 2, 1)),
+        pool_grid=(2, 2),
+        mlp_hidden_dims=(12,),
+        action_dim=3,
+        activation="tanh",
+    )
+    with torch.no_grad():
+        for layer in model.layers:
+            layer.weight.normal_(std=0.25)
+            layer.bias.normal_(std=0.1)
+
+    spec = PolicyGraphSpec.from_policy_model(model)
+    critic = StrategyCriticModel(
+        graph_spec=spec, d_model=24, d_edge=8, num_layers=3, num_heads=4, head_dropout=0.0
+    )
+    critic.eval()
+
+    # Swap R <-> B input channels
+    swapped_rgb = CNNPolicyModel(
+        in_channels=3,
+        conv_specs=((8, 5, 2, 2), (10, 3, 2, 1)),
+        pool_grid=(2, 2),
+        mlp_hidden_dims=(12,),
+        action_dim=3,
+        activation="tanh",
+        orthogonal_init=False,
+    )
+    swapped_rgb.load_state_dict(model.state_dict())
+    with torch.no_grad():
+        swapped_rgb.conv_layers[0].weight.copy_(model.conv_layers[0].weight[:, [2, 1, 0], :, :])
+
+    with torch.no_grad():
+        y_base = critic(model.flatten_parameters())
+        y_rgb = critic(swapped_rgb.flatten_parameters())
+    assert not torch.allclose(y_base, y_rgb, atol=1e-4)
+
+    # Full differentiability through every Conv2d filter tap, bias, bridge weight, and output weight.
+    for p in critic.parameters():
+        p.requires_grad_(False)
+    loss = -critic(model.flatten_parameters()).sum()
+    loss.backward()
+    for name, p in model.named_parameters():
+        assert p.grad is not None, f"Missing grad for CNN param {name}"
+        assert torch.isfinite(p.grad).all(), f"Non-finite grad for CNN param {name}"
+        assert float(p.grad.abs().max().item()) > 0.0, f"Zero grad for CNN param {name}"
+
+
+def test_carracing_image_env_and_cnn_critic_benchmark():
+    info = inspect_env("CarRacing-v3")
+    assert info["obs_type"] == "image"
+    assert info["in_channels"] == 3
+    assert info["action_type"] == "continuous"
+    assert info["action_dim"] == 3
+
+    cnn_kwargs = dict(
+        in_channels=3,
+        conv_specs=((16, 5, 2, 2), (32, 3, 2, 1), (32, 3, 2, 1)),
+        pool_grid=(2, 2),
+        mlp_hidden_dims=(64,),
+        action_dim=3,
+        activation="tanh",
+    )
+    model = CNNPolicyModel(**cnn_kwargs)
+    spec = PolicyGraphSpec.from_policy_model(model)
+    assert spec.num_nodes == 150
+    assert spec.total_params == 23555
+
+    critic = StrategyCriticModel(graph_spec=spec, d_model=24, d_edge=8, num_layers=3, num_heads=4)
+    params = torch.randn(16, spec.total_params, requires_grad=True)
+    critic(params).sum().backward()
+    params.grad = None
+    t0 = time.perf_counter()
+    out = critic(params)
+    out.sum().backward()
+    dt = (time.perf_counter() - t0) * 1000
+    assert torch.isfinite(out).all()
+    assert torch.isfinite(params.grad).all()
+    print(f"\n[Benchmark] CarRacing CNN GT (150 nodes, 23555 params) B=16 fwd+bwd on CPU: {dt:.1f} ms")
+
+    with RolloutManager(num_rollout_workers=1, env_id="CarRacing-v3") as rm:
+        t1 = time.perf_counter()
+        _, mean_rets, _ = rm.rollout_flat(
+            flat_params_cpu=model.flatten_parameters().detach().unsqueeze(0),
+            deterministic=True,
+            episodes_per_policy=1,
+            base_seed=42,
+            action_type=info["action_type"],
+            action_low=info["action_low"],
+            action_high=info["action_high"],
+            cnn_kwargs=cnn_kwargs,
+        )
+        print(f"[Benchmark] CarRacing-v3 1 CNN episode rollout: {(time.perf_counter()-t1)*1000:.1f} ms | ret={mean_rets[0]:.1f}")
+    assert len(mean_rets) == 1
+    assert np.isfinite(mean_rets[0])
+
+
+def test_sobolev_pair_diff_loss_and_pair_buffer():
+    torch.manual_seed(7)
+    model = PolicyModel(input_dim=4, hidden_dims=(16, 16), action_dim=2, activation="tanh")
+    spec = PolicyGraphSpec.from_policy_model(model)
+    critic = StrategyCriticModel(
+        graph_spec=spec, d_model=16, d_edge=8, num_layers=2, num_heads=4, head_dropout=0.0
+    )
+    buf = AntitheticPairBuffer(capacity=16, param_dim=spec.total_params)
+    anchor = model.flatten_parameters().detach()
+    eps = torch.randn(10, spec.total_params) * 0.03
+    pos = anchor.unsqueeze(0) + eps
+    neg = anchor.unsqueeze(0) - eps
+    pos_r = torch.linspace(100.0, 200.0, 10)
+    neg_r = torch.linspace(90.0, 180.0, 10)
+    buf.add_pairs(pos, neg, pos_r, neg_r)
+    assert len(buf) == 10
+
+    pp, np_, pr, nr = buf.sample_pairs(6, device=torch.device("cpu"))
+    assert pp.shape == (6, spec.total_params)
+    assert np_.shape == (6, spec.total_params)
+
+    critic.set_return_stats_from_raw(torch.cat([pos_r, neg_r]))
+    loss = critic.compute_pair_diff_loss(pp, np_, pr, nr)
+    assert torch.isfinite(loss)
+    loss.backward()
+    has_grad = any(p.grad is not None and float(p.grad.abs().max()) > 0.0 for p in critic.parameters())
+    assert has_grad
+
+
+def test_hypersphere_embedding_permutation_invariance_and_repulsion():
+    from policy_diversity import hypersphere_repulsion_loss
+    from train import optimize_policies_via_critic
+
+    torch.manual_seed(17)
+    model = PolicyModel(input_dim=4, hidden_dims=(16, 16), action_dim=2, activation="tanh")
+    with torch.no_grad():
+        for layer in model.layers:
+            layer.bias.normal_(std=0.1)
+    spec = PolicyGraphSpec.from_policy_model(model)
+    ens = StrategyCriticEnsemble(graph_spec=spec, num_critics=2, d_model=16, d_edge=8, num_layers=2, num_heads=4, head_dropout=0.0)
+    ens.eval()
+
+    perm0 = torch.randperm(16)
+    perm1 = torch.randperm(16)
+    permuted = permute_hidden_layer(permute_hidden_layer(model, 0, perm0), 1, perm1)
+
+    p_orig = model.flatten_parameters().detach().unsqueeze(0)
+    p_perm = permuted.flatten_parameters().detach().unsqueeze(0)
+    with torch.no_grad():
+        _, _, z_orig = ens.forward_mean_std_embed(p_orig)
+        _, _, z_perm = ens.forward_mean_std_embed(p_perm)
+    assert torch.allclose(z_orig.norm(dim=-1), torch.ones(1), atol=1e-5)
+    assert torch.allclose(z_orig, z_perm, atol=1e-5)
+
+    # Start 4 nearly-identical policies and verify hypersphere repulsion separates them inside trust-region ball.
+    inits = p_orig.expand(4, -1).clone() + 1e-3 * torch.randn(4, spec.total_params)
+    max_r = torch.full((4,), 1.0, dtype=torch.float32)
+    with torch.no_grad():
+        _, _, z0 = ens.forward_mean_std_embed(inits)
+        sim0 = (z0 @ z0.T).masked_fill(torch.eye(4, dtype=torch.bool), 0.0).sum() / 12.0
+
+    opt_pols, _, _, _ = optimize_policies_via_critic(
+        critic=ens,
+        init_params=inits,
+        num_steps=15,
+        lr=0.03,
+        lcb_beta=0.0,
+        weight_reg=0.0,
+        trust_reg=0.0,
+        grad_clip=1.0,
+        device=torch.device("cpu"),
+        max_step_radii=max_r,
+        diversity_weight=1.0,
+        archive_embeddings=z_orig,
+    )
+    # Strictly bounded inside trust-region ball (no weight explosion!)
+    step_norms = (opt_pols - inits).norm(dim=-1)
+    assert torch.all(step_norms <= 1.0 + 1e-4)
+    with torch.no_grad():
+        _, _, z1 = ens.forward_mean_std_embed(opt_pols)
+        sim1 = (z1 @ z1.T).masked_fill(torch.eye(4, dtype=torch.bool), 0.0).sum() / 12.0
+    assert float(sim1.item()) < float(sim0.item()) - 0.05, f"Expected repulsion to reduce cosine sim: {sim0:.3f} -> {sim1:.3f}"
+
+
+def test_functional_diverse_warmup_covers_action_space():
+    from policy_diversity import compute_action_signatures, select_diverse_policies_functional
+    from train import make_random_policy_params
+
+    torch.manual_seed(23)
+    kw = dict(input_dim=6, hidden_dims=(16, 16), action_dim=3, activation="tanh")
+    ref_obs = torch.randn(12, 6)
+    pool = make_random_policy_params(64, kw, output_gains=(0.05, 0.1, 0.25, 0.5), output_bias_stds=(0.0, 0.05, 0.25, 0.75))
+
+    sel, sel_sigs = select_diverse_policies_functional(
+        pool_params=pool,
+        num_select=16,
+        ref_obs=ref_obs,
+        policy_cls=PolicyModel,
+        policy_kwargs=kw,
+        action_type="continuous",
+    )
+    naive_sigs = compute_action_signatures(pool[:16], ref_obs, PolicyModel, kw, action_type="continuous")
+    div_sel = float(torch.pdist(sel_sigs).mean().item())
+    div_naive = float(torch.pdist(naive_sigs).mean().item())
+    assert sel.shape == (16, pool.shape[1])
+    assert div_sel > div_naive * 1.15, f"Expected k-center selection to boost action diversity: {div_sel:.3f} vs {div_naive:.3f}"
+
+
+

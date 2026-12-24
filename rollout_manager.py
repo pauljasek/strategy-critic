@@ -5,18 +5,125 @@ import numpy as np
 
 
 _WORKER_ENVS: dict[str, gym.Env] = {}
+_WORKER_CNN_MODELS: dict[tuple, object] = {}
 
 
 def _init_worker():
     pass
 
 
+def _preprocess_image_obs(obs: np.ndarray, downsample: int = 2) -> np.ndarray:
+    """Fast pure-NumPy HWC uint8 -> CHW float32 [-1, 1] preprocessing with optional block-average downsampling."""
+    arr = np.asarray(obs, dtype=np.float32)
+    if downsample > 1 and arr.ndim == 3 and (arr.shape[0] % downsample == 0) and (arr.shape[1] % downsample == 0):
+        h, w, c = arr.shape
+        arr = arr.reshape(h // downsample, downsample, w // downsample, downsample, c).mean(axis=(1, 3))
+    if arr.ndim == 3:
+        arr = np.transpose(arr, (2, 0, 1))  # HWC -> CHW
+    return (arr / 127.5 - 1.0).astype(np.float32)
+
+
+class _CarRacingWrapper(gym.Wrapper):
+    """Standard fast RL wrapper for CarRacing-v3: 48x48 CHW float32, frame_skip=4, off-track patience."""
+
+    def __init__(self, env: gym.Env, frame_skip: int = 4, downsample: int = 2, neg_patience: int = 25):
+        super().__init__(env)
+        self.frame_skip = int(frame_skip)
+        self.downsample = int(downsample)
+        self.neg_patience = int(neg_patience)
+        self._neg_steps = 0
+        self._macro_steps = 0
+
+    def reset(self, **kwargs):
+        obs, info = self.env.reset(**kwargs)
+        self._neg_steps = 0
+        self._macro_steps = 0
+        return _preprocess_image_obs(obs, self.downsample), info
+
+    def step(self, action):
+        total_r = 0.0
+        terminated = False
+        truncated = False
+        info = {}
+        obs = None
+        for _ in range(self.frame_skip):
+            obs, r, term, trunc, info = self.env.step(action)
+            total_r += float(r)
+            if term or trunc:
+                terminated = bool(term)
+                truncated = bool(trunc)
+                break
+        self._macro_steps += 1
+        if self._macro_steps > 14:
+            if total_r < 0.0:
+                self._neg_steps += 1
+            else:
+                self._neg_steps = 0
+            if self.neg_patience > 0 and self._neg_steps >= self.neg_patience:
+                truncated = True
+        return _preprocess_image_obs(obs, self.downsample), total_r, terminated, truncated, info
+
+
+def _make_env(env_id: str) -> gym.Env:
+    if env_id == "CarRacing-v3-Discrete":
+        base = gym.make("CarRacing-v3", continuous=False)
+        return _CarRacingWrapper(base, frame_skip=4, downsample=2, neg_patience=25)
+    if env_id == "CarRacing-v3":
+        base = gym.make("CarRacing-v3", continuous=True)
+        return _CarRacingWrapper(base, frame_skip=4, downsample=2, neg_patience=25)
+    return gym.make(env_id)
+
+
 def _get_worker_env(env_id: str) -> gym.Env:
     env = _WORKER_ENVS.get(env_id)
     if env is None:
-        env = gym.make(env_id)
+        env = _make_env(env_id)
         _WORKER_ENVS[env_id] = env
     return env
+
+
+def inspect_env(env_id: str) -> dict:
+    """Inspect a Gymnasium environment's observation (vector or image) and action space metadata."""
+    env = _make_env(env_id)
+    try:
+        obs_shape = tuple(int(s) for s in env.observation_space.shape)
+        if len(obs_shape) == 3:
+            obs_type = "image"
+            # Raw CarRacing obs space is (96, 96, 3) HWC -> wrapped to (3, 48, 48) CHW
+            in_channels = int(obs_shape[2]) if obs_shape[2] <= 16 else int(obs_shape[0])
+            obs_dim = in_channels
+        else:
+            obs_type = "vector"
+            in_channels = None
+            obs_dim = int(np.prod(obs_shape))
+
+        if isinstance(env.action_space, gym.spaces.Discrete):
+            return {
+                "env_id": env_id,
+                "obs_type": obs_type,
+                "obs_shape": obs_shape,
+                "obs_dim": obs_dim,
+                "in_channels": in_channels,
+                "action_type": "discrete",
+                "action_dim": int(env.action_space.n),
+                "action_low": None,
+                "action_high": None,
+            }
+        if isinstance(env.action_space, gym.spaces.Box):
+            return {
+                "env_id": env_id,
+                "obs_type": obs_type,
+                "obs_shape": obs_shape,
+                "obs_dim": obs_dim,
+                "in_channels": in_channels,
+                "action_type": "continuous",
+                "action_dim": int(np.prod(env.action_space.shape)),
+                "action_low": env.action_space.low.astype(np.float32).reshape(-1),
+                "action_high": env.action_space.high.astype(np.float32).reshape(-1),
+            }
+        raise ValueError(f"Unsupported action space for {env_id}: {env.action_space}")
+    finally:
+        env.close()
 
 
 def _np_activation(x: np.ndarray, name: str) -> np.ndarray:
@@ -32,7 +139,7 @@ def _np_activation(x: np.ndarray, name: str) -> np.ndarray:
 
 
 class _NumpyMLPPolicy:
-    """Zero-overhead NumPy policy runner built from flat canonical PolicyModel parameters."""
+    """Zero-overhead NumPy MLP policy runner supporting Discrete and continuous Box action spaces."""
 
     def __init__(
         self,
@@ -41,12 +148,31 @@ class _NumpyMLPPolicy:
         activation: str,
         deterministic: bool,
         rng: np.random.Generator,
+        action_type: str = "discrete",
+        action_low: np.ndarray | None = None,
+        action_high: np.ndarray | None = None,
         action_temperature: float = 1.0,
+        action_noise_std: float = 0.0,
+        obs_mean: np.ndarray | None = None,
+        obs_std: np.ndarray | None = None,
     ):
         self.activation = activation
         self.deterministic = deterministic
         self.rng = rng
+        self.action_type = action_type
+        self.action_low = action_low
+        self.action_high = action_high
         self.action_temperature = max(float(action_temperature), 1e-4)
+        self.action_noise_std = float(action_noise_std)
+        self.obs_mean = None if obs_mean is None else np.asarray(obs_mean, dtype=np.float32).reshape(-1)
+        self.obs_std = None if obs_std is None else np.maximum(np.asarray(obs_std, dtype=np.float32).reshape(-1), 1e-2)
+        if action_low is not None and action_high is not None:
+            self.action_scale = 0.5 * (action_high - action_low)
+            self.action_bias = 0.5 * (action_high + action_low)
+        else:
+            self.action_scale = None
+            self.action_bias = None
+
         self.layers: list[tuple[np.ndarray, np.ndarray]] = []
         cursor = 0
         for i in range(len(layer_dims) - 1):
@@ -58,15 +184,91 @@ class _NumpyMLPPolicy:
             cursor += out_d
             self.layers.append((w, b))
 
-    def __call__(self, obs: np.ndarray) -> int:
-        x = np.asarray(obs, dtype=np.float32)
+    def __call__(self, obs: np.ndarray):
+        x = np.asarray(obs, dtype=np.float32).reshape(-1)
+        if self.obs_mean is not None and self.obs_std is not None:
+            x = np.clip((x - self.obs_mean) / self.obs_std, -5.0, 5.0)
         for idx, (w, b) in enumerate(self.layers):
             x = w @ x + b
             if idx < len(self.layers) - 1:
                 x = _np_activation(x, self.activation)
+
+        if self.action_type == "continuous":
+            u = np.tanh(x).astype(np.float32)
+            if (not self.deterministic) and self.action_noise_std > 0.0:
+                u = np.clip(u + self.rng.normal(0.0, self.action_noise_std, size=u.shape).astype(np.float32), -1.0, 1.0)
+            if self.action_scale is not None:
+                return np.clip(self.action_bias + self.action_scale * u, self.action_low, self.action_high).astype(
+                    np.float32
+                )
+            return u
+
         if self.deterministic:
             return int(np.argmax(x))
         scaled = x / self.action_temperature
+        x_shift = scaled - np.max(scaled)
+        probs = np.exp(x_shift)
+        probs /= np.sum(probs)
+        return int(self.rng.choice(len(probs), p=probs))
+
+
+class _WorkerCNNPolicy:
+    """Cached single-thread PyTorch CNN runner fed purely via NumPy flat_params (zero IPC FD sharing)."""
+
+    def __init__(self, flat_params: np.ndarray, cnn_kwargs: dict, cfg: dict, rng: np.random.Generator):
+        import torch
+        from policy_model import CNNPolicyModel
+
+        key = (
+            cnn_kwargs["in_channels"],
+            tuple(tuple(c) for c in cnn_kwargs["conv_specs"]),
+            tuple(cnn_kwargs["pool_grid"]),
+            tuple(cnn_kwargs["mlp_hidden_dims"]),
+            cnn_kwargs["action_dim"],
+            cnn_kwargs["activation"],
+        )
+        model = _WORKER_CNN_MODELS.get(key)
+        if model is None:
+            torch.set_num_threads(1)
+            model = CNNPolicyModel(**cnn_kwargs, orthogonal_init=False)
+            model.eval()
+            _WORKER_CNN_MODELS[key] = model
+
+        model.load_flat_parameters(torch.from_numpy(np.ascontiguousarray(flat_params, dtype=np.float32)))
+        self.torch = torch
+        self.model = model
+        self.rng = rng
+        self.deterministic = bool(cfg["deterministic"])
+        self.action_type = cfg["action_type"]
+        self.action_low = cfg["action_low"]
+        self.action_high = cfg["action_high"]
+        self.action_temperature = max(float(cfg["action_temperature"]), 1e-4)
+        self.action_noise_std = float(cfg["action_noise_std"])
+        if self.action_low is not None and self.action_high is not None:
+            self.action_scale = 0.5 * (self.action_high - self.action_low)
+            self.action_bias = 0.5 * (self.action_high + self.action_low)
+        else:
+            self.action_scale = None
+            self.action_bias = None
+
+    def __call__(self, obs: np.ndarray):
+        with self.torch.no_grad():
+            t = self.torch.from_numpy(np.ascontiguousarray(obs, dtype=np.float32))
+            raw = self.model(t).numpy()
+
+        if self.action_type == "continuous":
+            u = np.tanh(raw).astype(np.float32)
+            if (not self.deterministic) and self.action_noise_std > 0.0:
+                u = np.clip(u + self.rng.normal(0.0, self.action_noise_std, size=u.shape).astype(np.float32), -1.0, 1.0)
+            if self.action_scale is not None:
+                return np.clip(self.action_bias + self.action_scale * u, self.action_low, self.action_high).astype(
+                    np.float32
+                )
+            return u
+
+        if self.deterministic:
+            return int(np.argmax(raw))
+        scaled = raw / self.action_temperature
         x_shift = scaled - np.max(scaled)
         probs = np.exp(x_shift)
         probs /= np.sum(probs)
@@ -77,22 +279,33 @@ def rollout_worker_fn(args):
     env_id, payload, episodes, env_seed, action_seed, collect_trajectories = args
     env = _get_worker_env(env_id)
 
-    if isinstance(payload, tuple) and len(payload) == 5 and payload[0] == "flat_mlp":
-        _, flat_params, spec_dict, deterministic, action_temp = payload
+    if isinstance(payload, tuple) and len(payload) == 4 and payload[0] == "flat_mlp":
+        _, flat_params, spec_dict, cfg = payload
         rng = np.random.default_rng(action_seed)
         policy = _NumpyMLPPolicy(
             flat_params=flat_params,
             layer_dims=tuple(spec_dict["layer_dims"]),
             activation=spec_dict["activation"],
-            deterministic=bool(deterministic),
+            deterministic=bool(cfg["deterministic"]),
             rng=rng,
-            action_temperature=float(action_temp),
+            action_type=cfg["action_type"],
+            action_low=cfg["action_low"],
+            action_high=cfg["action_high"],
+            action_temperature=float(cfg["action_temperature"]),
+            action_noise_std=float(cfg["action_noise_std"]),
+            obs_mean=cfg.get("obs_mean"),
+            obs_std=cfg.get("obs_std"),
         )
+    elif isinstance(payload, tuple) and len(payload) == 4 and payload[0] == "flat_cnn":
+        _, flat_params, cnn_kwargs, cfg = payload
+        rng = np.random.default_rng(action_seed)
+        policy = _WorkerCNNPolicy(flat_params=flat_params, cnn_kwargs=cnn_kwargs, cfg=cfg, rng=rng)
     else:
         policy = payload
 
     trajectories = []
     returns = []
+    step_reward_shift = float(cfg.get("step_reward_shift", 0.0)) if isinstance(payload, tuple) and len(payload) == 4 else 0.0
 
     for ep in range(episodes):
         ep_seed = None if env_seed is None else int(env_seed) + ep
@@ -101,9 +314,9 @@ def rollout_worker_fn(args):
         total_return = 0.0
 
         while True:
-            action = policy(obs) if policy is not None else int(env.action_space.sample())
+            action = policy(obs) if policy is not None else env.action_space.sample()
             next_obs, reward, terminated, truncated, info = env.step(action)
-            total_return += float(reward)
+            total_return += float(reward) - step_reward_shift
 
             if collect_trajectories:
                 steps.append((obs, next_obs, action, reward, terminated, truncated))
@@ -128,7 +341,7 @@ def rollout_worker_fn(args):
 
 
 class RolloutManager:
-    """Evaluates distinct policies across a reusable worker pool with zero PyTorch FD sharing."""
+    """Evaluates distinct MLP or CNN policies across a reusable worker pool with zero PyTorch FD sharing."""
 
     def __init__(self, num_rollout_workers: int = 4, env_id: str = "CartPole-v1"):
         self.num_rollout_workers = max(1, int(num_rollout_workers))
@@ -149,7 +362,7 @@ class RolloutManager:
     def rollout_flat(
         self,
         flat_params_cpu,
-        layer_dims: Sequence[int],
+        layer_dims: Sequence[int] | None = None,
         activation: str = "tanh",
         deterministic: bool = False,
         episodes_per_policy: int = 1,
@@ -157,21 +370,34 @@ class RolloutManager:
         collect_trajectories: bool = False,
         env_id: str | None = None,
         shared_env_seeds: bool = False,
+        action_type: str = "discrete",
+        action_low: np.ndarray | None = None,
+        action_high: np.ndarray | None = None,
         action_temperature: float = 1.0,
+        action_noise_std: float = 0.0,
+        cnn_kwargs: dict | None = None,
+        obs_mean: np.ndarray | None = None,
+        obs_std: np.ndarray | None = None,
+        step_reward_shift: float = 0.0,
     ) -> tuple[list[dict], list[float], list[list[float]]]:
-        """Fast FD-leak-free rollout of canonical flat PolicyModel parameters using pure NumPy workers.
-
-        When `shared_env_seeds=True` (Common Random Numbers), every policy in the batch starts
-        from the same initial environment seeds `(base_seed + 0 .. base_seed + episodes - 1)`,
-        reducing variance for pairwise policy comparisons while keeping independent action RNGs.
-        """
+        """Fast FD-leak-free rollout of canonical flat PolicyModel or CNNPolicyModel parameters."""
         arr = np.asarray(
             flat_params_cpu.detach().cpu().numpy() if hasattr(flat_params_cpu, "detach") else flat_params_cpu,
             dtype=np.float32,
         )
         if arr.ndim == 1:
             arr = arr[None, :]
-        spec_dict = {"layer_dims": tuple(int(d) for d in layer_dims), "activation": activation}
+        cfg = {
+            "deterministic": deterministic,
+            "action_type": action_type,
+            "action_low": action_low,
+            "action_high": action_high,
+            "action_temperature": action_temperature,
+            "action_noise_std": action_noise_std,
+            "obs_mean": obs_mean,
+            "obs_std": obs_std,
+            "step_reward_shift": float(step_reward_shift),
+        }
         target_env_id = self.env_id if env_id is None else env_id
 
         tasks = []
@@ -185,7 +411,13 @@ class RolloutManager:
             else:
                 env_seed = int(base_seed) + idx * max(1, episodes_per_policy)
                 action_seed = env_seed
-            payload = ("flat_mlp", arr[idx], spec_dict, deterministic, action_temperature)
+
+            if cnn_kwargs is not None:
+                payload = ("flat_cnn", arr[idx], cnn_kwargs, cfg)
+            else:
+                assert layer_dims is not None
+                spec_dict = {"layer_dims": tuple(int(d) for d in layer_dims), "activation": activation}
+                payload = ("flat_mlp", arr[idx], spec_dict, cfg)
             tasks.append((target_env_id, payload, episodes_per_policy, env_seed, action_seed, collect_trajectories))
 
         outputs = (
@@ -210,7 +442,6 @@ class RolloutManager:
         env_id: str | None = None,
         shared_env_seeds: bool = False,
     ) -> tuple[list[dict], list[float], list[list[float]]]:
-        """Roll out each policy in `policies` and return aligned outputs."""
         target_env_id = self.env_id if env_id is None else env_id
         tasks = []
         for idx, policy in enumerate(policies):

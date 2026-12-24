@@ -209,4 +209,6 @@ __marimo__/
 # Model checkpoints
 checkpoints/
 *.pt
+MUJOCO_LOG.TXT
+
 

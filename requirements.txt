@@ -1,5 +1,5 @@
 torch
 numpy
-gymnasium
+gymnasium[box2d,mujoco]
 tqdm
 pytest
