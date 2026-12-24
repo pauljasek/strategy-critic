@@ -206,9 +206,11 @@ marimo/_static/
 marimo/_lsp/
 __marimo__/
 
-# Model checkpoints
+# Model checkpoints & local agent tracking
 checkpoints/
 *.pt
 MUJOCO_LOG.TXT
+docs/TRACKER.md
+
 
 

@@ -39,6 +39,8 @@ ENV_PRESETS: dict[str, dict] = {
     "Walker2d-v5": {"hidden_dims": [64, 64], "solve_return": 2500.0, "deterministic": True, "sigma": 0.03, "lr": 0.025, "step_reward_shift": 1.0},
     "HalfCheetah-v5": {"hidden_dims": [128, 128], "solve_return": 3000.0, "deterministic": True, "sigma": 0.025, "lr": 0.02},
     "BipedalWalker-v3": {"hidden_dims": [128, 128], "solve_return": 300.0, "deterministic": True, "sigma": 0.025, "lr": 0.02},
+    "BipedalWalkerHardcore-v3": {"hidden_dims": [128, 128], "solve_return": 300.0, "deterministic": True, "sigma": 0.03, "lr": 0.025},
+    "Humanoid-v5": {"hidden_dims": [128, 128], "solve_return": 5000.0, "deterministic": True, "sigma": 0.02, "lr": 0.02, "step_reward_shift": 5.0},
     "CarRacing-v3": {
         "policy_type": "cnn",
         "conv_specs": [(16, 5, 2, 2), (32, 3, 2, 1), (32, 3, 2, 1)],
@@ -445,7 +447,7 @@ def parse_args():
     )
     parser.add_argument("--env-id", type=str, default="CartPole-v1")
     parser.add_argument("--iters", type=int, default=160, help="Post-warmup training iterations")
-    parser.add_argument("--warmup-iters", type=int, default=4, help="Global random-policy warmup iterations")
+    parser.add_argument("--warmup-iters", type=int, default=None, help="Global random-policy warmup iterations (default 4, or 0 when resuming)")
     parser.add_argument("--num-pairs", type=int, default=20, help="Antithetic perturbation pairs per iteration")
     parser.add_argument("--episodes-per-policy", type=int, default=2, help="Rollout episodes averaged per policy")
     parser.add_argument("--num-rollout-workers", type=int, default=4, help="Parallel rollout worker processes")
@@ -519,6 +521,7 @@ def parse_args():
     parser.add_argument("--solve-return", type=float, default=None)
     parser.add_argument("--min-post-warmup-iters", type=int, default=40, help="Minimum post-warmup iters before stopping")
     parser.add_argument("--save-dir", type=str, default="")
+    parser.add_argument("--resume-from", type=str, default="", help="Path to a saved best_checkpoint.pt to resume from")
     parser.add_argument("--stop-when-solved", action="store_true")
     return parser.parse_args()
 
@@ -705,19 +708,41 @@ def train():
     ema_oos_r = 0.0
     gt_wins = 0
     solved = False
+    resumed_obs_mean = None
+    resumed_obs_std = None
+
+    if args.resume_from:
+        ckpt = torch.load(args.resume_from, map_location=device, weights_only=False)
+        if ckpt.get("best_policy_params") is not None:
+            theta = ckpt["best_policy_params"].detach().cpu().float().clone()
+            theta_exp = theta.clone()
+            best_eval_params = theta.clone()
+        if ckpt.get("critic_state_dict") is not None:
+            critic.load_state_dict(ckpt["critic_state_dict"])
+        resumed_obs_mean = ckpt.get("obs_mean")
+        resumed_obs_std = ckpt.get("obs_std")
+        if ckpt.get("best_eval_return") is not None:
+            best_eval_return = float(ckpt["best_eval_return"])
+        print(
+            f"Resumed from {args.resume_from} | best_eval={best_eval_return:.2f} | "
+            f"has_obs_norm={resumed_obs_mean is not None}",
+            flush=True,
+        )
+
+    warmup_iters = int(args.warmup_iters) if args.warmup_iters is not None else (0 if args.resume_from else 4)
 
     if args.save_dir:
         os.makedirs(args.save_dir, exist_ok=True)
 
     with RolloutManager(num_rollout_workers=args.num_rollout_workers, env_id=args.env_id) as rollout_manager:
-        obs_mean = None
-        obs_std = None
+        obs_mean = resumed_obs_mean
+        obs_std = resumed_obs_std
         ref_obs = torch.zeros(0, dtype=torch.float32)
         if (not is_cnn) and (world_model is None):
             om, os_, ref_obs = fit_frozen_obs_stats(
                 rollout_manager, policy_kwargs, graph_spec, env_info, seed=args.seed
             )
-            if not args.no_obs_norm:
+            if obs_mean is None and (not args.no_obs_norm):
                 obs_mean, obs_std = om, os_
                 print(
                     f"Frozen obs norm fitted: mean_range=[{obs_mean.min():.2f}, {obs_mean.max():.2f}] "
@@ -728,16 +753,27 @@ def train():
             ref_obs = collect_image_reference_states(rollout_manager, policy_kwargs, env_info, seed=args.seed)
             print(f"Collected {ref_obs.shape[0]} reference image frames for functional action-space diversity.", flush=True)
 
+        # Seed archive immediately if resuming without warmup.
+        if args.resume_from and warmup_iters == 0 and ref_obs.shape[0] > 0 and world_model is None:
+            theta_sig = compute_action_signatures(
+                theta, ref_obs, policy_cls, policy_kwargs, env_info["action_type"], obs_mean, obs_std
+            )[0]
+            critic.eval()
+            with torch.no_grad():
+                _, _, theta_z = critic.forward_mean_std_embed(theta.unsqueeze(0).to(device))
+            critic.train()
+            diversity_archive.add(theta_sig, embedding=theta_z[0], ret=best_eval_return, force=True)
+
         # Warmup: seed the global Graph Transformer critic & pick best initial policy theta.
         warmup_best_ret = -float("inf")
         warmup_rands = []
         n_warmup_batch = max(16, 2 * args.num_pairs)
 
-        total_iters = args.warmup_iters + args.iters
+        total_iters = warmup_iters + args.iters
         for iter_num in tqdm(range(total_iters), desc=args.env_id):
-            is_warmup = iter_num < args.warmup_iters
-            post_iter = iter_num - args.warmup_iters + 1
-            if args.use_world_model_encoder and args.freeze_encoder_after_warmup and iter_num == args.warmup_iters:
+            is_warmup = iter_num < warmup_iters
+            post_iter = iter_num - warmup_iters + 1
+            if args.use_world_model_encoder and args.freeze_encoder_after_warmup and iter_num == warmup_iters:
                 encoder_frozen = True
 
             # 1. Build candidate batch
@@ -1005,7 +1041,7 @@ def train():
                     warmup_best_ret = iter_best_ret
                     theta = candidate_params[iter_best_idx].clone()
                 # At end of warmup, seed archive with theta and branch theta_exp to the most functionally distinct policy.
-                if iter_num == args.warmup_iters - 1 and ref_obs.shape[0] > 0 and world_model is None:
+                if iter_num == warmup_iters - 1 and ref_obs.shape[0] > 0 and world_model is None:
                     theta_sig = compute_action_signatures(
                         theta, ref_obs, policy_cls, policy_kwargs, env_info["action_type"], obs_mean, obs_std
                     )[0]
