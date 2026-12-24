@@ -310,11 +310,15 @@ def rollout_worker_fn(args):
     has_cfg = isinstance(payload, tuple) and len(payload) == 4
     step_reward_shift = float(cfg.get("step_reward_shift", 0.0)) if has_cfg else 0.0
     collect_bdesc = bool(cfg.get("collect_behavior_desc", False)) if has_cfg else False
+    collect_obs_stats = bool(cfg.get("collect_obs_stats", False)) if has_cfg else False
     b_obs_mean = cfg.get("obs_mean") if has_cfg else None
     b_obs_std = cfg.get("obs_std") if has_cfg else None
     if b_obs_mean is not None and b_obs_std is not None:
         b_obs_mean = np.asarray(b_obs_mean, dtype=np.float32).reshape(-1)
         b_obs_std = np.maximum(np.asarray(b_obs_std, dtype=np.float32).reshape(-1), 1e-2)
+    obs_stat_count = 0
+    obs_stat_sum: np.ndarray | None = None
+    obs_stat_sq: np.ndarray | None = None
 
     for ep in range(episodes):
         ep_seed = None if env_seed is None else int(env_seed) + ep
@@ -323,7 +327,17 @@ def rollout_worker_fn(args):
         total_return = 0.0
         n_steps = 0
 
-        track_b = collect_bdesc and isinstance(obs, np.ndarray) and obs.ndim == 1
+        is_vec_obs = isinstance(obs, np.ndarray) and obs.ndim == 1
+        if collect_obs_stats and is_vec_obs:
+            x0_64 = np.asarray(obs, dtype=np.float64).reshape(-1)
+            if obs_stat_sum is None:
+                obs_stat_sum = np.zeros_like(x0_64, dtype=np.float64)
+                obs_stat_sq = np.zeros_like(x0_64, dtype=np.float64)
+            obs_stat_sum += x0_64
+            obs_stat_sq += x0_64 * x0_64
+            obs_stat_count += 1
+
+        track_b = collect_bdesc and is_vec_obs
         if track_b:
             x0 = np.asarray(obs, dtype=np.float32).reshape(-1)
             if b_obs_mean is not None and b_obs_std is not None:
@@ -337,6 +351,12 @@ def rollout_worker_fn(args):
             next_obs, reward, terminated, truncated, info = env.step(action)
             total_return += float(reward) - step_reward_shift
             n_steps += 1
+
+            if collect_obs_stats and is_vec_obs and (not (terminated or truncated)):
+                xn_64 = np.asarray(next_obs, dtype=np.float64).reshape(-1)
+                obs_stat_sum += xn_64
+                obs_stat_sq += xn_64 * xn_64
+                obs_stat_count += 1
 
             if track_b:
                 xn = np.asarray(next_obs, dtype=np.float32).reshape(-1)
@@ -369,7 +389,8 @@ def rollout_worker_fn(args):
             trajectories.append(traj)
 
     mean_bdesc = np.mean(bdescs, axis=0).astype(np.float32) if bdescs else None
-    return trajectories, float(np.mean(returns)), returns, mean_bdesc, float(np.mean(ep_lens))
+    obs_stats = (obs_stat_count, obs_stat_sum, obs_stat_sq) if (obs_stat_count > 0 and obs_stat_sum is not None) else None
+    return trajectories, float(np.mean(returns)), returns, mean_bdesc, float(np.mean(ep_lens)), obs_stats
 
 
 class RolloutManager:
@@ -381,6 +402,7 @@ class RolloutManager:
         self.pool = None
         self.last_behavior_descs: np.ndarray | None = None
         self.last_ep_lengths: np.ndarray | None = None
+        self.last_obs_stats: tuple[int, np.ndarray, np.ndarray] | None = None
         if self.num_rollout_workers > 1:
             ctx = multiprocessing.get_context("spawn")
             self.pool = ctx.Pool(
@@ -414,6 +436,7 @@ class RolloutManager:
         obs_std: np.ndarray | None = None,
         step_reward_shift: float = 0.0,
         collect_behavior_desc: bool = False,
+        collect_obs_stats: bool = False,
     ) -> tuple[list[dict], list[float], list[list[float]]]:
         """Fast FD-leak-free rollout of canonical flat PolicyModel or CNNPolicyModel parameters."""
         arr = np.asarray(
@@ -433,6 +456,7 @@ class RolloutManager:
             "obs_std": obs_std,
             "step_reward_shift": float(step_reward_shift),
             "collect_behavior_desc": bool(collect_behavior_desc),
+            "collect_obs_stats": bool(collect_obs_stats),
         }
         target_env_id = self.env_id if env_id is None else env_id
 
@@ -464,7 +488,10 @@ class RolloutManager:
         per_policy_returns: list[list[float]] = []
         all_bdescs: list[np.ndarray] = []
         all_lens: list[float] = []
-        for trajs, mean_ret, ep_rets, bdesc, mean_len in outputs:
+        total_obs_count = 0
+        total_obs_sum: np.ndarray | None = None
+        total_obs_sq: np.ndarray | None = None
+        for trajs, mean_ret, ep_rets, bdesc, mean_len, obs_stats in outputs:
             if collect_trajectories:
                 all_trajectories.extend(self._convert_trajs(trajs))
             mean_returns.append(mean_ret)
@@ -472,10 +499,24 @@ class RolloutManager:
             all_lens.append(mean_len)
             if bdesc is not None:
                 all_bdescs.append(bdesc)
+            if obs_stats is not None:
+                c, s, sq = obs_stats
+                total_obs_count += int(c)
+                if total_obs_sum is None:
+                    total_obs_sum = s.copy()
+                    total_obs_sq = sq.copy()
+                else:
+                    total_obs_sum += s
+                    total_obs_sq += sq
         self.last_behavior_descs = (
             np.stack(all_bdescs, axis=0) if len(all_bdescs) == len(outputs) and len(all_bdescs) > 0 else None
         )
         self.last_ep_lengths = np.asarray(all_lens, dtype=np.float32) if all_lens else None
+        self.last_obs_stats = (
+            (total_obs_count, total_obs_sum, total_obs_sq)
+            if (total_obs_count > 0 and total_obs_sum is not None)
+            else None
+        )
         return all_trajectories, mean_returns, per_policy_returns
 
     def rollout(
@@ -505,7 +546,7 @@ class RolloutManager:
         mean_returns: list[float] = []
         per_policy_returns: list[list[float]] = []
         all_lens: list[float] = []
-        for trajs, mean_ret, ep_rets, _, mean_len in outputs:
+        for trajs, mean_ret, ep_rets, _, mean_len, _ in outputs:
             if collect_trajectories:
                 all_trajectories.extend(self._convert_trajs(trajs))
             mean_returns.append(mean_ret)
@@ -513,6 +554,7 @@ class RolloutManager:
             all_lens.append(mean_len)
         self.last_behavior_descs = None
         self.last_ep_lengths = np.asarray(all_lens, dtype=np.float32) if all_lens else None
+        self.last_obs_stats = None
         return all_trajectories, mean_returns, per_policy_returns
 
     def shutdown(self) -> None:

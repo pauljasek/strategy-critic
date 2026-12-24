@@ -819,6 +819,76 @@ def test_multihead_epistemic_disagreement_and_map_elites():
     assert set(ma2.cells.keys()) == set(ma.cells.keys())
 
 
+def test_online_obs_norm_stats_and_full_state_resume(tmp_path):
+    """Verify pooled rollout obs stats match trajectories exactly and --online-obs-norm resumes bit-for-bit."""
+    from rollout_manager import RolloutManager
+    from train import train
+
+    # 1. Exact sufficient-statistic pooling check against collected trajectories.
+    torch.manual_seed(11)
+    spec = PolicyGraphSpec.from_policy_model(PolicyModel(4, hidden_dims=[8], action_dim=2))
+    flat_pols = 0.2 * torch.randn(3, spec.total_params)
+    with RolloutManager(num_rollout_workers=1, env_id="CartPole-v1") as rm:
+        trajs, _, _ = rm.rollout_flat(
+            flat_params_cpu=flat_pols,
+            layer_dims=(4, 8, 2),
+            activation="tanh",
+            deterministic=True,
+            episodes_per_policy=2,
+            base_seed=123,
+            collect_trajectories=True,
+            collect_obs_stats=True,
+        )
+        assert rm.last_obs_stats is not None
+        cnt, obs_sum, obs_sq = rm.last_obs_stats
+    all_obs = np.concatenate([t["obs"].numpy() for t in trajs], axis=0).astype(np.float64)
+    assert cnt == all_obs.shape[0]
+    np.testing.assert_allclose(obs_sum / cnt, all_obs.mean(axis=0), atol=1e-5, rtol=1e-5)
+    emp_var = np.maximum(obs_sq / cnt - (obs_sum / cnt) ** 2, 0.0)
+    np.testing.assert_allclose(np.sqrt(emp_var), all_obs.std(axis=0), atol=1e-4, rtol=1e-4)
+
+    # 2. Bit-for-bit full-state resume equivalence with --online-obs-norm.
+    uninterrupted_dir = tmp_path / "online_full"
+    stage1_dir = tmp_path / "online_s1"
+    stage2_dir = tmp_path / "online_s2"
+    common = [
+        "--env-id", "CartPole-v1",
+        "--hidden-dims", "8", "8",
+        "--num-pairs", "4",
+        "--episodes-per-policy", "1",
+        "--critic-d-model", "8",
+        "--critic-d-edge", "4",
+        "--critic-num-layers", "1",
+        "--critic-num-heads", "2",
+        "--critic-batch-size", "8",
+        "--critic-updates-per-iter", "1",
+        "--eval-every", "2",
+        "--eval-episodes", "2",
+        "--num-rollout-workers", "1",
+        "--online-obs-norm",
+        "--seed", "19",
+    ]
+    train(common + ["--warmup-iters", "1", "--iters", "4", "--schedule-iters", "4", "--save-dir", str(uninterrupted_dir)])
+    train(common + ["--warmup-iters", "1", "--iters", "2", "--schedule-iters", "4", "--save-dir", str(stage1_dir)])
+    train(
+        common
+        + [
+            "--resume-from", str(stage1_dir / "latest_checkpoint.pt"),
+            "--iters", "2",
+            "--schedule-iters", "4",
+            "--save-dir", str(stage2_dir),
+        ]
+    )
+    c_full = torch.load(uninterrupted_dir / "latest_checkpoint.pt", map_location="cpu", weights_only=False)
+    c_res = torch.load(stage2_dir / "latest_checkpoint.pt", map_location="cpu", weights_only=False)
+    assert c_full["obs_stat_count"] > 1000
+    assert c_full["obs_stat_count"] == c_res["obs_stat_count"]
+    np.testing.assert_allclose(c_full["obs_mean"], c_res["obs_mean"], atol=1e-6)
+    np.testing.assert_allclose(c_full["obs_std"], c_res["obs_std"], atol=1e-6)
+    assert torch.allclose(c_full["theta"], c_res["theta"], atol=1e-6)
+
+
+
 
 
 

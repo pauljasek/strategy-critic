@@ -431,6 +431,7 @@ def parse_args(argv=None):
     parser.add_argument("--num-rollout-workers", type=int, default=4, help="Parallel rollout worker processes")
     parser.add_argument("--no-shared-eval-seeds", action="store_true", help="Disable Common Random Numbers per iter")
     parser.add_argument("--no-obs-norm", action="store_true", help="Disable warmup-frozen vector observation normalization")
+    parser.add_argument("--online-obs-norm", action="store_true", help="Update vector obs_mean/obs_std online via pooled running stats (Mania V2)")
     parser.add_argument("--step-reward-shift", type=float, default=None, help="Training-only per-step survival bonus shift (e.g. 1.0 on Hopper/Walker2d; eval always uses exact raw return)")
     parser.add_argument("--action-temperature", type=float, default=1.0, help="Softmax temperature for discrete rollouts")
     parser.add_argument("--action-noise-std", type=float, default=0.0, help="Gaussian noise std for continuous rollouts")
@@ -724,6 +725,9 @@ def train(argv=None):
     solved = False
     resumed_obs_mean = None
     resumed_obs_std = None
+    resumed_obs_stat_count = 0
+    resumed_obs_stat_sum = None
+    resumed_obs_stat_sq = None
     resumed_ref_obs = None
     resumed_rng_states = None
     resumed_archive = False
@@ -785,6 +789,9 @@ def train(argv=None):
 
         resumed_obs_mean = ckpt.get("obs_mean")
         resumed_obs_std = ckpt.get("obs_std")
+        resumed_obs_stat_count = int(ckpt.get("obs_stat_count", 0))
+        resumed_obs_stat_sum = ckpt.get("obs_stat_sum")
+        resumed_obs_stat_sq = ckpt.get("obs_stat_sq")
         if ckpt.get("ref_obs") is not None:
             resumed_ref_obs = ckpt["ref_obs"].detach().cpu().float().clone()
         resumed_rng_states = ckpt.get("rng_states")
@@ -836,9 +843,14 @@ def train(argv=None):
         if torch.cuda.is_available() and "cuda" in states:
             torch.cuda.set_rng_state_all(states["cuda"])
 
+    use_online_obs_norm = bool(args.online_obs_norm) and (not args.no_obs_norm) and (not is_cnn) and (world_model is None)
+
     with RolloutManager(num_rollout_workers=args.num_rollout_workers, env_id=args.env_id) as rollout_manager:
         obs_mean = resumed_obs_mean
         obs_std = resumed_obs_std
+        obs_stat_count = int(resumed_obs_stat_count)
+        obs_stat_sum = None if resumed_obs_stat_sum is None else np.asarray(resumed_obs_stat_sum, dtype=np.float64).copy()
+        obs_stat_sq = None if resumed_obs_stat_sq is None else np.asarray(resumed_obs_stat_sq, dtype=np.float64).copy()
         ref_obs = resumed_ref_obs if resumed_ref_obs is not None else torch.zeros(0, dtype=torch.float32)
         if resumed_ref_obs is None:
             if (not is_cnn) and (world_model is None):
@@ -848,13 +860,22 @@ def train(argv=None):
                 if obs_mean is None and (not args.no_obs_norm):
                     obs_mean, obs_std = om, os_
                     print(
-                        f"Frozen obs norm fitted: mean_range=[{obs_mean.min():.2f}, {obs_mean.max():.2f}] "
+                        f"{'Online' if use_online_obs_norm else 'Frozen'} obs norm fitted: "
+                        f"mean_range=[{obs_mean.min():.2f}, {obs_mean.max():.2f}] "
                         f"std_range=[{obs_std.min():.2f}, {obs_std.max():.2f}] | ref_states={ref_obs.shape[0]}",
                         flush=True,
                     )
             elif is_cnn and (not args.no_diverse_warmup or use_qd_explorer):
                 ref_obs = collect_image_reference_states(rollout_manager, policy_kwargs, env_info, seed=args.seed)
                 print(f"Collected {ref_obs.shape[0]} reference image frames for functional action-space diversity.", flush=True)
+
+        if use_online_obs_norm and obs_mean is not None and obs_std is not None and obs_stat_count <= 0:
+            prior_n = 1000
+            m64 = np.asarray(obs_mean, dtype=np.float64)
+            s64 = np.asarray(obs_std, dtype=np.float64)
+            obs_stat_count = prior_n
+            obs_stat_sum = m64 * prior_n
+            obs_stat_sq = (s64 * s64 + m64 * m64) * prior_n
 
         # Seed archive immediately only when resuming from a legacy checkpoint without an archive snapshot.
         if args.resume_from and (not resumed_archive) and start_iter >= warmup_iters and ref_obs.shape[0] > 0 and world_model is None:
@@ -881,6 +902,9 @@ def train(argv=None):
                 "num_critics": args.num_critics,
                 "obs_mean": obs_mean,
                 "obs_std": obs_std,
+                "obs_stat_count": int(obs_stat_count),
+                "obs_stat_sum": None if obs_stat_sum is None else obs_stat_sum.copy(),
+                "obs_stat_sq": None if obs_stat_sq is None else obs_stat_sq.copy(),
                 "ref_obs": ref_obs.detach().cpu().clone(),
                 "theta": theta.detach().cpu().clone(),
                 "v_mom": v_mom.detach().cpu().clone(),
@@ -1080,6 +1104,7 @@ def train(argv=None):
                     obs_std=obs_std,
                     step_reward_shift=step_reward_shift,
                     collect_behavior_desc=collect_bdesc,
+                    collect_obs_stats=use_online_obs_norm,
                 )
             else:
                 policies = build_policies_from_flat(
@@ -1099,6 +1124,7 @@ def train(argv=None):
                     shared_env_seeds=not args.no_shared_eval_seeds,
                 )
             bdescs = rollout_manager.last_behavior_descs if collect_bdesc else None
+            iter_obs_stats = rollout_manager.last_obs_stats if use_online_obs_norm else None
             ep_lengths = (
                 torch.as_tensor(rollout_manager.last_ep_lengths, dtype=torch.float32)
                 if rollout_manager.last_ep_lengths is not None
@@ -1476,6 +1502,32 @@ def train(argv=None):
                         f"over {args.eval_episodes} episodes (post_iter={post_iter}).",
                         flush=True,
                     )
+
+            # Update online Welford obs_norm stats after eval (so best_checkpoint matches eval stats, and latest_checkpoint matches next iter!).
+            if use_online_obs_norm and iter_obs_stats is not None and obs_mean is not None and obs_std is not None:
+                c_new, s_new, sq_new = iter_obs_stats
+                if obs_stat_sum is None or obs_stat_sq is None:
+                    obs_stat_count = int(c_new)
+                    obs_stat_sum = s_new.copy()
+                    obs_stat_sq = sq_new.copy()
+                else:
+                    obs_stat_count += int(c_new)
+                    obs_stat_sum += s_new
+                    obs_stat_sq += sq_new
+                if obs_stat_count > 1:
+                    raw_mean = (obs_stat_sum / obs_stat_count).astype(np.float32)
+                    raw_var = np.maximum(obs_stat_sq / obs_stat_count - raw_mean.astype(np.float64) ** 2, 0.0)
+                    raw_std = np.maximum(np.sqrt(raw_var).astype(np.float32), 0.1)
+                    if is_warmup:
+                        obs_mean = raw_mean
+                        obs_std = raw_std
+                    else:
+                        # Smoothly damp per-iter shift so theta never receives a sudden input-scale shock.
+                        obs_mean = (0.85 * obs_mean + 0.15 * raw_mean).astype(np.float32)
+                        ratio = np.clip(raw_std / np.maximum(obs_std, 0.1), 0.85, 1.20)
+                        obs_std = np.maximum((obs_std * ratio).astype(np.float32), 0.1)
+
+            if should_eval:
                 if args.save_dir:
                     torch.save(_build_checkpoint(iter_num + 1), os.path.join(args.save_dir, "latest_checkpoint.pt"))
                 if solved and args.stop_when_solved and post_iter >= args.min_post_warmup_iters:
