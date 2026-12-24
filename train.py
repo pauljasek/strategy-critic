@@ -760,7 +760,12 @@ def train(argv=None):
         solved = bool(ckpt.get("solved", False))
 
         if ckpt.get("critic_state_dict") is not None:
-            critic.load_state_dict(ckpt["critic_state_dict"])
+            raw_csd = ckpt["critic_state_dict"]
+            remapped_csd = {
+                (k.replace(".readout_head.", ".readout_heads.0.") if ".readout_head." in k else k): v
+                for k, v in raw_csd.items()
+            }
+            critic.load_state_dict(remapped_csd)
         opt_states = ckpt.get("critic_optimizer_states")
         if opt_states is not None and len(opt_states) == len(critic_optimizers):
             for opt, st in zip(critic_optimizers, opt_states):
