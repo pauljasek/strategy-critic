@@ -5,7 +5,7 @@ import torch
 from policy import Policy
 from policy_graph import PolicyGraphSpec
 from policy_model import CNNPolicyModel, PolicyModel
-from replay_buffer import AntitheticPairBuffer, PolicyReplayBuffer
+from replay_buffer import PolicyReplayBuffer
 from rollout_manager import RolloutManager, inspect_env
 from strategy_critic_model import (
     StrategyCriticEnsemble,
@@ -491,33 +491,59 @@ def test_carracing_image_env_and_cnn_critic_benchmark():
     assert np.isfinite(mean_rets[0])
 
 
-def test_sobolev_pair_diff_loss_and_pair_buffer():
+def test_hybrid_ars_shaping_and_probe_only_div_mask():
+    from train import _ars_step, optimize_policies_via_critic
+
     torch.manual_seed(7)
+    # 1. Hybrid shaping resists severe fall cliffs (unlike raw) while preserving smooth magnitudes (unlike pure rank).
+    theta0 = torch.zeros(8)
+    v0 = torch.zeros(8)
+    eps = torch.eye(8)[:6]  # 6 orthogonal perturbation directions
+    # Pair 0 has a massive fall cliff (-1000) on neg; Pairs 1..5 have clean smooth deltas with Pair 5 strongest.
+    rp = torch.tensor([10.0, 20.0, 22.0, 24.0, 26.0, 45.0])
+    rn = torch.tensor([-1000.0, 19.0, 21.0, 23.0, 25.0, 20.0])
+
+    th_raw, _ = _ars_step(theta0, v0, eps, rp, rn, cur_lr=1.0, momentum=0.0, weight_decay=0.0, top_frac=1.0, shaping="raw")
+    th_hyb, _ = _ars_step(theta0, v0, eps, rp, rn, cur_lr=1.0, momentum=0.0, weight_decay=0.0, top_frac=1.0, shaping="hybrid")
+    # In raw shaping, direction 0 (the -1000 cliff) dominates direction 5 (+25 real improvement); hybrid flips that!
+    assert float(th_raw[0].item()) > float(th_raw[5].item()) * 10.0
+    assert float(th_hyb[5].item()) > float(th_hyb[0].item())
+
+    # Without cliffs, hybrid preserves smooth magnitude ratio between Pair 5 (+25) and Pair 1 (+1) better than pure rank.
+    rp_s = torch.tensor([11.0, 13.0, 15.0, 17.0, 19.0, 50.0])
+    rn_s = torch.tensor([10.0, 12.0, 14.0, 16.0, 18.0, 19.5])
+    th_rnk, _ = _ars_step(theta0, v0, eps, rp_s, rn_s, cur_lr=1.0, momentum=0.0, weight_decay=0.0, top_frac=1.0, shaping="rank")
+    th_hyb_s, _ = _ars_step(theta0, v0, eps, rp_s, rn_s, cur_lr=1.0, momentum=0.0, weight_decay=0.0, top_frac=1.0, shaping="hybrid")
+    ratio_rnk = float(th_rnk[5].item()) / max(float(th_rnk[0].item()), 1e-6)
+    ratio_hyb = float(th_hyb_s[5].item()) / max(float(th_hyb_s[0].item()), 1e-6)
+    assert ratio_hyb > ratio_rnk * 1.15, f"Expected hybrid to weight genuine large gain higher: {ratio_hyb:.2f} vs {ratio_rnk:.2f}"
+
+    # 2. Probe-only div_mask keeps elite LCB leaps 100% return-focused (identical to diversity_weight=0.0)
+    #    while repelling masked probes on the unit hypersphere.
     model = PolicyModel(input_dim=4, hidden_dims=(16, 16), action_dim=2, activation="tanh")
     spec = PolicyGraphSpec.from_policy_model(model)
-    critic = StrategyCriticModel(
-        graph_spec=spec, d_model=16, d_edge=8, num_layers=2, num_heads=4, head_dropout=0.0
+    ens = StrategyCriticEnsemble(graph_spec=spec, num_critics=2, d_model=16, d_edge=8, num_layers=2, num_heads=4, head_dropout=0.0)
+    ens.eval()
+    p0 = model.flatten_parameters().detach().unsqueeze(0)
+    inits = p0.expand(4, -1).clone() + 1e-3 * torch.randn(4, spec.total_params)
+    max_r = torch.full((4,), 1.0, dtype=torch.float32)
+    div_mask = torch.tensor([False, False, True, True], dtype=torch.bool)
+    with torch.no_grad():
+        _, _, z_arch = ens.forward_mean_std_embed(p0)
+
+    opt_nodiv, _, _, _ = optimize_policies_via_critic(
+        critic=ens, init_params=inits, num_steps=8, lr=0.02, lcb_beta=0.0, weight_reg=0.0,
+        trust_reg=0.0, grad_clip=0.0, device=torch.device("cpu"), max_step_radii=max_r, diversity_weight=0.0,
     )
-    buf = AntitheticPairBuffer(capacity=16, param_dim=spec.total_params)
-    anchor = model.flatten_parameters().detach()
-    eps = torch.randn(10, spec.total_params) * 0.03
-    pos = anchor.unsqueeze(0) + eps
-    neg = anchor.unsqueeze(0) - eps
-    pos_r = torch.linspace(100.0, 200.0, 10)
-    neg_r = torch.linspace(90.0, 180.0, 10)
-    buf.add_pairs(pos, neg, pos_r, neg_r)
-    assert len(buf) == 10
-
-    pp, np_, pr, nr = buf.sample_pairs(6, device=torch.device("cpu"))
-    assert pp.shape == (6, spec.total_params)
-    assert np_.shape == (6, spec.total_params)
-
-    critic.set_return_stats_from_raw(torch.cat([pos_r, neg_r]))
-    loss = critic.compute_pair_diff_loss(pp, np_, pr, nr)
-    assert torch.isfinite(loss)
-    loss.backward()
-    has_grad = any(p.grad is not None and float(p.grad.abs().max()) > 0.0 for p in critic.parameters())
-    assert has_grad
+    opt_masked, _, _, _ = optimize_policies_via_critic(
+        critic=ens, init_params=inits, num_steps=8, lr=0.02, lcb_beta=0.0, weight_reg=0.0,
+        trust_reg=0.0, grad_clip=0.0, device=torch.device("cpu"), max_step_radii=max_r,
+        diversity_weight=1.0, archive_embeddings=z_arch, div_mask=div_mask,
+    )
+    # Elite indices 0, 1 are strictly unaffected by probe repulsion (with grad_clip=0.0).
+    assert torch.allclose(opt_masked[:2], opt_nodiv[:2], atol=1e-5)
+    # Probe indices 2, 3 diverge substantially from no-diversity ascent.
+    assert float((opt_masked[2:] - opt_nodiv[2:]).norm().item()) > 0.1
 
 
 def test_hypersphere_embedding_permutation_invariance_and_repulsion():
@@ -597,6 +623,108 @@ def test_functional_diverse_warmup_covers_action_space():
     div_naive = float(torch.pdist(naive_sigs).mean().item())
     assert sel.shape == (16, pool.shape[1])
     assert div_sel > div_naive * 1.15, f"Expected k-center selection to boost action diversity: {div_sel:.3f} vs {div_naive:.3f}"
+
+
+def test_state_trajectory_descriptor_and_novelty_archive():
+    from policy_diversity import PolicyDiversityArchive
+    from train import _ars_step
+
+    info = inspect_env("Pendulum-v1")
+    m1 = PolicyModel(input_dim=3, hidden_dims=(16, 16), action_dim=1, activation="tanh")
+    m2 = PolicyModel(input_dim=3, hidden_dims=(16, 16), action_dim=1, activation="tanh")
+    flat = torch.stack([m1.flatten_parameters().detach(), m2.flatten_parameters().detach()], dim=0)
+    with RolloutManager(num_rollout_workers=1, env_id="Pendulum-v1") as rm:
+        rm.rollout_flat(
+            flat_params_cpu=flat,
+            layer_dims=m1.layer_dims,
+            activation="tanh",
+            deterministic=True,
+            episodes_per_policy=1,
+            base_seed=42,
+            shared_env_seeds=True,
+            action_type="continuous",
+            action_low=info["action_low"],
+            action_high=info["action_high"],
+            collect_behavior_desc=True,
+        )
+        bdescs = rm.last_behavior_descs
+    assert bdescs is not None and bdescs.shape == (2, 9)
+    assert np.isfinite(bdescs).all()
+
+    arch = PolicyDiversityArchive(max_size=16, min_state_dist=0.01)
+    assert arch.add_state_desc(np.zeros(6, dtype=np.float32), force=True)
+    nov = arch.state_novelty(np.array([[0.0] * 6, [1.0] * 6], dtype=np.float32), k=1)
+    assert float(nov[1].item()) > float(nov[0].item()) + 0.5
+
+    # Even on a 100% flat reward plateau, novelty extra_scores still drive an ARS step.
+    theta0 = torch.zeros(4)
+    eps = torch.eye(4)[:3]
+    rp = torch.zeros(3)
+    rn = torch.zeros(3)
+    nov_p = torch.tensor([0.1, 0.2, 2.0])
+    nov_n = torch.tensor([0.1, 0.2, 0.0])
+    th1, _ = _ars_step(
+        theta0, torch.zeros(4), eps, rp, rn, cur_lr=0.5, momentum=0.0, weight_decay=0.0, top_frac=0.5,
+        shaping="rank", extra_scores_p=nov_p, extra_scores_n=nov_n, extra_weight=0.9,
+    )
+    assert float(th1[2].item()) > 0.0
+
+
+def test_true_full_state_resume_equivalence(tmp_path):
+    from train import train
+
+    dir_full = tmp_path / "full"
+    dir_split = tmp_path / "split"
+    common = [
+        "--env-id", "Pendulum-v1",
+        "--hidden-dims", "16", "16",
+        "--critic-d-model", "16",
+        "--critic-num-layers", "2",
+        "--critic-batch-size", "8",
+        "--critic-updates-per-iter", "2",
+        "--num-pairs", "6",
+        "--episodes-per-policy", "1",
+        "--num-rollout-workers", "1",
+        "--eval-every", "3",
+        "--eval-episodes", "2",
+        "--schedule-iters", "6",
+        "--qd-explorer",
+        "--seed", "77",
+    ]
+
+    # Uninterrupted 2 warmup + 6 post-warmup iters
+    train([*common, "--warmup-iters", "2", "--iters", "6", "--save-dir", str(dir_full)])
+
+    # Split: 2 warmup + 3 post-warmup iters -> resume for 3 more post-warmup iters
+    train([*common, "--warmup-iters", "2", "--iters", "3", "--save-dir", str(dir_split)])
+    ckpt_mid = dir_split / "latest_checkpoint.pt"
+    assert ckpt_mid.exists()
+    train([*common, "--resume-from", str(ckpt_mid), "--iters", "3", "--save-dir", str(dir_split)])
+
+    c_full = torch.load(dir_full / "latest_checkpoint.pt", map_location="cpu", weights_only=False)
+    c_split = torch.load(dir_split / "latest_checkpoint.pt", map_location="cpu", weights_only=False)
+
+    assert c_full["next_iter_num"] == c_split["next_iter_num"] == 8
+    assert torch.allclose(c_full["theta"], c_split["theta"], atol=1e-6)
+    assert torch.allclose(c_full["v_mom"], c_split["v_mom"], atol=1e-6)
+    assert torch.allclose(c_full["theta_exp"], c_split["theta_exp"], atol=1e-6)
+    assert torch.allclose(c_full["v_mom_exp"], c_split["v_mom_exp"], atol=1e-6)
+    assert abs(c_full["ema_oos_r"] - c_split["ema_oos_r"]) < 1e-6
+    assert abs(c_full["best_eval_return"] - c_split["best_eval_return"]) < 1e-6
+    assert c_full["gt_wins"] == c_split["gt_wins"]
+    assert c_full["replay_buffer_state"]["size"] == c_split["replay_buffer_state"]["size"]
+    assert len(c_full["diversity_archive_state"]["state_descs"]) == len(c_split["diversity_archive_state"]["state_descs"])
+    for k, v in c_full["critic_state_dict"].items():
+        assert torch.allclose(v, c_split["critic_state_dict"][k], atol=1e-6), f"Mismatch in critic {k}"
+    # Verify AdamW optimizer moment buffers also match bit-for-bit
+    s_full = c_full["critic_optimizer_states"][0]["state"]
+    s_split = c_split["critic_optimizer_states"][0]["state"]
+    assert set(s_full.keys()) == set(s_split.keys()) and len(s_full) > 0
+    for pid in s_full:
+        assert torch.allclose(s_full[pid]["exp_avg"], s_split[pid]["exp_avg"], atol=1e-6)
+        assert torch.allclose(s_full[pid]["exp_avg_sq"], s_split[pid]["exp_avg_sq"], atol=1e-6)
+
+
 
 
 

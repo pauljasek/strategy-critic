@@ -157,13 +157,15 @@ def hypersphere_repulsion_loss(
 
 
 class PolicyDiversityArchive:
-    """Compact bounded archive of visited policy embeddings and functional action signatures."""
+    """Compact bounded archive of visited policy embeddings, action signatures, and rollout state descriptors."""
 
-    def __init__(self, max_size: int = 128, min_action_dist: float = 0.03):
+    def __init__(self, max_size: int = 128, min_action_dist: float = 0.03, min_state_dist: float = 0.05):
         self.max_size = int(max_size)
         self.min_action_dist = float(min_action_dist)
+        self.min_state_dist = float(min_state_dist)
         self.embeddings: list[torch.Tensor] = []
         self.action_sigs: list[torch.Tensor] = []
+        self.state_descs: list[torch.Tensor] = []
         self.returns: list[float] = []
 
     def __len__(self) -> int:
@@ -201,6 +203,21 @@ class PolicyDiversityArchive:
         return True
 
     @torch.no_grad()
+    def add_state_desc(self, state_desc: torch.Tensor | np.ndarray, force: bool = False) -> bool:
+        """Insert a rollout state-trajectory descriptor [obs_min, obs_max, obs_final] if distinct."""
+        desc = torch.as_tensor(state_desc, dtype=torch.float32).detach().cpu().reshape(-1)
+        if (not force) and len(self.state_descs) > 0:
+            mat = torch.stack(self.state_descs, dim=0)
+            scale = max(float(desc.numel()) ** 0.5, 1.0)
+            dists = torch.norm(mat - desc.unsqueeze(0), dim=-1) / scale
+            if float(dists.min().item()) < self.min_state_dist:
+                return False
+        self.state_descs.append(desc)
+        if len(self.state_descs) > self.max_size:
+            self.state_descs.pop(0)
+        return True
+
+    @torch.no_grad()
     def get_embeddings_tensor(self, device: torch.device | str = "cpu") -> torch.Tensor | None:
         if not self.embeddings:
             return None
@@ -219,3 +236,38 @@ class PolicyDiversityArchive:
         kk = min(int(k), arch.shape[0])
         knn_d, _ = torch.topk(dists, k=kk, dim=-1, largest=False)
         return knn_d.mean(dim=-1)
+
+    @torch.no_grad()
+    def state_novelty(self, cand_descs: torch.Tensor | np.ndarray, k: int = 5) -> torch.Tensor:
+        """Compute k-NN behavioral novelty in rollout state-trajectory space [N]."""
+        c = torch.as_tensor(cand_descs, dtype=torch.float32).detach().cpu()
+        n = c.shape[0]
+        if len(self.state_descs) == 0 or n == 0:
+            return torch.zeros(n, dtype=torch.float32)
+        arch = torch.stack(self.state_descs, dim=0)
+        scale = max(float(c.shape[1]) ** 0.5, 1.0)
+        dists = torch.cdist(c, arch, p=2) / scale
+        kk = min(int(k), arch.shape[0])
+        knn_d, _ = torch.topk(dists, k=kk, dim=-1, largest=False)
+        return knn_d.mean(dim=-1)
+
+    def state_dict(self) -> dict:
+        return {
+            "max_size": self.max_size,
+            "min_action_dist": self.min_action_dist,
+            "min_state_dist": self.min_state_dist,
+            "embeddings": [e.clone() for e in self.embeddings],
+            "action_sigs": [s.clone() for s in self.action_sigs],
+            "state_descs": [d.clone() for d in self.state_descs],
+            "returns": list(self.returns),
+        }
+
+    def load_state_dict(self, state: dict) -> None:
+        self.max_size = int(state.get("max_size", self.max_size))
+        self.min_action_dist = float(state.get("min_action_dist", self.min_action_dist))
+        self.min_state_dist = float(state.get("min_state_dist", self.min_state_dist))
+        self.embeddings = [e.detach().cpu().float().clone() for e in state.get("embeddings", [])]
+        self.action_sigs = [s.detach().cpu().float().clone() for s in state.get("action_sigs", [])]
+        self.state_descs = [d.detach().cpu().float().clone() for d in state.get("state_descs", [])]
+        self.returns = [float(r) for r in state.get("returns", [])]
+

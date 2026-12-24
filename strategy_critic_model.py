@@ -569,35 +569,6 @@ class StrategyCriticModel(nn.Module):
             "total_loss": float(total.detach().item()),
         }
 
-    def compute_pair_diff_loss(
-        self,
-        pos_params: torch.Tensor,
-        neg_params: torch.Tensor,
-        pos_returns: torch.Tensor,
-        neg_returns: torch.Tensor,
-    ) -> torch.Tensor:
-        """Scale-invariant Sobolev pair loss matching both magnitude and sign of antithetic return diffs."""
-        pred_pos = self.forward(pos_params)
-        pred_neg = self.forward(neg_params)
-        tgt_pos = self.normalize_return(pos_returns)
-        tgt_neg = self.normalize_return(neg_returns)
-        pred_diff = pred_pos - pred_neg
-        tgt_diff = tgt_pos - tgt_neg
-        huber_diff = F.huber_loss(pred_diff, tgt_diff, delta=2.0)
-
-        # Scale-invariant directional sign loss so local slopes stay sharp even when global std is huge.
-        raw_diff = pos_returns - neg_returns
-        diff_scale = raw_diff.abs().mean().detach().clamp(min=1e-6)
-        rel_mag = (raw_diff.abs() / diff_scale).clamp(max=2.0)
-        valid = raw_diff.abs() > (0.05 * diff_scale)
-        if torch.any(valid):
-            signs = torch.sign(raw_diff[valid])
-            dir_loss = (F.softplus(-6.0 * signs * pred_diff[valid]) * rel_mag[valid]).sum() / rel_mag[valid].sum().clamp(
-                min=1e-8
-            )
-            return huber_diff + 0.5 * dir_loss
-        return huber_diff
-
     def predict_return(self, flat_params: torch.Tensor) -> torch.Tensor:
         return self.denormalize_return(self.forward(flat_params))
 

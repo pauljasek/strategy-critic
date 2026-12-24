@@ -305,7 +305,15 @@ def rollout_worker_fn(args):
 
     trajectories = []
     returns = []
-    step_reward_shift = float(cfg.get("step_reward_shift", 0.0)) if isinstance(payload, tuple) and len(payload) == 4 else 0.0
+    bdescs = []
+    has_cfg = isinstance(payload, tuple) and len(payload) == 4
+    step_reward_shift = float(cfg.get("step_reward_shift", 0.0)) if has_cfg else 0.0
+    collect_bdesc = bool(cfg.get("collect_behavior_desc", False)) if has_cfg else False
+    b_obs_mean = cfg.get("obs_mean") if has_cfg else None
+    b_obs_std = cfg.get("obs_std") if has_cfg else None
+    if b_obs_mean is not None and b_obs_std is not None:
+        b_obs_mean = np.asarray(b_obs_mean, dtype=np.float32).reshape(-1)
+        b_obs_std = np.maximum(np.asarray(b_obs_std, dtype=np.float32).reshape(-1), 1e-2)
 
     for ep in range(episodes):
         ep_seed = None if env_seed is None else int(env_seed) + ep
@@ -313,10 +321,27 @@ def rollout_worker_fn(args):
         steps = [] if collect_trajectories else None
         total_return = 0.0
 
+        track_b = collect_bdesc and isinstance(obs, np.ndarray) and obs.ndim == 1
+        if track_b:
+            x0 = np.asarray(obs, dtype=np.float32).reshape(-1)
+            if b_obs_mean is not None and b_obs_std is not None:
+                x0 = np.clip((x0 - b_obs_mean) / b_obs_std, -5.0, 5.0)
+            o_min = x0.copy()
+            o_max = x0.copy()
+            o_last = x0
+
         while True:
             action = policy(obs) if policy is not None else env.action_space.sample()
             next_obs, reward, terminated, truncated, info = env.step(action)
             total_return += float(reward) - step_reward_shift
+
+            if track_b:
+                xn = np.asarray(next_obs, dtype=np.float32).reshape(-1)
+                if b_obs_mean is not None and b_obs_std is not None:
+                    xn = np.clip((xn - b_obs_mean) / b_obs_std, -5.0, 5.0)
+                np.minimum(o_min, xn, out=o_min)
+                np.maximum(o_max, xn, out=o_max)
+                o_last = xn
 
             if collect_trajectories:
                 steps.append((obs, next_obs, action, reward, terminated, truncated))
@@ -326,6 +351,8 @@ def rollout_worker_fn(args):
                 break
 
         returns.append(total_return)
+        if track_b:
+            bdescs.append(np.concatenate([o_min, o_max, o_last], axis=0).astype(np.float32))
         if collect_trajectories:
             traj = {
                 "obs": np.array([d[0] for d in steps], dtype=np.float32),
@@ -337,7 +364,8 @@ def rollout_worker_fn(args):
             }
             trajectories.append(traj)
 
-    return trajectories, float(np.mean(returns)), returns
+    mean_bdesc = np.mean(bdescs, axis=0).astype(np.float32) if bdescs else None
+    return trajectories, float(np.mean(returns)), returns, mean_bdesc
 
 
 class RolloutManager:
@@ -347,6 +375,7 @@ class RolloutManager:
         self.num_rollout_workers = max(1, int(num_rollout_workers))
         self.env_id = env_id
         self.pool = None
+        self.last_behavior_descs: np.ndarray | None = None
         if self.num_rollout_workers > 1:
             ctx = multiprocessing.get_context("spawn")
             self.pool = ctx.Pool(
@@ -379,6 +408,7 @@ class RolloutManager:
         obs_mean: np.ndarray | None = None,
         obs_std: np.ndarray | None = None,
         step_reward_shift: float = 0.0,
+        collect_behavior_desc: bool = False,
     ) -> tuple[list[dict], list[float], list[list[float]]]:
         """Fast FD-leak-free rollout of canonical flat PolicyModel or CNNPolicyModel parameters."""
         arr = np.asarray(
@@ -397,6 +427,7 @@ class RolloutManager:
             "obs_mean": obs_mean,
             "obs_std": obs_std,
             "step_reward_shift": float(step_reward_shift),
+            "collect_behavior_desc": bool(collect_behavior_desc),
         }
         target_env_id = self.env_id if env_id is None else env_id
 
@@ -426,11 +457,17 @@ class RolloutManager:
         all_trajectories: list[dict] = []
         mean_returns: list[float] = []
         per_policy_returns: list[list[float]] = []
-        for trajs, mean_ret, ep_rets in outputs:
+        all_bdescs: list[np.ndarray] = []
+        for trajs, mean_ret, ep_rets, bdesc in outputs:
             if collect_trajectories:
                 all_trajectories.extend(self._convert_trajs(trajs))
             mean_returns.append(mean_ret)
             per_policy_returns.append(ep_rets)
+            if bdesc is not None:
+                all_bdescs.append(bdesc)
+        self.last_behavior_descs = (
+            np.stack(all_bdescs, axis=0) if len(all_bdescs) == len(outputs) and len(all_bdescs) > 0 else None
+        )
         return all_trajectories, mean_returns, per_policy_returns
 
     def rollout(
@@ -456,15 +493,15 @@ class RolloutManager:
         outputs = (
             self.pool.map(rollout_worker_fn, tasks) if self.pool is not None else [rollout_worker_fn(t) for t in tasks]
         )
-
         all_trajectories: list[dict] = []
         mean_returns: list[float] = []
         per_policy_returns: list[list[float]] = []
-        for trajs, mean_ret, ep_rets in outputs:
+        for trajs, mean_ret, ep_rets, _ in outputs:
             if collect_trajectories:
                 all_trajectories.extend(self._convert_trajs(trajs))
             mean_returns.append(mean_ret)
             per_policy_returns.append(ep_rets)
+        self.last_behavior_descs = None
         return all_trajectories, mean_returns, per_policy_returns
 
     def shutdown(self) -> None:

@@ -17,7 +17,7 @@ from policy_diversity import (
 )
 from policy_graph import PolicyGraphSpec
 from policy_model import CNNPolicyModel, PolicyModel
-from replay_buffer import AntitheticPairBuffer, PolicyReplayBuffer
+from replay_buffer import PolicyReplayBuffer
 from rollout_manager import RolloutManager, inspect_env
 from strategy_critic_model import StrategyCriticEnsemble
 from world_model import WorldModel
@@ -28,7 +28,7 @@ ENV_PRESETS: dict[str, dict] = {
     "CartPole-v1": {"hidden_dims": [64, 64], "solve_return": 475.0, "deterministic": False, "sigma": 0.04, "lr": 0.03},
     "Acrobot-v1": {"hidden_dims": [64, 64], "solve_return": -100.0, "deterministic": False, "sigma": 0.04, "lr": 0.03},
     "Pendulum-v1": {"hidden_dims": [64, 64], "solve_return": -200.0, "deterministic": True, "sigma": 0.03, "lr": 0.025},
-    "MountainCarContinuous-v0": {"hidden_dims": [64, 64], "solve_return": 90.0, "deterministic": True, "sigma": 0.05, "lr": 0.03},
+    "MountainCarContinuous-v0": {"hidden_dims": [64, 64], "solve_return": 90.0, "deterministic": True, "sigma": 0.05, "lr": 0.03, "qd_explorer": True, "qd_novelty_weight": 0.90},
     "LunarLander-v3": {"hidden_dims": [64, 64], "solve_return": 200.0, "deterministic": True, "sigma": 0.03, "lr": 0.025},
     "LunarLanderContinuous-v3": {"hidden_dims": [64, 64], "solve_return": 200.0, "deterministic": True, "sigma": 0.03, "lr": 0.025},
     "InvertedPendulum-v5": {"hidden_dims": [64, 64], "solve_return": 950.0, "deterministic": True, "sigma": 0.03, "lr": 0.025},
@@ -85,8 +85,8 @@ def make_random_policy_params(
     count: int,
     template_kwargs: dict,
     gains: tuple[float, ...] = (0.8, 1.0, math.sqrt(2.0)),
-    output_gains: tuple[float, ...] = (0.05, 0.1, 0.25, 0.5),
-    output_bias_stds: tuple[float, ...] = (0.0, 0.05, 0.25, 0.75),
+    output_gains: tuple[float, ...] = (0.05, 0.1, 0.25),
+    output_bias_stds: tuple[float, ...] = (0.0, 0.05, 0.25, 0.5),
     policy_cls=PolicyModel,
 ) -> torch.Tensor:
     rows = []
@@ -155,8 +155,9 @@ def optimize_policies_via_critic(
     diversity_temp: float = 0.25,
     archive_embeddings: torch.Tensor | None = None,
     ucb_mask: torch.Tensor | None = None,
+    div_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, float, float, float]:
-    """Trust-region gradient ascent through the Graph Transformer with optional hypersphere diversity repulsion."""
+    """Trust-region gradient ascent through the Graph Transformer with optional masked hypersphere repulsion."""
     if init_params.shape[0] == 0 or num_steps <= 0:
         return init_params.detach().cpu(), 0.0, 0.0, 0.0
 
@@ -171,6 +172,7 @@ def optimize_policies_via_critic(
         params_var = anchor.clone().requires_grad_(True)
         radii_dev = None if max_step_radii is None else max_step_radii.detach().to(device=device, dtype=torch.float32)
         ucb_dev = None if ucb_mask is None else ucb_mask.detach().to(device=device, dtype=torch.bool)
+        div_dev = None if div_mask is None else div_mask.detach().to(device=device, dtype=torch.bool)
         arch_dev = (
             None
             if (archive_embeddings is None or archive_embeddings.numel() == 0)
@@ -194,7 +196,11 @@ def optimize_policies_via_critic(
                 end = min(start + step_bs, n)
                 p_slice = params_var[start:end]
                 a_slice = anchor[start:end]
-                if diversity_weight > 0.0:
+                slice_div_mask = None if div_dev is None else div_dev[start:end]
+                need_div = (diversity_weight > 0.0) and (
+                    slice_div_mask is None or bool(slice_div_mask.any().item())
+                )
+                if need_div:
                     pred_mean, pred_std, z_hat = critic.forward_mean_std_embed(p_slice)
                 else:
                     pred_mean, pred_std = critic.forward_mean_std(p_slice)
@@ -211,11 +217,13 @@ def optimize_policies_via_critic(
 
                 return_loss = -score.sum()
                 reg_loss = params_var.new_tensor(0.0)
-                if diversity_weight > 0.0 and z_hat is not None:
-                    div_loss = hypersphere_repulsion_loss(
-                        z_hat, archive_z=arch_dev, temperature=diversity_temp
-                    )
-                    reg_loss = reg_loss + diversity_weight * float(end - start) * div_loss
+                if need_div and z_hat is not None:
+                    z_div = z_hat if slice_div_mask is None else z_hat[slice_div_mask]
+                    if z_div.shape[0] > 0:
+                        div_loss = hypersphere_repulsion_loss(
+                            z_div, archive_z=arch_dev, temperature=diversity_temp
+                        )
+                        reg_loss = reg_loss + diversity_weight * float(z_div.shape[0]) * div_loss
                 if weight_reg > 0.0:
                     reg_loss = reg_loss + weight_reg * torch.sum(p_slice * p_slice)
                 if trust_reg > 0.0:
@@ -248,37 +256,6 @@ def optimize_policies_via_critic(
     finally:
         for p, req in zip(critic.parameters(), prev_req_grad):
             p.requires_grad_(req)
-        if was_training:
-            critic.train()
-
-
-@torch.no_grad()
-def screen_candidates_with_critic(
-    critic: StrategyCriticEnsemble,
-    theta: torch.Tensor,
-    sigma: float,
-    num_screen: int,
-    num_keep: int,
-    lcb_beta: float,
-    device: torch.device,
-    chunk_size: int = 32,
-) -> torch.Tensor:
-    """Use the Graph Transformer critic's fast no-grad forward pass to pre-screen local candidates."""
-    if num_keep <= 0 or num_screen <= 0:
-        return torch.zeros(0, theta.numel(), dtype=torch.float32)
-    was_training = critic.training
-    critic.eval()
-    try:
-        cand = theta.unsqueeze(0) + sigma * torch.randn(num_screen, theta.numel())
-        scores = []
-        for s in range(0, num_screen, chunk_size):
-            pm, ps = critic.forward_mean_std(cand[s : s + chunk_size].to(device))
-            sc = pm - lcb_beta * ps if (lcb_beta > 0.0 and critic.num_critics > 1) else pm
-            scores.append(sc.cpu())
-        scores_t = torch.cat(scores, dim=0)
-        _, top_idx = torch.topk(scores_t, k=min(num_keep, num_screen))
-        return cand[top_idx].clone()
-    finally:
         if was_training:
             critic.train()
 
@@ -441,7 +418,7 @@ def collect_image_reference_states(
     return _subsample_obs_tensor(chunks, num_ref=num_ref_states, skip_head=12)
 
 
-def parse_args():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         description="Strategy Critic (Confidence-Gated Graph Transformer + Diversity-Aware ARS) training script"
     )
@@ -473,7 +450,7 @@ def parse_args():
     parser.add_argument("--world-model-sgd-iters", type=int, default=5)
     parser.add_argument("--world-model-lr", type=float, default=1e-3)
 
-    # Compute-balanced Graph Transformer critic + scale-invariant Sobolev/RankNet loss
+    # Compute-balanced Graph Transformer critic + scale-invariant RankNet loss
     parser.add_argument("--num-critics", type=int, default=1, help="Number of Graph Transformer ensemble members")
     parser.add_argument("--critic-d-model", type=int, default=24)
     parser.add_argument("--critic-d-edge", type=int, default=8)
@@ -482,7 +459,6 @@ def parse_args():
     parser.add_argument("--critic-dropout", type=float, default=0.0)
     parser.add_argument("--critic-head-dropout", type=float, default=0.1)
     parser.add_argument("--rank-loss-weight", type=float, default=0.5, help="Pairwise RankNet loss weight")
-    parser.add_argument("--sobolev-loss-weight", type=float, default=1.0, help="Scale-invariant Sobolev pair loss weight")
     parser.add_argument("--no-signed-mp", action="store_true")
     parser.add_argument("--update-edges", action="store_true", help="Enable residual edge MLP updates (slower on CPU)")
     parser.add_argument("--return-transform", type=str, default="symlog", choices=["symlog", "raw", "log1p"])
@@ -494,26 +470,25 @@ def parse_args():
     parser.add_argument("--critic-grad-clip", type=float, default=1.0)
     parser.add_argument("--buffer-size", type=int, default=8000)
 
-    # Confidence-gated direct GT critic leaps + principled policy diversity + rank-shaped ARS
+    # Confidence-gated direct GT critic leaps + principled policy diversity + hybrid-shaped ARS
     parser.add_argument("--gt-leap-every", type=int, default=4, help="Propose multi-scale direct GT leaps every K iters")
-    parser.add_argument("--gt-gate-r", type=float, default=0.15, help="Min rolling OOS r required to trigger GT leaps/screening")
+    parser.add_argument("--gt-gate-r", type=float, default=0.15, help="Min rolling OOS r required to trigger GT leaps")
     parser.add_argument("--num-policy-update-iters", type=int, default=15)
     parser.add_argument("--policy-lr", type=float, default=0.004)
     parser.add_argument("--lcb-beta", type=float, default=0.5)
     parser.add_argument("--policy-trust-reg", type=float, default=0.002)
     parser.add_argument("--policy-grad-clip", type=float, default=1.0)
     parser.add_argument("--no-diverse-warmup", action="store_true", help="Disable functional action-space k-center warmup")
-    parser.add_argument("--diversity-weight", type=float, default=0.35, help="Hypersphere embedding repulsion weight during GT ascent")
+    parser.add_argument("--diversity-weight", type=float, default=0.35, help="Hypersphere embedding repulsion weight on exploration probes")
     parser.add_argument("--qd-explorer", action="store_true", help="Enable secondary Quality-Diversity explorer anchor repelled from visited archive")
-    parser.add_argument("--qd-novelty-weight", type=float, default=0.55, help="Novelty rank weight for QD explorer anchor")
+    parser.add_argument("--no-qd-explorer", action="store_true", help="Disable preset Quality-Diversity explorer anchor")
+    parser.add_argument("--qd-novelty-weight", type=float, default=None, help="Novelty rank weight for QD explorer anchor")
     parser.add_argument("--ars-sigma", type=float, default=None, help="Per-weight exploration std for unbiased ARS pairs")
     parser.add_argument("--ars-lr", type=float, default=None, help="Momentum-SGD step size for unbiased ARS update")
     parser.add_argument("--ars-momentum", type=float, default=0.5)
     parser.add_argument("--ars-weight-decay", type=float, default=1e-4)
     parser.add_argument("--ars-top-frac", type=float, default=0.5)
-    parser.add_argument("--ars-shaping", type=str, default="rank", choices=["rank", "raw"])
-    parser.add_argument("--screen-candidates", type=int, default=64, help="Candidates pre-scored by GT critic when gated on")
-    parser.add_argument("--screen-keep", type=int, default=4, help="Top GT-screened candidates rolled out head-to-head")
+    parser.add_argument("--ars-shaping", type=str, default="rank", choices=["rank", "hybrid", "raw"])
 
     # Evaluation & checkpointing
     parser.add_argument("--eval-every", type=int, default=20)
@@ -521,9 +496,10 @@ def parse_args():
     parser.add_argument("--solve-return", type=float, default=None)
     parser.add_argument("--min-post-warmup-iters", type=int, default=40, help="Minimum post-warmup iters before stopping")
     parser.add_argument("--save-dir", type=str, default="")
-    parser.add_argument("--resume-from", type=str, default="", help="Path to a saved best_checkpoint.pt to resume from")
+    parser.add_argument("--resume-from", type=str, default="", help="Path to a saved checkpoint (.pt) for true full-state resume")
+    parser.add_argument("--schedule-iters", type=int, default=None, help="Total post-warmup horizon for cosine lr/sigma decay (enables exact multi-stage resume)")
     parser.add_argument("--stop-when-solved", action="store_true")
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def _rank_scores(vals: torch.Tensor) -> torch.Tensor:
@@ -549,24 +525,49 @@ def _ars_step(
     extra_weight: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     n_p = eps.shape[0]
-    pair_max = torch.maximum(rp, rn)
     b = max(2, int(round(n_p * top_frac)))
-    _, idx = torch.topk(pair_max, k=min(b, n_p))
-    if shaping == "rank":
+    has_extra = extra_scores_p is not None and extra_scores_n is not None and extra_weight > 0.0
+    if shaping in ("rank", "hybrid"):
         r_all = torch.cat([rp, rn], dim=0)
-        if float(r_all.std(unbiased=False).item()) <= 1e-6:
+        has_ret_var = float(r_all.std(unbiased=False).item()) > 1e-6
+        if not has_ret_var and not has_extra:
             return theta, v_mom
-        u_all = _rank_scores(r_all)
-        if extra_scores_p is not None and extra_scores_n is not None and extra_weight > 0.0:
+        if has_ret_var:
+            u_rank = _rank_scores(r_all)
+            u_rank = u_rank / max(float(u_rank.std(unbiased=False).item()), 1e-6)
+            if shaping == "hybrid":
+                med = r_all.median()
+                mad = (r_all - med).abs().median()
+                iqr = torch.quantile(r_all, 0.75) - torch.quantile(r_all, 0.25)
+                rob_scale = max(float(1.4826 * mad.item()), float(0.7413 * iqr.item()), 1e-4)
+                u_rob = torch.tanh((r_all - med) / rob_scale)
+                u_rob_std = float(u_rob.std(unbiased=False).item())
+                if u_rob_std > 1e-6:
+                    u_rob = u_rob / u_rob_std
+                u_all = 0.5 * u_rank + 0.5 * u_rob
+            else:
+                u_all = u_rank
+        else:
+            u_all = torch.zeros_like(r_all)
+        if has_extra:
             nov_all = torch.cat([extra_scores_p, extra_scores_n], dim=0)
             if float(nov_all.std(unbiased=False).item()) > 1e-6:
-                u_all = (1.0 - extra_weight) * u_all + extra_weight * _rank_scores(nov_all)
+                u_nov = _rank_scores(nov_all)
+                u_nov = u_nov / max(float(u_nov.std(unbiased=False).item()), 1e-6)
+                u_all = ((1.0 - extra_weight) * u_all + extra_weight * u_nov) if has_ret_var else u_nov
+            elif not has_ret_var:
+                return theta, v_mom
         up, un = u_all[:n_p], u_all[n_p:]
+        # When combining novelty + return, rank elite pairs by the combined objective so deceptive penalties don't filter out novel pairs.
+        pair_max = torch.maximum(up, un) if has_extra else torch.maximum(rp, rn)
+        _, idx = torch.topk(pair_max, k=min(b, n_p))
         u_std = float(torch.cat([up[idx], un[idx]], dim=0).std(unbiased=False).item())
         if u_std <= 1e-6:
             return theta, v_mom
         w = (up[idx] - un[idx]) / (u_std * idx.numel())
     else:
+        pair_max = torch.maximum(rp, rn)
+        _, idx = torch.topk(pair_max, k=min(b, n_p))
         r_std = float(torch.cat([rp[idx], rn[idx]], dim=0).std(unbiased=False).item())
         if r_std <= 1e-6:
             return theta, v_mom
@@ -577,8 +578,8 @@ def _ars_step(
     return theta_new, v_new
 
 
-def train():
-    args = parse_args()
+def train(argv=None):
+    args = parse_args(argv)
     set_seed(args.seed)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -591,6 +592,10 @@ def train():
     ars_lr = float(args.ars_lr if args.ars_lr is not None else preset.get("lr", 0.025))
     step_reward_shift = float(
         args.step_reward_shift if args.step_reward_shift is not None else preset.get("step_reward_shift", 0.0)
+    )
+    use_qd_explorer = bool(args.qd_explorer or ((not args.no_qd_explorer) and preset.get("qd_explorer", False)))
+    qd_novelty_weight = float(
+        args.qd_novelty_weight if args.qd_novelty_weight is not None else preset.get("qd_novelty_weight", 0.55)
     )
     if args.deterministic_rollouts:
         deterministic = True
@@ -606,7 +611,7 @@ def train():
         f"Device: {device} | Env: {args.env_id} (obs={env_info['obs_type']}:{obs_dim}, "
         f"{env_info['action_type']}({action_dim})) | det={deterministic} | solve>={solve_return:.1f} "
         f"| sigma={ars_sigma} lr={ars_lr} shift={step_reward_shift} shaping={args.ars_shaping} "
-        f"div_w={args.diversity_weight} qd={args.qd_explorer} | Workers: {args.num_rollout_workers}",
+        f"div_w={args.diversity_weight} qd={use_qd_explorer}({qd_novelty_weight:.2f}) | Workers: {args.num_rollout_workers}",
         flush=True,
     )
 
@@ -680,7 +685,7 @@ def train():
         f"GraphTransformerEnsemble M={args.num_critics} d_model={args.critic_d_model} "
         f"d_edge={args.critic_d_edge} L={args.critic_num_layers} H={args.critic_num_heads} "
         f"update_edges={args.update_edges} transform={args.return_transform} "
-        f"sobolev_w={args.sobolev_loss_weight} total_params={critic_params_count}",
+        f"total_params={critic_params_count}",
         flush=True,
     )
 
@@ -693,7 +698,6 @@ def train():
         for member in critic.critics
     ]
     replay_buffer = PolicyReplayBuffer(capacity=args.buffer_size, param_dim=graph_spec.total_params)
-    pair_buffer = AntitheticPairBuffer(capacity=max(512, args.buffer_size // 2), param_dim=graph_spec.total_params)
     diversity_archive = PolicyDiversityArchive(max_size=128, min_action_dist=0.03)
 
     # Persistent policy vector theta (exploiter) + optional secondary Quality-Diversity explorer anchor.
@@ -710,51 +714,132 @@ def train():
     solved = False
     resumed_obs_mean = None
     resumed_obs_std = None
+    resumed_ref_obs = None
+    resumed_rng_states = None
+    resumed_archive = False
+    orig_warmup_iters = int(args.warmup_iters) if args.warmup_iters is not None else (0 if args.resume_from else 4)
+    start_iter = 0
+    ckpt_schedule_iters = 0
 
     if args.resume_from:
         ckpt = torch.load(args.resume_from, map_location=device, weights_only=False)
-        if ckpt.get("best_policy_params") is not None:
+        if ckpt.get("theta") is not None:
+            theta = ckpt["theta"].detach().cpu().float().clone()
+        elif ckpt.get("best_policy_params") is not None:
             theta = ckpt["best_policy_params"].detach().cpu().float().clone()
-            theta_exp = theta.clone()
+        if ckpt.get("best_policy_params") is not None:
+            best_eval_params = ckpt["best_policy_params"].detach().cpu().float().clone()
+        else:
             best_eval_params = theta.clone()
-        if ckpt.get("critic_state_dict") is not None:
-            critic.load_state_dict(ckpt["critic_state_dict"])
-        resumed_obs_mean = ckpt.get("obs_mean")
-        resumed_obs_std = ckpt.get("obs_std")
+        if ckpt.get("v_mom") is not None:
+            v_mom = ckpt["v_mom"].detach().cpu().float().clone()
+        if ckpt.get("theta_exp") is not None:
+            theta_exp = ckpt["theta_exp"].detach().cpu().float().clone()
+        else:
+            theta_exp = theta.clone()
+        if ckpt.get("v_mom_exp") is not None:
+            v_mom_exp = ckpt["v_mom_exp"].detach().cpu().float().clone()
+        qd_promotions = int(ckpt.get("qd_promotions", 0))
+        if ckpt.get("best_return") is not None:
+            best_return = float(ckpt["best_return"])
         if ckpt.get("best_eval_return") is not None:
             best_eval_return = float(ckpt["best_eval_return"])
+        ema_oos_r = float(ckpt.get("ema_oos_r", 0.0))
+        gt_wins = int(ckpt.get("gt_wins", 0))
+        solved = bool(ckpt.get("solved", False))
+
+        if ckpt.get("critic_state_dict") is not None:
+            critic.load_state_dict(ckpt["critic_state_dict"])
+        opt_states = ckpt.get("critic_optimizer_states")
+        if opt_states is not None and len(opt_states) == len(critic_optimizers):
+            for opt, st in zip(critic_optimizers, opt_states):
+                opt.load_state_dict(st)
+        if world_model is not None and ckpt.get("world_model_state_dict") is not None:
+            world_model.load_state_dict(ckpt["world_model_state_dict"])
+            if world_model_optimizer is not None and ckpt.get("world_model_optimizer_state") is not None:
+                world_model_optimizer.load_state_dict(ckpt["world_model_optimizer_state"])
+            encoder_frozen = bool(ckpt.get("encoder_frozen", encoder_frozen))
+        if ckpt.get("replay_buffer_state") is not None:
+            replay_buffer.load_state_dict(ckpt["replay_buffer_state"])
+        if ckpt.get("diversity_archive_state") is not None:
+            diversity_archive.load_state_dict(ckpt["diversity_archive_state"])
+            resumed_archive = True
+
+        resumed_obs_mean = ckpt.get("obs_mean")
+        resumed_obs_std = ckpt.get("obs_std")
+        if ckpt.get("ref_obs") is not None:
+            resumed_ref_obs = ckpt["ref_obs"].detach().cpu().float().clone()
+        resumed_rng_states = ckpt.get("rng_states")
+
+        if "next_iter_num" in ckpt:
+            start_iter = int(ckpt["next_iter_num"])
+            orig_warmup_iters = int(ckpt.get("orig_warmup_iters", 0))
+        elif args.warmup_iters is not None:
+            orig_warmup_iters = int(args.warmup_iters)
+        ckpt_schedule_iters = int(ckpt.get("schedule_iters", 0))
+
         print(
-            f"Resumed from {args.resume_from} | best_eval={best_eval_return:.2f} | "
-            f"has_obs_norm={resumed_obs_mean is not None}",
+            f"Resumed from {args.resume_from} | start_iter={start_iter} best_eval={best_eval_return:.2f} | "
+            f"buf={len(replay_buffer)} arch={len(diversity_archive)} opt_restored={opt_states is not None} "
+            f"rng_restored={resumed_rng_states is not None} has_obs_norm={resumed_obs_mean is not None}",
             flush=True,
         )
 
-    warmup_iters = int(args.warmup_iters) if args.warmup_iters is not None else (0 if args.resume_from else 4)
+    warmup_iters = orig_warmup_iters
+    end_iter = (start_iter + args.iters) if (args.resume_from and start_iter >= warmup_iters) else (warmup_iters + args.iters)
+    total_post_horizon = max(1, end_iter - warmup_iters)
+    if args.schedule_iters is not None:
+        schedule_iters = int(args.schedule_iters)
+    elif args.resume_from and ckpt_schedule_iters > 0:
+        schedule_iters = max(ckpt_schedule_iters, total_post_horizon)
+    else:
+        schedule_iters = total_post_horizon
 
     if args.save_dir:
         os.makedirs(args.save_dir, exist_ok=True)
 
+    def _capture_rng_states() -> dict:
+        states = {
+            "python": random.getstate(),
+            "numpy": np.random.get_state(),
+            "torch": torch.get_rng_state(),
+        }
+        if torch.cuda.is_available():
+            states["cuda"] = torch.cuda.get_rng_state_all()
+        return states
+
+    def _restore_rng_states(states: dict) -> None:
+        if "python" in states:
+            random.setstate(states["python"])
+        if "numpy" in states:
+            np.random.set_state(states["numpy"])
+        if "torch" in states:
+            torch.set_rng_state(states["torch"].cpu())
+        if torch.cuda.is_available() and "cuda" in states:
+            torch.cuda.set_rng_state_all(states["cuda"])
+
     with RolloutManager(num_rollout_workers=args.num_rollout_workers, env_id=args.env_id) as rollout_manager:
         obs_mean = resumed_obs_mean
         obs_std = resumed_obs_std
-        ref_obs = torch.zeros(0, dtype=torch.float32)
-        if (not is_cnn) and (world_model is None):
-            om, os_, ref_obs = fit_frozen_obs_stats(
-                rollout_manager, policy_kwargs, graph_spec, env_info, seed=args.seed
-            )
-            if obs_mean is None and (not args.no_obs_norm):
-                obs_mean, obs_std = om, os_
-                print(
-                    f"Frozen obs norm fitted: mean_range=[{obs_mean.min():.2f}, {obs_mean.max():.2f}] "
-                    f"std_range=[{obs_std.min():.2f}, {obs_std.max():.2f}] | ref_states={ref_obs.shape[0]}",
-                    flush=True,
+        ref_obs = resumed_ref_obs if resumed_ref_obs is not None else torch.zeros(0, dtype=torch.float32)
+        if resumed_ref_obs is None:
+            if (not is_cnn) and (world_model is None):
+                om, os_, ref_obs = fit_frozen_obs_stats(
+                    rollout_manager, policy_kwargs, graph_spec, env_info, seed=args.seed
                 )
-        elif is_cnn and (not args.no_diverse_warmup or args.qd_explorer):
-            ref_obs = collect_image_reference_states(rollout_manager, policy_kwargs, env_info, seed=args.seed)
-            print(f"Collected {ref_obs.shape[0]} reference image frames for functional action-space diversity.", flush=True)
+                if obs_mean is None and (not args.no_obs_norm):
+                    obs_mean, obs_std = om, os_
+                    print(
+                        f"Frozen obs norm fitted: mean_range=[{obs_mean.min():.2f}, {obs_mean.max():.2f}] "
+                        f"std_range=[{obs_std.min():.2f}, {obs_std.max():.2f}] | ref_states={ref_obs.shape[0]}",
+                        flush=True,
+                    )
+            elif is_cnn and (not args.no_diverse_warmup or use_qd_explorer):
+                ref_obs = collect_image_reference_states(rollout_manager, policy_kwargs, env_info, seed=args.seed)
+                print(f"Collected {ref_obs.shape[0]} reference image frames for functional action-space diversity.", flush=True)
 
-        # Seed archive immediately if resuming without warmup.
-        if args.resume_from and warmup_iters == 0 and ref_obs.shape[0] > 0 and world_model is None:
+        # Seed archive immediately only when resuming from a legacy checkpoint without an archive snapshot.
+        if args.resume_from and (not resumed_archive) and start_iter >= warmup_iters and ref_obs.shape[0] > 0 and world_model is None:
             theta_sig = compute_action_signatures(
                 theta, ref_obs, policy_cls, policy_kwargs, env_info["action_type"], obs_mean, obs_std
             )[0]
@@ -764,13 +849,55 @@ def train():
             critic.train()
             diversity_archive.add(theta_sig, embedding=theta_z[0], ret=best_eval_return, force=True)
 
-        # Warmup: seed the global Graph Transformer critic & pick best initial policy theta.
+        # Restore exact RNG state right before entering the iteration loop for bit-for-bit resume fidelity.
+        if resumed_rng_states is not None:
+            _restore_rng_states(resumed_rng_states)
+
+        def _build_checkpoint(next_iter_num: int) -> dict:
+            return {
+                "env_id": args.env_id,
+                "env_info": env_info,
+                "policy_cls": policy_cls.__name__,
+                "policy_kwargs": policy_kwargs,
+                "critic_kwargs": critic_kwargs,
+                "num_critics": args.num_critics,
+                "obs_mean": obs_mean,
+                "obs_std": obs_std,
+                "ref_obs": ref_obs.detach().cpu().clone(),
+                "theta": theta.detach().cpu().clone(),
+                "v_mom": v_mom.detach().cpu().clone(),
+                "theta_exp": theta_exp.detach().cpu().clone(),
+                "v_mom_exp": v_mom_exp.detach().cpu().clone(),
+                "qd_promotions": qd_promotions,
+                "best_policy_params": (best_eval_params if best_eval_params is not None else theta).detach().cpu().clone(),
+                "best_eval_return": best_eval_return,
+                "best_return": best_return,
+                "ema_oos_r": ema_oos_r,
+                "gt_wins": gt_wins,
+                "solved": solved,
+                "critic_state_dict": critic.state_dict(),
+                "critic_optimizer_states": [opt.state_dict() for opt in critic_optimizers],
+                "world_model_state_dict": None if world_model is None else world_model.state_dict(),
+                "world_model_optimizer_state": None if world_model_optimizer is None else world_model_optimizer.state_dict(),
+                "encoder_frozen": encoder_frozen,
+                "replay_buffer_state": replay_buffer.state_dict(),
+                "diversity_archive_state": diversity_archive.state_dict(),
+                "next_iter_num": int(next_iter_num),
+                "orig_warmup_iters": int(warmup_iters),
+                "schedule_iters": int(schedule_iters),
+                "rng_states": _capture_rng_states(),
+                "args": vars(args),
+            }
+
+        # Warmup: seed the global Graph Transformer critic & pick best initial policy theta (gated against template).
         warmup_best_ret = -float("inf")
+        template_ret = -float("inf")
+        warmup_all_rets: list[float] = []
         warmup_rands = []
         n_warmup_batch = max(16, 2 * args.num_pairs)
 
-        total_iters = warmup_iters + args.iters
-        for iter_num in tqdm(range(total_iters), desc=args.env_id):
+        last_completed_iter = start_iter - 1
+        for iter_num in tqdm(range(start_iter, end_iter), desc=args.env_id):
             is_warmup = iter_num < warmup_iters
             post_iter = iter_num - warmup_iters + 1
             if args.use_world_model_encoder and args.freeze_encoder_after_warmup and iter_num == warmup_iters:
@@ -778,14 +905,13 @@ def train():
 
             # 1. Build candidate batch
             n_pairs = args.num_pairs
-            n_exp_pairs = max(4, n_pairs // 3) if (args.qd_explorer and not is_warmup and ref_obs.shape[0] > 0) else 0
+            n_exp_pairs = max(4, n_pairs // 3) if (use_qd_explorer and not is_warmup and ref_obs.shape[0] > 0) else 0
             n_main_pairs = n_pairs - n_exp_pairs
             eps_main = None
             eps_exp = None
             exp_slice = (0, 0)
             gt_slice = (0, 0)
             fresh_slice = (0, 0)
-            screen_slice = (0, 0)
             idx_anchor = -1
 
             if is_warmup:
@@ -795,8 +921,8 @@ def train():
                     pool_n,
                     policy_kwargs,
                     gains=(0.8, 1.0, math.sqrt(2.0)),
-                    output_gains=(0.05, 0.1, 0.25, 0.5),
-                    output_bias_stds=(0.0, 0.05, 0.25, 0.75),
+                    output_gains=(0.05, 0.1, 0.25),
+                    output_bias_stds=(0.0, 0.05, 0.25, 0.5),
                     policy_cls=policy_cls,
                 )
                 if iter_num == 0:
@@ -818,7 +944,7 @@ def train():
             else:
                 parts = []
                 # Cosine decay (1.0 -> 0.45 on sigma, 1.0 -> 0.25 on lr): bold early exploration, rock-solid late stability.
-                prog = float(post_iter - 1) / float(max(1, args.iters - 1))
+                prog = min(1.0, float(post_iter - 1) / float(max(1, schedule_iters - 1)))
                 cos_f = 0.5 * (1.0 + math.cos(math.pi * prog))
                 cur_sigma = ars_sigma * (0.45 + 0.55 * cos_f)
                 cur_lr = ars_lr * (0.25 + 0.75 * cos_f)
@@ -841,7 +967,7 @@ def train():
                     parts.append(exp_neg)
                     cursor += 2 * n_exp_pairs
 
-                # (b) Confidence-gated direct Graph Transformer leaps + hypersphere-repelled diverse probes
+                # (b) Confidence-gated direct Graph Transformer leaps + probe-only hypersphere-repelled probes
                 do_gt = (post_iter == 1) or (
                     (post_iter % args.gt_leap_every == 0) and (ema_oos_r >= args.gt_gate_r)
                 )
@@ -853,16 +979,16 @@ def train():
                         2,
                         policy_kwargs,
                         gains=(0.8, 1.0, math.sqrt(2.0)),
-                        output_gains=(0.05, 0.1, 0.25, 0.5),
-                        output_bias_stds=(0.0, 0.05, 0.25, 0.75),
+                        output_gains=(0.05, 0.1, 0.25),
+                        output_bias_stds=(0.0, 0.05, 0.25, 0.5),
                         policy_cls=policy_cls,
                     )
                     f_radii = 0.40 * f_inits.norm(dim=-1).clamp(min=1.0)
 
                     opt_inits = torch.cat([e_inits, f_inits], dim=0)
                     opt_radii = torch.cat([radii_elite, f_radii], dim=0)
-                    # Elite leaps use LCB; fresh probes use UCB when M>1 to seek high-uncertainty basins.
-                    ucb_mask = torch.tensor([False, False, False, False, True, True], dtype=torch.bool)
+                    # Elite leaps stay 100% return-focused (LCB, no repulsion); fresh probes use UCB + hypersphere repulsion.
+                    probe_mask = torch.tensor([False, False, False, False, True, True], dtype=torch.bool)
                     arch_z = diversity_archive.get_embeddings_tensor(device=device)
                     gt_pols, _, _, _ = optimize_policies_via_critic(
                         critic=critic,
@@ -878,26 +1004,13 @@ def train():
                         max_step_radii=opt_radii,
                         diversity_weight=args.diversity_weight,
                         archive_embeddings=arch_z,
-                        ucb_mask=ucb_mask,
+                        ucb_mask=probe_mask,
+                        div_mask=probe_mask,
                     )
                     gt_slice = (cursor, cursor + 4)
                     fresh_slice = (cursor + 4, cursor + 6)
                     parts.append(gt_pols)
                     cursor += 6
-
-                    if args.screen_keep > 0 and args.screen_candidates > 0 and ema_oos_r >= args.gt_gate_r:
-                        screened = screen_candidates_with_critic(
-                            critic=critic,
-                            theta=theta,
-                            sigma=cur_sigma * 1.5,
-                            num_screen=args.screen_candidates,
-                            num_keep=args.screen_keep,
-                            lcb_beta=args.lcb_beta,
-                            device=device,
-                        )
-                        screen_slice = (cursor, cursor + screened.shape[0])
-                        parts.append(screened)
-                        cursor += screened.shape[0]
 
                     # Anchor current theta on identical CRN seeds for strict head-to-head leap acceptance.
                     idx_anchor = cursor
@@ -920,6 +1033,7 @@ def train():
                 encoder_cpu.eval()
 
             collect_trajs = world_model is not None and not encoder_frozen
+            collect_bdesc = use_qd_explorer and (not is_cnn) and (world_model is None)
             if encoder_cpu is None:
                 trajectories, mean_returns, _ = rollout_manager.rollout_flat(
                     flat_params_cpu=candidate_params,
@@ -939,6 +1053,7 @@ def train():
                     obs_mean=obs_mean,
                     obs_std=obs_std,
                     step_reward_shift=step_reward_shift,
+                    collect_behavior_desc=collect_bdesc,
                 )
             else:
                 policies = build_policies_from_flat(
@@ -957,6 +1072,7 @@ def train():
                     collect_trajectories=collect_trajs,
                     shared_env_seeds=not args.no_shared_eval_seeds,
                 )
+            bdescs = rollout_manager.last_behavior_descs if collect_bdesc else None
             returns_tensor = torch.tensor(mean_returns, dtype=torch.float32)
 
             iter_best_idx = int(torch.argmax(returns_tensor).item())
@@ -982,31 +1098,16 @@ def train():
                 if math.isfinite(oos_r):
                     ema_oos_r = oos_r if post_iter == 1 else (0.75 * ema_oos_r + 0.25 * oos_r)
 
-            # 4. Update replay buffer & Sobolev antithetic pair buffer.
+            # 4. Update replay buffer.
             replay_buffer.add_batch(candidate_params, returns_tensor)
-            if (not is_warmup) and eps_main is not None:
-                rp = returns_tensor[:n_main_pairs]
-                rn = returns_tensor[n_main_pairs : 2 * n_main_pairs]
-                pair_buffer.add_pairs(
-                    candidate_params[:n_main_pairs], candidate_params[n_main_pairs : 2 * n_main_pairs], rp, rn
-                )
-                if n_exp_pairs > 0:
-                    es, _ = exp_slice
-                    pair_buffer.add_pairs(
-                        candidate_params[es : es + n_exp_pairs],
-                        candidate_params[es + n_exp_pairs : es + 2 * n_exp_pairs],
-                        returns_tensor[es : es + n_exp_pairs],
-                        returns_tensor[es + n_exp_pairs : es + 2 * n_exp_pairs],
-                    )
 
-            # 5. Compute-balanced critic training (thorough during warmup, fast periodic Sobolev updates post-warmup).
+            # 5. Compute-balanced critic training (thorough during warmup, fast periodic RankNet+Huber post-warmup).
             do_critic_train = is_warmup or (post_iter <= 6) or (post_iter % args.critic_update_every == 0)
             critic_loss_avg = float("nan")
             if do_critic_train and len(replay_buffer) >= min(args.critic_batch_size, 8):
                 critic.set_return_stats_from_raw(replay_buffer.returns[: len(replay_buffer)])
                 critic.train()
                 n_updates = (args.critic_updates_per_iter * 3) if is_warmup else args.critic_updates_per_iter
-                pair_bs = min(8, max(2, args.critic_batch_size // 3))
                 c_losses = []
                 for member, member_opt in zip(critic.critics, critic_optimizers):
                     for _ in range(n_updates):
@@ -1021,9 +1122,6 @@ def train():
                             r_mb,
                             rank_loss_weight=args.rank_loss_weight,
                         )
-                        if args.sobolev_loss_weight > 0.0 and len(pair_buffer) >= pair_bs:
-                            pp, np_, pr, nr = pair_buffer.sample_pairs(pair_bs, device=device, recent_bias=0.85)
-                            loss = loss + args.sobolev_loss_weight * member.compute_pair_diff_loss(pp, np_, pr, nr)
 
                         member_opt.zero_grad()
                         loss.backward()
@@ -1037,10 +1135,20 @@ def train():
             gt_leaped = False
             if is_warmup:
                 warmup_rands.append(float(returns_tensor.mean().item()))
-                if iter_best_ret > warmup_best_ret:
+                warmup_all_rets.extend(mean_returns)
+                if iter_num == 0:
+                    template_ret = float(returns_tensor[0].item())
+                    warmup_best_ret = template_ret
+                    if bdescs is not None:
+                        diversity_archive.add_state_desc(bdescs[0], force=True)
+                warmup_std = float(np.std(warmup_all_rets)) if len(warmup_all_rets) > 1 else 0.0
+                if iter_best_ret > warmup_best_ret and iter_best_ret > template_ret + 0.5 * max(warmup_std, 1e-4):
                     warmup_best_ret = iter_best_ret
                     theta = candidate_params[iter_best_idx].clone()
-                # At end of warmup, seed archive with theta and branch theta_exp to the most functionally distinct policy.
+                if bdescs is not None:
+                    diversity_archive.add_state_desc(bdescs[iter_best_idx])
+                    diversity_archive.add_state_desc(bdescs.mean(axis=0))
+                # At end of warmup, seed archive with theta and branch theta_exp to the most behaviorally distinct policy.
                 if iter_num == warmup_iters - 1 and ref_obs.shape[0] > 0 and world_model is None:
                     theta_sig = compute_action_signatures(
                         theta, ref_obs, policy_cls, policy_kwargs, env_info["action_type"], obs_mean, obs_std
@@ -1050,14 +1158,17 @@ def train():
                         _, _, theta_z = critic.forward_mean_std_embed(theta.unsqueeze(0).to(device))
                     critic.train()
                     diversity_archive.add(theta_sig, embedding=theta_z[0], ret=warmup_best_ret, force=True)
-                    if args.qd_explorer:
-                        cand_sigs = compute_action_signatures(
-                            candidate_params, ref_obs, policy_cls, policy_kwargs, env_info["action_type"], obs_mean, obs_std
-                        )
-                        nov = diversity_archive.functional_novelty(cand_sigs, k=1)
+                    if use_qd_explorer:
+                        if bdescs is not None and len(diversity_archive.state_descs) > 0:
+                            nov = diversity_archive.state_novelty(bdescs, k=1)
+                        else:
+                            cand_sigs = compute_action_signatures(
+                                candidate_params, ref_obs, policy_cls, policy_kwargs, env_info["action_type"], obs_mean, obs_std
+                            )
+                            nov = diversity_archive.functional_novelty(cand_sigs, k=1)
                         theta_exp = candidate_params[int(torch.argmax(nov).item())].clone()
             else:
-                # Check if any direct Graph Transformer ascent / screened candidate strictly beat anchor on CRN seeds.
+                # Check if any direct Graph Transformer ascent candidate strictly beat anchor on CRN seeds.
                 if idx_anchor >= 0:
                     anc_ret = float(returns_tensor[idx_anchor].item())
                     gt_start = gt_slice[0]
@@ -1126,36 +1237,42 @@ def train():
                         embedding=theta_z[0],
                         ret=float(returns_tensor[: 2 * n_main_pairs].mean().item()),
                     )
+                if bdescs is not None:
+                    diversity_archive.add_state_desc(bdescs[: 2 * n_main_pairs].mean(axis=0))
 
-                # Update secondary Quality-Diversity explorer anchor (return + functional novelty from archive).
+                # Update secondary Quality-Diversity explorer anchor (return + rollout state-trajectory novelty).
                 if n_exp_pairs > 0 and eps_exp is not None:
                     es, ee = exp_slice
                     exp_rets_p = returns_tensor[es : es + n_exp_pairs]
                     exp_rets_n = returns_tensor[es + n_exp_pairs : ee]
-                    exp_sigs = compute_action_signatures(
-                        candidate_params[es:ee],
-                        ref_obs,
-                        policy_cls,
-                        policy_kwargs,
-                        env_info["action_type"],
-                        obs_mean,
-                        obs_std,
-                    )
-                    nov_scores = diversity_archive.functional_novelty(exp_sigs, k=5)
+                    if bdescs is not None and len(diversity_archive.state_descs) > 0:
+                        nov_scores = diversity_archive.state_novelty(bdescs[es:ee], k=5)
+                        diversity_archive.add_state_desc(bdescs[es + int(torch.argmax(nov_scores).item())])
+                    else:
+                        exp_sigs = compute_action_signatures(
+                            candidate_params[es:ee],
+                            ref_obs,
+                            policy_cls,
+                            policy_kwargs,
+                            env_info["action_type"],
+                            obs_mean,
+                            obs_std,
+                        )
+                        nov_scores = diversity_archive.functional_novelty(exp_sigs, k=5)
                     theta_exp, v_mom_exp = _ars_step(
                         theta=theta_exp,
                         v_mom=v_mom_exp,
                         eps=eps_exp,
                         rp=exp_rets_p,
                         rn=exp_rets_n,
-                        cur_lr=cur_lr * 1.1,
+                        cur_lr=cur_lr * 1.15,
                         momentum=args.ars_momentum,
                         weight_decay=args.ars_weight_decay,
                         top_frac=args.ars_top_frac,
                         shaping="rank",
                         extra_scores_p=nov_scores[:n_exp_pairs],
                         extra_scores_n=nov_scores[n_exp_pairs:],
-                        extra_weight=args.qd_novelty_weight,
+                        extra_weight=qd_novelty_weight,
                     )
 
                     # Promote QD explorer if it discovers a strictly stronger basin than exploiter theta!
@@ -1189,6 +1306,8 @@ def train():
                                 theta, ref_obs, policy_cls, policy_kwargs, env_info["action_type"], obs_mean, obs_std
                             )[0]
                             diversity_archive.add(old_sig, ret=ver_rets[1], force=True)
+                            if bdescs is not None:
+                                diversity_archive.add_state_desc(bdescs[es + best_exp_rel], force=True)
                             theta = cand_exp
                             v_mom.zero_()
                             qd_promotions += 1
@@ -1206,7 +1325,7 @@ def train():
             should_eval = (not is_warmup) and (
                 (post_iter == 1)
                 or (post_iter % args.eval_every == 0)
-                or (iter_num == total_iters - 1)
+                or (iter_num == end_iter - 1)
                 or (gt_leaped and iter_best_ret >= solve_return)
             )
             should_log = is_warmup or (post_iter <= 5) or (post_iter % 5 == 0) or gt_leaped or should_eval
@@ -1218,7 +1337,7 @@ def train():
                 elite_m = _smean(gt_slice)
                 fresh_m = _smean(fresh_slice)
                 rand_m = float(returns_tensor.mean().item()) if is_warmup else float("nan")
-                qd_tag = f" qd_p={qd_promotions}" if args.qd_explorer else ""
+                qd_tag = f" qd_p={qd_promotions} s_arch={len(diversity_archive.state_descs)}" if use_qd_explorer else ""
                 print(
                     f"[iter {iter_num:03d}] mean={float(returns_tensor.mean()):7.1f} "
                     f"elite={elite_m:7.1f} local={pair_m:7.1f} fresh={fresh_m:7.1f} rand={rand_m:7.1f} "
@@ -1228,6 +1347,7 @@ def train():
                     flush=True,
                 )
 
+            last_completed_iter = iter_num
             if should_eval:
                 eval_mean, eval_std, _ = evaluate_policy(
                     rollout_manager=rollout_manager,
@@ -1256,21 +1376,7 @@ def train():
                     best_eval_return = eval_mean
                     best_eval_params = theta.clone()
                     if args.save_dir:
-                        ckpt = {
-                            "env_id": args.env_id,
-                            "env_info": env_info,
-                            "policy_cls": policy_cls.__name__,
-                            "policy_kwargs": policy_kwargs,
-                            "critic_kwargs": critic_kwargs,
-                            "num_critics": args.num_critics,
-                            "obs_mean": obs_mean,
-                            "obs_std": obs_std,
-                            "best_policy_params": best_eval_params,
-                            "best_eval_return": best_eval_return,
-                            "critic_state_dict": critic.state_dict(),
-                            "args": vars(args),
-                        }
-                        torch.save(ckpt, os.path.join(args.save_dir, "best_checkpoint.pt"))
+                        torch.save(_build_checkpoint(iter_num + 1), os.path.join(args.save_dir, "best_checkpoint.pt"))
                 if eval_mean >= solve_return:
                     solved = True
                     print(
@@ -1278,8 +1384,13 @@ def train():
                         f"over {args.eval_episodes} episodes (post_iter={post_iter}).",
                         flush=True,
                     )
-                    if args.stop_when_solved and post_iter >= args.min_post_warmup_iters:
-                        break
+                if args.save_dir:
+                    torch.save(_build_checkpoint(iter_num + 1), os.path.join(args.save_dir, "latest_checkpoint.pt"))
+                if solved and args.stop_when_solved and post_iter >= args.min_post_warmup_iters:
+                    break
+
+        if args.save_dir and last_completed_iter >= start_iter:
+            torch.save(_build_checkpoint(last_completed_iter + 1), os.path.join(args.save_dir, "latest_checkpoint.pt"))
 
     print(
         f"Finished {args.env_id}. Best overall: {best_return:.1f} | Best critic-opt: "

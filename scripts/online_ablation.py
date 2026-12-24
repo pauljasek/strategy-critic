@@ -20,13 +20,12 @@ from run_benchmark_suite import parse_train_log  # noqa: E402
 
 ABLATION_VARIANTS: dict[str, list[str]] = {
     "full": [],
-    "no_gt_critic": ["--gt-gate-r", "2.0", "--critic-updates-per-iter", "0", "--num-policy-update-iters", "0", "--screen-keep", "0"],
-    "no_sobolev": ["--sobolev-loss-weight", "0.0"],
+    "no_gt_critic": ["--gt-gate-r", "2.0", "--critic-updates-per-iter", "0", "--num-policy-update-iters", "0"],
     "no_rank_loss": ["--rank-loss-weight", "0.0"],
-    "no_rank_shaping": ["--ars-shaping", "raw"],
+    "shaping_raw": ["--ars-shaping", "raw"],
+    "shaping_rank": ["--ars-shaping", "rank"],
     "no_diverse_warmup": ["--no-diverse-warmup"],
     "no_hypersphere_div": ["--diversity-weight", "0.0"],
-    "no_screen_cand": ["--screen-keep", "0"],
     "no_obs_norm": ["--no-obs-norm"],
     "with_qd_explorer": ["--qd-explorer"],
 }
