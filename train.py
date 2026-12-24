@@ -1131,14 +1131,15 @@ def train(argv=None):
                 cur_sigma = ars_sigma * (0.45 + 0.55 * cos_f)
                 cur_lr = ars_lr * (0.25 + 0.75 * cos_f)
 
-                # (a) Main exploiter antithetic pairs around theta (optionally Critic-Guided ES or Orthogonal Multi-Scale)
+                # (a) Main exploiter antithetic pairs around theta (optionally annealed Critic-Guided ES or Orthogonal Multi-Scale)
                 if args.guided_es:
+                    cur_ges_frac = args.guided_es_frac * (0.35 + 0.65 * cos_f)
                     eps_main, _ = guided_subspace.sample_perturbations(
                         num_pairs=n_main_pairs,
                         param_dim=graph_spec.total_params,
                         ema_oos_r=ema_oos_r,
                         gate_r=args.gt_gate_r,
-                        max_subspace_frac=args.guided_es_frac,
+                        max_subspace_frac=cur_ges_frac,
                     )
                 elif args.diverse_dual_pool:
                     eps_main = sample_orthogonal_perturbations(n_main_pairs, graph_spec.total_params)
@@ -1523,7 +1524,7 @@ def train(argv=None):
                         best_gt_rel = int(torch.argmax(gt_block).item())
                         best_gt_ret = float(gt_block[best_gt_rel].item())
                         pair_mean_r = float(returns_tensor[: 2 * n_main_pairs].mean().item())
-                        margin = max(1.0, 0.02 * abs(anc_ret))
+                        margin = max(0.05, 0.015 * abs(anc_ret))
                         if best_gt_ret > max(anc_ret, pair_mean_r) + margin:
                             cand_theta = candidate_params[gt_start + best_gt_rel].clone()
                             confirmed = True
@@ -1609,7 +1610,7 @@ def train(argv=None):
                         )
                         if max(ls_rets) > best_return:
                             best_return = float(max(ls_rets))
-                        ls_margin = max(0.5, 0.01 * abs(float(ls_rets[0])))
+                        ls_margin = max(0.01, 0.002 * abs(float(ls_rets[0])))
                         best_ls = int(np.argmax(ls_rets))
                         if best_ls != 0 and float(ls_rets[best_ls]) > float(ls_rets[0]) + ls_margin:
                             if best_ls == 1:
