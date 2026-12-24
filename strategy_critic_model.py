@@ -168,6 +168,7 @@ class GraphTransformerBlock(nn.Module):
         dropout: float = 0.0,
         update_edges: bool = True,
         use_signed_mp: bool = True,
+        sequential_mp: bool = False,
         max_spatial_bases: int = 4,
     ):
         super().__init__()
@@ -182,6 +183,7 @@ class GraphTransformerBlock(nn.Module):
         self.scale = 1.0 / math.sqrt(self.head_dim)
         self.update_edges = update_edges
         self.use_signed_mp = use_signed_mp
+        self.sequential_mp = sequential_mp
         self.num_weight_layers = spec.num_weight_layers
 
         self.norm_node1 = nn.LayerNorm(d_model)
@@ -267,6 +269,28 @@ class GraphTransformerBlock(nn.Module):
             )
             self.edge_upd_scale = nn.Parameter(torch.full((d_edge,), 0.1))
 
+    def _signed_fwd(self, idx: int, sl, w4: torch.Tensor, h_src: torch.Tensor) -> torch.Tensor:
+        if sl.spatial_size == 1:
+            return torch.bmm(w4.squeeze(-1), self.fwd_mp_projs[idx][0](h_src))
+        basis = self.spatial_bases[idx]
+        m_bases = torch.einsum("bdis,sr->brdi", w4, basis) * math.sqrt(sl.spatial_size)
+        out = None
+        for r in range(basis.shape[1]):
+            f_r = torch.bmm(m_bases[:, r, :, :], self.fwd_mp_projs[idx][r](h_src))
+            out = f_r if out is None else (out + f_r)
+        return out
+
+    def _signed_bwd(self, idx: int, sl, w4: torch.Tensor, h_dst: torch.Tensor) -> torch.Tensor:
+        if sl.spatial_size == 1:
+            return torch.bmm(w4.squeeze(-1).transpose(-1, -2), self.bwd_mp_projs[idx][0](h_dst))
+        basis = self.spatial_bases[idx]
+        m_bases = torch.einsum("bdis,sr->brdi", w4, basis) * math.sqrt(sl.spatial_size)
+        out = None
+        for r in range(basis.shape[1]):
+            b_r = torch.bmm(m_bases[:, r, :, :].transpose(-1, -2), self.bwd_mp_projs[idx][r](h_dst))
+            out = b_r if out is None else (out + b_r)
+        return out
+
     def forward(
         self,
         x: torch.Tensor,
@@ -326,42 +350,44 @@ class GraphTransformerBlock(nn.Module):
 
         if self.use_signed_mp:
             mp_bound = 4.0
-            mp_acc: list[list[torch.Tensor]] = [[] for _ in range(self.spec.num_layers)]
-            for idx, (sl, w4) in enumerate(zip(self.spec.param_slices, spatial_weight_blocks)):
-                src_s, src_e = self.spec.seq_layer_offsets[idx]
-                dst_s, dst_e = self.spec.seq_layer_offsets[idx + 1]
-                h_src = x[:, src_s:src_e, :]
-                h_dst = x[:, dst_s:dst_e, :]
+            mp_s = self.mp_scale.view(1, 1, -1)
+            if self.sequential_mp:
+                # DNG-Encoder style layer-ordered forward (0->L-1) then backward (L-1->0) signed sweep:
+                # full input->output->input signal composition inside every single block regardless of depth.
+                x_mid = x + attn_update
+                h_cls = x_mid[:, :1, :]
+                h_layers = [x_mid[:, ls:le, :] for (ls, le) in self.spec.seq_layer_offsets]
+                for idx, (sl, w4) in enumerate(zip(self.spec.param_slices, spatial_weight_blocks)):
+                    raw_fwd = self._signed_fwd(idx, sl, w4, h_layers[idx])
+                    h_layers[idx + 1] = h_layers[idx + 1] + self.resid_drop(
+                        mp_bound * torch.tanh(raw_fwd / mp_bound) * mp_s
+                    )
+                for idx in range(self.num_weight_layers - 1, -1, -1):
+                    sl = self.spec.param_slices[idx]
+                    w4 = spatial_weight_blocks[idx]
+                    raw_bwd = self._signed_bwd(idx, sl, w4, h_layers[idx + 1])
+                    h_layers[idx] = h_layers[idx] + self.resid_drop(
+                        mp_bound * torch.tanh(raw_bwd / mp_bound) * mp_s
+                    )
+                x = torch.cat([h_cls, *h_layers], dim=1)
+            else:
+                mp_acc: list[list[torch.Tensor]] = [[] for _ in range(self.spec.num_layers)]
+                for idx, (sl, w4) in enumerate(zip(self.spec.param_slices, spatial_weight_blocks)):
+                    src_s, src_e = self.spec.seq_layer_offsets[idx]
+                    dst_s, dst_e = self.spec.seq_layer_offsets[idx + 1]
+                    raw_fwd = self._signed_fwd(idx, sl, w4, x[:, src_s:src_e, :])
+                    raw_bwd = self._signed_bwd(idx, sl, w4, x[:, dst_s:dst_e, :])
+                    mp_acc[idx + 1].append(mp_bound * torch.tanh(raw_fwd / mp_bound))
+                    mp_acc[idx].append(mp_bound * torch.tanh(raw_bwd / mp_bound))
 
-                if sl.spatial_size == 1:
-                    w2 = w4.squeeze(-1)
-                    raw_fwd = torch.bmm(w2, self.fwd_mp_projs[idx][0](h_src))
-                    raw_bwd = torch.bmm(w2.transpose(-1, -2), self.bwd_mp_projs[idx][0](h_dst))
-                else:
-                    # Contract [B, dst, src, S] against orthogonal 2D geometric basis [S, B_s] -> [B, B_s, dst, src]
-                    basis = self.spatial_bases[idx]
-                    # Scale by sqrt(spatial_size) so orthogonal Conv2d/PoolLinear has O(1) operator norm per basis
-                    m_bases = torch.einsum("bdis,sr->brdi", w4, basis) * math.sqrt(sl.spatial_size)
-                    raw_fwd = None
-                    raw_bwd = None
-                    for r in range(basis.shape[1]):
-                        m_r = m_bases[:, r, :, :]
-                        f_r = torch.bmm(m_r, self.fwd_mp_projs[idx][r](h_src))
-                        b_r = torch.bmm(m_r.transpose(-1, -2), self.bwd_mp_projs[idx][r](h_dst))
-                        raw_fwd = f_r if raw_fwd is None else (raw_fwd + f_r)
-                        raw_bwd = b_r if raw_bwd is None else (raw_bwd + b_r)
-
-                mp_acc[idx + 1].append(mp_bound * torch.tanh(raw_fwd / mp_bound))
-                mp_acc[idx].append(mp_bound * torch.tanh(raw_bwd / mp_bound))
-
-            mp_parts = [x.new_zeros(batch_size, 1, self.d_model)]
-            for layer_idx in range(self.spec.num_layers):
-                layer_sum = mp_acc[layer_idx][0]
-                for m in mp_acc[layer_idx][1:]:
-                    layer_sum = layer_sum + m
-                mp_parts.append(layer_sum)
-            mp_update = torch.cat(mp_parts, dim=1) * self.mp_scale.view(1, 1, -1)
-            x = x + attn_update + self.resid_drop(mp_update)
+                mp_parts = [x.new_zeros(batch_size, 1, self.d_model)]
+                for layer_idx in range(self.spec.num_layers):
+                    layer_sum = mp_acc[layer_idx][0]
+                    for m in mp_acc[layer_idx][1:]:
+                        layer_sum = layer_sum + m
+                    mp_parts.append(layer_sum)
+                mp_update = torch.cat(mp_parts, dim=1) * mp_s
+                x = x + attn_update + self.resid_drop(mp_update)
         else:
             x = x + attn_update
 
@@ -396,6 +422,279 @@ class GraphTransformerBlock(nn.Module):
         return x, fwd_edges, bwd_edges
 
 
+class _MultiHeadCrossAttn(nn.Module):
+    """Lightweight Multi-Head Attention supporting both self-attention and cross-attention."""
+
+    def __init__(self, d_model: int, num_heads: int, dropout: float = 0.0):
+        super().__init__()
+        if d_model % num_heads != 0:
+            raise ValueError(f"d_model ({d_model}) must be divisible by num_heads ({num_heads}).")
+        self.d_model = d_model
+        self.num_heads = num_heads
+        self.head_dim = d_model // num_heads
+        self.scale = 1.0 / math.sqrt(self.head_dim)
+        self.q_proj = nn.Linear(d_model, d_model)
+        self.kv_proj = nn.Linear(d_model, 2 * d_model)
+        self.out_proj = nn.Linear(d_model, d_model)
+        self.attn_drop = nn.Dropout(dropout)
+        self.resid_drop = nn.Dropout(dropout)
+
+    def forward(self, q_in: torch.Tensor, kv_in: torch.Tensor) -> torch.Tensor:
+        b, nq, _ = q_in.shape
+        nk = kv_in.shape[1]
+        q = self.q_proj(q_in).view(b, nq, self.num_heads, self.head_dim).transpose(1, 2)
+        kv = self.kv_proj(kv_in).view(b, nk, 2, self.num_heads, self.head_dim)
+        k, v = kv[:, :, 0].transpose(1, 2), kv[:, :, 1].transpose(1, 2)
+        attn = torch.softmax(torch.matmul(q, k.transpose(-2, -1)) * self.scale, dim=-1)
+        out = torch.matmul(self.attn_drop(attn), v).transpose(1, 2).reshape(b, nq, self.d_model)
+        return self.resid_drop(self.out_proj(out))
+
+
+class HierarchicalGraphTransformerBlock(nn.Module):
+    """Hierarchical Sequential Graph Metanetwork block (H-GMN + DNG-Encoder, O(N) attention).
+
+    Eliminates the O(N^2) dense attention bottleneck on wide policies (e.g. Humanoid 621 nodes):
+      1. Sequential layer-ordered forward (0->L-1) then backward (L-1->0) signed + edge-magnitude MP.
+      2. Bottom-up attention pooling: per-layer summary tokens (K per layer) attend over layer neurons (O(N*K)).
+      3. Global hierarchical self-attention over [CLS] + all layer summary tokens (O((L*K+1)^2)).
+      4. Top-down cross-attention broadcast from [CLS, layer_tokens] back to neurons (O(N*K)) + FFN.
+    Exact hidden-neuron & conv-channel permutation equivariance (<1e-5).
+    """
+
+    def __init__(
+        self,
+        spec: PolicyGraphSpec,
+        d_model: int,
+        num_heads: int,
+        num_layer_tokens: int = 2,
+        ffn_mult: int = 2,
+        dropout: float = 0.0,
+        max_spatial_bases: int = 4,
+        use_bipartite_attn: bool = False,
+        d_edge: int = 8,
+    ):
+        super().__init__()
+        self.spec = spec
+        self.d_model = d_model
+        self.num_heads = num_heads
+        self.head_dim = d_model // num_heads
+        self.num_layer_tokens = num_layer_tokens
+        self.num_weight_layers = spec.num_weight_layers
+        self.use_bipartite_attn = use_bipartite_attn
+        self.d_edge = d_edge
+        self.resid_drop = nn.Dropout(dropout)
+
+        # 1. Sequential signed + unsigned edge-magnitude message passing
+        self.spatial_bases = nn.ParameterList()
+        self.fwd_mp_projs = nn.ModuleList()
+        self.bwd_mp_projs = nn.ModuleList()
+        self.fwd_mag_projs = nn.ModuleList()
+        self.bwd_mag_projs = nn.ModuleList()
+        for sl in spec.param_slices:
+            n_bases = 1 if sl.spatial_size == 1 else min(sl.spatial_size, max_spatial_bases)
+            basis = _init_spatial_basis(sl.spatial_h, sl.spatial_w, n_bases)
+            self.spatial_bases.append(nn.Parameter(basis, requires_grad=(sl.spatial_size > 1)))
+            fwd_list = nn.ModuleList([nn.Linear(d_model, d_model, bias=False) for _ in range(n_bases)])
+            bwd_list = nn.ModuleList([nn.Linear(d_model, d_model, bias=False) for _ in range(n_bases)])
+            for lin in (*fwd_list, *bwd_list):
+                nn.init.orthogonal_(lin.weight, gain=0.8 / math.sqrt(n_bases))
+            self.fwd_mp_projs.append(fwd_list)
+            self.bwd_mp_projs.append(bwd_list)
+
+            f_mag = nn.Linear(d_model, d_model, bias=False)
+            b_mag = nn.Linear(d_model, d_model, bias=False)
+            nn.init.orthogonal_(f_mag.weight, gain=0.25)
+            nn.init.orthogonal_(b_mag.weight, gain=0.25)
+            self.fwd_mag_projs.append(f_mag)
+            self.bwd_mag_projs.append(b_mag)
+        self.mp_scale = nn.Parameter(torch.full((d_model,), 1.0))
+
+        # Optional edge-sparse bipartite attention strictly along adjacent connected layers (O(E), no N x N!)
+        if use_bipartite_attn:
+            self.norm_bip = nn.LayerNorm(d_model)
+            self.bip_qkv = nn.Linear(d_model, 3 * d_model)
+            self.bip_out = nn.Linear(d_model, d_model)
+            self.bip_drop = nn.Dropout(dropout)
+            self.bip_scale_attn = 1.0 / math.sqrt(self.head_dim)
+            self.fwd_edge_attn_bias = nn.ModuleList([nn.Linear(d_edge, num_heads) for _ in range(self.num_weight_layers)])
+            self.bwd_edge_attn_bias = nn.ModuleList([nn.Linear(d_edge, num_heads) for _ in range(self.num_weight_layers)])
+            self.fwd_edge_val_out = nn.Parameter(torch.empty(self.num_weight_layers, num_heads, d_edge, self.head_dim))
+            self.bwd_edge_val_out = nn.Parameter(torch.empty(self.num_weight_layers, num_heads, d_edge, self.head_dim))
+            nn.init.normal_(self.fwd_edge_val_out, std=0.1 / math.sqrt(d_edge))
+            nn.init.normal_(self.bwd_edge_val_out, std=0.1 / math.sqrt(d_edge))
+            self.bip_resid_scale = nn.Parameter(torch.full((d_model,), 0.2))
+
+        # 2. Hierarchical Neurons -> Layer Tokens -> Global Self-Attn -> Neurons
+        self.norm_pool_q = nn.LayerNorm(d_model)
+        self.norm_pool_kv = nn.LayerNorm(d_model)
+        self.pool_attn = _MultiHeadCrossAttn(d_model, num_heads, dropout=dropout)
+        self.pool_scale = nn.Parameter(torch.full((d_model,), 0.5))
+
+        self.norm_global1 = nn.LayerNorm(d_model)
+        self.global_attn = _MultiHeadCrossAttn(d_model, num_heads, dropout=dropout)
+        self.global_scale = nn.Parameter(torch.full((d_model,), 0.5))
+        self.norm_global2 = nn.LayerNorm(d_model)
+        self.global_ffn = nn.Sequential(
+            nn.Linear(d_model, d_model * ffn_mult),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(d_model * ffn_mult, d_model),
+            nn.Dropout(dropout),
+        )
+        self.global_ffn_scale = nn.Parameter(torch.full((d_model,), 0.3))
+
+        self.norm_bcast_q = nn.LayerNorm(d_model)
+        self.norm_bcast_kv = nn.LayerNorm(d_model)
+        self.bcast_attn = _MultiHeadCrossAttn(d_model, num_heads, dropout=dropout)
+        self.bcast_scale = nn.Parameter(torch.full((d_model,), 0.25))
+
+        self.norm_node_ffn = nn.LayerNorm(d_model)
+        self.node_ffn = nn.Sequential(
+            nn.Linear(d_model, d_model * ffn_mult),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(d_model * ffn_mult, d_model),
+            nn.Dropout(dropout),
+        )
+        self.node_ffn_scale = nn.Parameter(torch.full((d_model,), 0.25))
+
+    def _mp_fwd(self, idx: int, sl, w4: torch.Tensor, h_src: torch.Tensor) -> torch.Tensor:
+        if sl.spatial_size == 1:
+            w2 = w4.squeeze(-1)
+            signed = torch.bmm(w2, self.fwd_mp_projs[idx][0](h_src))
+            w_mag = w2.abs() / math.sqrt(max(sl.in_dim, 1))
+        else:
+            basis = self.spatial_bases[idx]
+            m_bases = torch.einsum("bdis,sr->brdi", w4, basis) * math.sqrt(sl.spatial_size)
+            signed = None
+            for r in range(basis.shape[1]):
+                f_r = torch.bmm(m_bases[:, r, :, :], self.fwd_mp_projs[idx][r](h_src))
+                signed = f_r if signed is None else (signed + f_r)
+            w_mag = torch.sqrt(w4.pow(2).mean(dim=-1) + 1e-8) * math.sqrt(sl.spatial_size / max(sl.in_dim, 1))
+        mag = torch.bmm(w_mag, self.fwd_mag_projs[idx](h_src))
+        return signed + mag
+
+    def _mp_bwd(self, idx: int, sl, w4: torch.Tensor, h_dst: torch.Tensor) -> torch.Tensor:
+        if sl.spatial_size == 1:
+            w2 = w4.squeeze(-1)
+            signed = torch.bmm(w2.transpose(-1, -2), self.bwd_mp_projs[idx][0](h_dst))
+            w_mag = w2.abs().transpose(-1, -2) / math.sqrt(max(sl.out_dim, 1))
+        else:
+            basis = self.spatial_bases[idx]
+            m_bases = torch.einsum("bdis,sr->brdi", w4, basis) * math.sqrt(sl.spatial_size)
+            signed = None
+            for r in range(basis.shape[1]):
+                b_r = torch.bmm(m_bases[:, r, :, :].transpose(-1, -2), self.bwd_mp_projs[idx][r](h_dst))
+                signed = b_r if signed is None else (signed + b_r)
+            w_mag = (
+                torch.sqrt(w4.pow(2).mean(dim=-1) + 1e-8).transpose(-1, -2)
+                * math.sqrt(sl.spatial_size / max(sl.out_dim, 1))
+            )
+        mag = torch.bmm(w_mag, self.bwd_mag_projs[idx](h_dst))
+        return signed + mag
+
+    def forward(
+        self,
+        h_layers: list[torch.Tensor],
+        cls_token: torch.Tensor,
+        layer_tokens: list[torch.Tensor],
+        spatial_weight_blocks: list[torch.Tensor],
+        fwd_edges: list[torch.Tensor] | None = None,
+        bwd_edges: list[torch.Tensor] | None = None,
+    ) -> tuple[list[torch.Tensor], torch.Tensor, list[torch.Tensor]]:
+        h_layers = list(h_layers)
+        mp_bound = 4.0
+        mp_s = self.mp_scale.view(1, 1, -1)
+
+        # (a) Optional O(E) edge-sparse bipartite attention strictly along adjacent connected layers
+        if self.use_bipartite_attn and fwd_edges is not None and bwd_edges is not None:
+            q_list, k_list, v_list = [], [], []
+            for h_l in h_layers:
+                b, n_l, _ = h_l.shape
+                qkv = self.bip_qkv(self.norm_bip(h_l)).view(b, n_l, 3, self.num_heads, self.head_dim)
+                q_l, k_l, v_l = qkv.unbind(dim=2)
+                q_list.append(q_l.transpose(1, 2))
+                k_list.append(k_l.transpose(1, 2))
+                v_list.append(v_l.transpose(1, 2))
+
+            bip_acc: list[list[torch.Tensor]] = [[] for _ in range(self.spec.num_layers)]
+            for idx in range(self.num_weight_layers):
+                # Forward bipartite attention: dst attends over src
+                fwd_b = self.fwd_edge_attn_bias[idx](fwd_edges[idx]).permute(0, 3, 1, 2)
+                logits_f = torch.matmul(q_list[idx + 1], k_list[idx].transpose(-2, -1)) * self.bip_scale_attn + fwd_b
+                alpha_f = self.bip_drop(torch.softmax(logits_f, dim=-1))
+                out_f = torch.matmul(alpha_f, v_list[idx])
+                agg_f = torch.einsum("bhds,bdse->bhde", alpha_f, fwd_edges[idx])
+                msg_f = torch.einsum("bhde,hek->bhdk", agg_f, self.fwd_edge_val_out[idx])
+                bip_acc[idx + 1].append(out_f + msg_f)
+
+                # Backward bipartite attention: src attends over dst
+                bwd_b = self.bwd_edge_attn_bias[idx](bwd_edges[idx]).permute(0, 3, 1, 2)
+                logits_b = torch.matmul(q_list[idx], k_list[idx + 1].transpose(-2, -1)) * self.bip_scale_attn + bwd_b
+                alpha_b = self.bip_drop(torch.softmax(logits_b, dim=-1))
+                out_b = torch.matmul(alpha_b, v_list[idx + 1])
+                agg_b = torch.einsum("bhsd,bsde->bhse", alpha_b, bwd_edges[idx])
+                msg_b = torch.einsum("bhse,hek->bhsk", agg_b, self.bwd_edge_val_out[idx])
+                bip_acc[idx].append(out_b + msg_b)
+
+            bip_s = self.bip_resid_scale.view(1, 1, -1)
+            for l_idx in range(self.spec.num_layers):
+                acc = bip_acc[l_idx][0]
+                for m in bip_acc[l_idx][1:]:
+                    acc = acc + m
+                acc = acc * (1.0 / len(bip_acc[l_idx]))
+                b, _, n_l, _ = acc.shape
+                upd = self.resid_drop(self.bip_out(acc.transpose(1, 2).reshape(b, n_l, self.d_model))) * bip_s
+                h_layers[l_idx] = h_layers[l_idx] + upd
+
+        # (b) Sequential layer-ordered forward (0->L-1) then backward (L-1->0) signed + edge-mag sweep
+        for idx, (sl, w4) in enumerate(zip(self.spec.param_slices, spatial_weight_blocks)):
+            raw_fwd = self._mp_fwd(idx, sl, w4, h_layers[idx])
+            h_layers[idx + 1] = h_layers[idx + 1] + self.resid_drop(
+                mp_bound * torch.tanh(raw_fwd / mp_bound) * mp_s
+            )
+        for idx in range(self.num_weight_layers - 1, -1, -1):
+            sl = self.spec.param_slices[idx]
+            w4 = spatial_weight_blocks[idx]
+            raw_bwd = self._mp_bwd(idx, sl, w4, h_layers[idx + 1])
+            h_layers[idx] = h_layers[idx] + self.resid_drop(
+                mp_bound * torch.tanh(raw_bwd / mp_bound) * mp_s
+            )
+
+        # (c) Bottom-up Neurons -> Layer Summary Tokens (O(N * K))
+        p_s = self.pool_scale.view(1, 1, -1)
+        new_layer_tokens = []
+        for l_idx in range(self.spec.num_layers):
+            s_l = layer_tokens[l_idx]
+            pooled = self.pool_attn(self.norm_pool_q(s_l), self.norm_pool_kv(h_layers[l_idx]))
+            new_layer_tokens.append(s_l + pooled * p_s)
+
+        # (d) Global Hierarchical Self-Attention over [CLS] + all layer summary tokens (O((L*K + 1)^2))
+        global_seq = torch.cat([cls_token, *new_layer_tokens], dim=1)
+        g_norm = self.norm_global1(global_seq)
+        global_seq = global_seq + self.global_attn(g_norm, g_norm) * self.global_scale.view(1, 1, -1)
+        global_seq = global_seq + self.global_ffn(self.norm_global2(global_seq)) * self.global_ffn_scale.view(1, 1, -1)
+
+        cls_token = global_seq[:, :1, :]
+        k_tok = self.num_layer_tokens
+        updated_layer_tokens = [
+            global_seq[:, 1 + l_idx * k_tok : 1 + (l_idx + 1) * k_tok, :]
+            for l_idx in range(self.spec.num_layers)
+        ]
+
+        # (e) Top-down Broadcast ([CLS, layer_tokens_l] -> Neurons, O(N * K)) + Neuron FFN
+        bc_s = self.bcast_scale.view(1, 1, -1)
+        nf_s = self.node_ffn_scale.view(1, 1, -1)
+        for l_idx in range(self.spec.num_layers):
+            ctx = torch.cat([cls_token, updated_layer_tokens[l_idx]], dim=1)
+            h_l = h_layers[l_idx]
+            h_l = h_l + self.bcast_attn(self.norm_bcast_q(h_l), self.norm_bcast_kv(ctx)) * bc_s
+            h_l = h_l + self.node_ffn(self.norm_node_ffn(h_l)) * nf_s
+            h_layers[l_idx] = h_l
+
+        return h_layers, cls_token, updated_layer_tokens
+
+
 class StrategyCriticModel(nn.Module):
     """Unified Block-Sparse Graph Transformer strategy critic for both MLP and CNN+MLP policies.
 
@@ -427,46 +726,82 @@ class StrategyCriticModel(nn.Module):
         num_value_heads: int = 1,
         prior_scale: float = 0.25,
         bootstrap_prob: float = 0.75,
+        critic_arch: str = "flat_gt",
+        num_layer_tokens: int = 2,
     ):
         super().__init__()
         if return_transform not in ("raw", "symlog", "log1p"):
             raise ValueError(f"Unsupported return_transform '{return_transform}'. Choose 'symlog', 'raw', or 'log1p'.")
+        if critic_arch not in ("flat_gt", "seq_gt", "hier_gt", "bipartite_gt"):
+            raise ValueError(
+                f"Unsupported critic_arch '{critic_arch}'. Choose 'flat_gt', 'seq_gt', 'hier_gt', or 'bipartite_gt'."
+            )
 
         self.graph_spec = graph_spec
         self.d_model = d_model
         self.d_edge = d_edge
         self.num_layers = num_layers
         self.num_heads = num_heads
+        self.critic_arch = critic_arch
+        self.num_layer_tokens = max(1, int(num_layer_tokens))
         self.return_transform = return_transform
         self.num_value_heads = max(1, int(num_value_heads))
         self.prior_scale = float(prior_scale)
         self.bootstrap_prob = float(bootstrap_prob)
 
         self.node_encoder = NodeEncoder(graph_spec, d_model=d_model)
-        self.edge_encoder = EdgeEncoder(graph_spec, d_edge=d_edge)
-        self.blocks = nn.ModuleList(
-            [
-                GraphTransformerBlock(
-                    spec=graph_spec,
-                    d_model=d_model,
-                    d_edge=d_edge,
-                    num_heads=num_heads,
-                    ffn_mult=ffn_mult,
-                    dropout=dropout,
-                    update_edges=(update_edges and idx < num_layers - 1),
-                    use_signed_mp=use_signed_mp,
-                )
-                for idx in range(num_layers)
-            ]
-        )
+        self.is_hierarchical = critic_arch in ("hier_gt", "bipartite_gt")
+
+        if self.is_hierarchical:
+            use_bip = critic_arch == "bipartite_gt"
+            self.edge_encoder = EdgeEncoder(graph_spec, d_edge=d_edge) if use_bip else None
+            self.layer_summary_init = nn.Parameter(
+                torch.randn(graph_spec.num_layers, self.num_layer_tokens, d_model) * 0.05
+            )
+            self.blocks = nn.ModuleList(
+                [
+                    HierarchicalGraphTransformerBlock(
+                        spec=graph_spec,
+                        d_model=d_model,
+                        num_heads=num_heads,
+                        num_layer_tokens=self.num_layer_tokens,
+                        ffn_mult=ffn_mult,
+                        dropout=dropout,
+                        use_bipartite_attn=use_bip,
+                        d_edge=d_edge,
+                    )
+                    for _ in range(num_layers)
+                ]
+            )
+        else:
+            self.edge_encoder = EdgeEncoder(graph_spec, d_edge=d_edge)
+            self.layer_summary_init = None
+            self.blocks = nn.ModuleList(
+                [
+                    GraphTransformerBlock(
+                        spec=graph_spec,
+                        d_model=d_model,
+                        d_edge=d_edge,
+                        num_heads=num_heads,
+                        ffn_mult=ffn_mult,
+                        dropout=dropout,
+                        update_edges=(update_edges and idx < num_layers - 1),
+                        use_signed_mp=use_signed_mp,
+                        sequential_mp=(critic_arch == "seq_gt"),
+                    )
+                    for idx in range(num_layers)
+                ]
+            )
 
         self.d_io = min(d_model, max(8, 128 // max(1, graph_spec.layer_dims[0] + graph_spec.layer_dims[-1])))
         self.input_readout_proj = nn.Linear(d_model, self.d_io) if self.d_io < d_model else nn.Identity()
         self.output_readout_proj = nn.Linear(d_model, self.d_io) if self.d_io < d_model else nn.Identity()
 
         num_hidden_layers = graph_spec.num_layers - 2
+        hier_tok_dim = (graph_spec.num_layers * self.num_layer_tokens * d_model) if self.is_hierarchical else 0
         readout_dim = (
             d_model
+            + hier_tok_dim
             + graph_spec.layer_dims[0] * self.d_io
             + graph_spec.layer_dims[-1] * self.d_io
             + 2 * num_hidden_layers * d_model
@@ -540,12 +875,42 @@ class StrategyCriticModel(nn.Module):
         """Compute the permutation-invariant Graph Transformer readout embedding [B, D_readout]."""
         node_biases, spatial_weight_blocks = self.graph_spec.unpack_to_spatial_graph(flat_params)
         x = self.node_encoder(node_biases)
-        fwd_edges, bwd_edges = self.edge_encoder(spatial_weight_blocks)
+        batch_size = x.shape[0]
 
+        if self.is_hierarchical:
+            fwd_edges, bwd_edges = (
+                self.edge_encoder(spatial_weight_blocks) if self.edge_encoder is not None else (None, None)
+            )
+            cls_token = x[:, :1, :]
+            h_layers = [x[:, ls:le, :] for (ls, le) in self.graph_spec.seq_layer_offsets]
+            layer_tokens = [
+                self.layer_summary_init[l_idx].unsqueeze(0).expand(batch_size, -1, -1)
+                for l_idx in range(self.graph_spec.num_layers)
+            ]
+            for block in self.blocks:
+                h_layers, cls_token, layer_tokens = block(
+                    h_layers,
+                    cls_token,
+                    layer_tokens,
+                    spatial_weight_blocks,
+                    fwd_edges=fwd_edges,
+                    bwd_edges=bwd_edges,
+                )
+            cls_repr = cls_token[:, 0, :]
+            layer_tok_repr = torch.cat(layer_tokens, dim=1).reshape(batch_size, -1)
+            in_repr = self.input_readout_proj(h_layers[0]).reshape(batch_size, -1)
+            out_repr = self.output_readout_proj(h_layers[-1]).reshape(batch_size, -1)
+            pool_parts = [cls_repr, layer_tok_repr, in_repr, out_repr]
+            for layer_idx in range(1, self.graph_spec.num_layers - 1):
+                h_layer = h_layers[layer_idx]
+                pool_parts.append(h_layer.mean(dim=1))
+                pool_parts.append(torch.sqrt(h_layer.pow(2).mean(dim=1) + 1e-6))
+            return torch.cat(pool_parts, dim=-1)
+
+        fwd_edges, bwd_edges = self.edge_encoder(spatial_weight_blocks)
         for block in self.blocks:
             x, fwd_edges, bwd_edges = block(x, fwd_edges, bwd_edges, spatial_weight_blocks)
 
-        batch_size = x.shape[0]
         cls_repr = x[:, 0, :]
         in_s, in_e = self.graph_spec.seq_layer_offsets[0]
         out_s, out_e = self.graph_spec.seq_layer_offsets[-1]

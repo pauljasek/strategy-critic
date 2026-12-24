@@ -1112,6 +1112,115 @@ def test_layerwise_param_scales_and_universal_setup():
     assert torch.allclose(th_scaled, th_unscaled * ps, atol=1e-6)
 
 
+def test_r14_critic_architectures_invariance_gradients_and_resume(tmp_path):
+    """Verify exact MLP & CNN permutation invariance (<1e-5), gradient flow, and bit-for-bit resume for R14 critics."""
+    import copy
+    from policy_model import CNNPolicyModel
+    from train import train
+
+    torch.manual_seed(17)
+    mlp = PolicyModel(input_dim=6, hidden_dims=(10, 8), action_dim=3, activation="tanh")
+    with torch.no_grad():
+        for layer in mlp.layers:
+            layer.weight.normal_(std=0.4)
+            layer.bias.normal_(std=0.2)
+    mlp_spec = PolicyGraphSpec.from_policy_model(mlp)
+    p0 = torch.randperm(10)
+    p1 = torch.randperm(8)
+    mlp_perm = permute_hidden_layer(permute_hidden_layer(mlp, 0, p0), 1, p1)
+    x_mlp = mlp.flatten_parameters().detach().unsqueeze(0)
+    x_mlp_p = mlp_perm.flatten_parameters().detach().unsqueeze(0)
+
+    cnn = CNNPolicyModel(
+        in_channels=3,
+        conv_specs=((6, 3, 2, 1), (8, 3, 2, 1)),
+        pool_grid=(2, 2),
+        mlp_hidden_dims=(7,),
+        action_dim=3,
+        activation="tanh",
+    )
+    with torch.no_grad():
+        for layer in cnn.layers:
+            layer.weight.normal_(std=0.3)
+            layer.bias.normal_(std=0.1)
+    cnn_spec = PolicyGraphSpec.from_policy_model(cnn)
+    cnn_perm = copy.deepcopy(cnn)
+    pc0 = torch.randperm(6)
+    pc1 = torch.randperm(8)
+    pm0 = torch.randperm(7)
+    with torch.no_grad():
+        # Permute Conv0 out channels & Conv1 in channels
+        cnn_perm.layers[0].weight.copy_(cnn.layers[0].weight[pc0])
+        cnn_perm.layers[0].bias.copy_(cnn.layers[0].bias[pc0])
+        cnn_perm.layers[1].weight.copy_(cnn.layers[1].weight[:, pc0])
+        # Permute Conv1 out channels & PoolLinear in channel blocks (pool_size=4)
+        cnn_perm.layers[1].weight.copy_(cnn_perm.layers[1].weight[pc1])
+        cnn_perm.layers[1].bias.copy_(cnn.layers[1].bias[pc1])
+        w_bridge = cnn.layers[2].weight.view(7, 8, 4)[:, pc1, :].reshape(7, 32)
+        cnn_perm.layers[2].weight.copy_(w_bridge[pm0])
+        cnn_perm.layers[2].bias.copy_(cnn.layers[2].bias[pm0])
+        cnn_perm.layers[3].weight.copy_(cnn.layers[3].weight[:, pm0])
+    x_cnn = cnn.flatten_parameters().detach().unsqueeze(0)
+    x_cnn_p = cnn_perm.flatten_parameters().detach().unsqueeze(0)
+
+    for arch in ("flat_gt", "seq_gt", "hier_gt", "bipartite_gt"):
+        c_mlp = StrategyCriticModel(
+            mlp_spec, d_model=16, d_edge=6, num_layers=2, num_heads=4, head_dropout=0.0, critic_arch=arch
+        )
+        c_mlp.eval()
+        with torch.no_grad():
+            y1, z1 = c_mlp.forward_with_embedding(x_mlp)
+            y2, z2 = c_mlp.forward_with_embedding(x_mlp_p)
+        assert torch.allclose(y1, y2, atol=1e-5), f"{arch} MLP prediction broke permutation invariance: {y1} vs {y2}"
+        assert torch.allclose(z1, z2, atol=1e-5), f"{arch} MLP embedding broke permutation invariance"
+
+        # Gradient flow to all policy parameters
+        x_req = x_mlp.clone().requires_grad_(True)
+        g = torch.autograd.grad(c_mlp(x_req).sum(), x_req)[0]
+        assert torch.isfinite(g).all() and float(g.abs().sum().item()) > 1e-4
+
+        # Exact CNN channel + bridge + hidden permutation invariance
+        c_cnn = StrategyCriticModel(
+            cnn_spec, d_model=16, d_edge=6, num_layers=2, num_heads=4, head_dropout=0.0, critic_arch=arch
+        )
+        c_cnn.eval()
+        with torch.no_grad():
+            cy1, cz1 = c_cnn.forward_with_embedding(x_cnn)
+            cy2, cz2 = c_cnn.forward_with_embedding(x_cnn_p)
+        assert torch.allclose(cy1, cy2, atol=1e-5), f"{arch} CNN prediction broke permutation invariance: {cy1} vs {cy2}"
+        assert torch.allclose(cz1, cz2, atol=1e-5), f"{arch} CNN embedding broke permutation invariance"
+
+    # Bit-for-bit full-state resume with --critic-arch hier_gt
+    full_dir = tmp_path / "hier_full"
+    s1_dir = tmp_path / "hier_s1"
+    s2_dir = tmp_path / "hier_s2"
+    common = [
+        "--env-id", "CartPole-v1",
+        "--hidden-dims", "8", "8",
+        "--critic-arch", "hier_gt",
+        "--critic-d-model", "16",
+        "--critic-num-layers", "2",
+        "--critic-num-heads", "4",
+        "--critic-batch-size", "8",
+        "--critic-updates-per-iter", "1",
+        "--num-pairs", "4",
+        "--episodes-per-policy", "1",
+        "--eval-every", "2",
+        "--eval-episodes", "2",
+        "--num-rollout-workers", "1",
+        "--seed", "41",
+    ]
+    train(common + ["--warmup-iters", "1", "--iters", "4", "--schedule-iters", "4", "--save-dir", str(full_dir)])
+    train(common + ["--warmup-iters", "1", "--iters", "2", "--schedule-iters", "4", "--save-dir", str(s1_dir)])
+    train(common + ["--resume-from", str(s1_dir / "latest_checkpoint.pt"), "--iters", "2", "--schedule-iters", "4", "--save-dir", str(s2_dir)])
+    c_full = torch.load(full_dir / "latest_checkpoint.pt", map_location="cpu", weights_only=False)
+    c_res = torch.load(s2_dir / "latest_checkpoint.pt", map_location="cpu", weights_only=False)
+    assert torch.allclose(c_full["theta"], c_res["theta"], atol=1e-6)
+    for k, v in c_full["critic_state_dict"].items():
+        assert torch.allclose(v, c_res["critic_state_dict"][k], atol=1e-6)
+
+
+
 
 
 

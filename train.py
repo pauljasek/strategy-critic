@@ -448,6 +448,7 @@ def parse_args(argv=None):
     parser.add_argument("--world-model-lr", type=float, default=1e-3)
 
     # Compute-balanced Graph Transformer critic + scale-invariant RankNet loss
+    parser.add_argument("--critic-arch", type=str, default="flat_gt", choices=["flat_gt", "seq_gt", "hier_gt", "bipartite_gt"], help="Graph Transformer critic backbone architecture")
     parser.add_argument("--num-critics", type=int, default=1, help="Number of Graph Transformer ensemble members")
     parser.add_argument("--critic-d-model", type=int, default=24)
     parser.add_argument("--critic-d-edge", type=int, default=8)
@@ -667,6 +668,7 @@ def train(argv=None):
     )
 
     critic_kwargs = dict(
+        critic_arch=args.critic_arch,
         d_model=args.critic_d_model,
         d_edge=args.critic_d_edge,
         num_layers=args.critic_num_layers,
@@ -687,8 +689,8 @@ def train(argv=None):
     ).to(device)
     critic_params_count = sum(p.numel() for p in critic.parameters() if p.requires_grad)
     print(
-        f"GraphTransformerEnsemble M={args.num_critics} K_val={args.critic_value_heads} d_model={args.critic_d_model} "
-        f"d_edge={args.critic_d_edge} L={args.critic_num_layers} H={args.critic_num_heads} "
+        f"GraphTransformerEnsemble arch={args.critic_arch} M={args.num_critics} K_val={args.critic_value_heads} "
+        f"d_model={args.critic_d_model} d_edge={args.critic_d_edge} L={args.critic_num_layers} H={args.critic_num_heads} "
         f"update_edges={args.update_edges} transform={args.return_transform} "
         f"trainable_params={critic_params_count}",
         flush=True,
