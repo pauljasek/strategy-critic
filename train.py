@@ -499,6 +499,8 @@ def parse_args(argv=None):
     parser.add_argument("--guided-es", action="store_true", help="Sample ARS perturbations using Critic-Guided ES subspace (∇_θ J_critic)")
     parser.add_argument("--guided-es-frac", type=float, default=0.25, help="Max perturbation variance fraction placed in GT critic gradient subspace")
     parser.add_argument("--guided-es-k", type=int, default=8, help="Number of recent GT critic gradients spanning Guided ES subspace")
+    parser.add_argument("--ars-line-search", action="store_true", help="4-way parallel CRN backtracking line search + elite check on ARS updates to prevent cliff crashes")
+    parser.add_argument("--ars-line-search-eps", type=int, default=5, help="CRN verification episodes per candidate for --ars-line-search")
 
     # Evaluation & checkpointing
     parser.add_argument("--eval-every", type=int, default=20)
@@ -1300,7 +1302,7 @@ def train(argv=None):
                                 gt_leaped = True
 
                 if (not gt_leaped) and eps_main is not None:
-                    theta, v_mom = _ars_step(
+                    theta_full, v_full = _ars_step(
                         theta=theta,
                         v_mom=v_mom,
                         eps=eps_main,
@@ -1312,6 +1314,60 @@ def train(argv=None):
                         top_frac=args.ars_top_frac,
                         shaping=args.ars_shaping,
                     )
+                    if args.ars_line_search and encoder_cpu is None:
+                        theta_small, v_small = _ars_step(
+                            theta=theta,
+                            v_mom=v_mom,
+                            eps=eps_main,
+                            rp=returns_tensor[:n_main_pairs],
+                            rn=returns_tensor[n_main_pairs : 2 * n_main_pairs],
+                            cur_lr=cur_lr * 0.35,
+                            momentum=args.ars_momentum,
+                            weight_decay=args.ars_weight_decay,
+                            top_frac=args.ars_top_frac,
+                            shaping=args.ars_shaping,
+                        )
+                        best_pert_idx = int(torch.argmax(returns_tensor[: 2 * n_main_pairs]).item())
+                        best_pert = candidate_params[best_pert_idx].clone()
+                        ls_cands = torch.stack([theta, theta_full, theta_small, best_pert], dim=0)
+                        ls_eps = max(int(args.ars_line_search_eps), int(args.episodes_per_policy))
+                        _, ls_rets, _ = rollout_manager.rollout_flat(
+                            flat_params_cpu=ls_cands,
+                            layer_dims=None if cnn_kwargs is not None else graph_spec.layer_dims,
+                            activation=graph_spec.activation,
+                            deterministic=deterministic,
+                            episodes_per_policy=ls_eps,
+                            base_seed=args.seed * 40000 + iter_num * 53 + 11,
+                            collect_trajectories=False,
+                            shared_env_seeds=True,
+                            action_type=env_info["action_type"],
+                            action_low=env_info["action_low"],
+                            action_high=env_info["action_high"],
+                            action_temperature=args.action_temperature,
+                            action_noise_std=args.action_noise_std,
+                            cnn_kwargs=cnn_kwargs,
+                            obs_mean=obs_mean,
+                            obs_std=obs_std,
+                            step_reward_shift=step_reward_shift,
+                        )
+                        replay_buffer.add_batch(
+                            ls_cands[1:3],
+                            torch.tensor([ls_rets[1], ls_rets[2]], dtype=torch.float32),
+                        )
+                        if max(ls_rets) > best_return:
+                            best_return = float(max(ls_rets))
+                        best_ls = int(np.argmax(ls_rets))
+                        if best_ls == 1:
+                            theta, v_mom = theta_full, v_full
+                        elif best_ls == 2:
+                            theta, v_mom = theta_small, v_small
+                        elif best_ls == 3:
+                            theta = best_pert
+                            v_mom.mul_(0.5)
+                        else:
+                            v_mom.mul_(0.5)
+                    else:
+                        theta, v_mom = theta_full, v_full
 
                 # Update diversity archive with main exploiter trajectory every 2 iters.
                 if (post_iter % 2 == 0) and ref_obs.shape[0] > 0 and world_model is None:

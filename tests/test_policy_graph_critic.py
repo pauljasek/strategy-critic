@@ -976,6 +976,49 @@ def test_guided_es_subspace_norm_equivariance_and_resume(tmp_path):
     assert torch.allclose(c_full["theta"], c_res["theta"], atol=1e-6)
 
 
+def test_ars_line_search_full_state_resume(tmp_path):
+    """Verify --ars-line-search runs cleanly and preserves exact bit-for-bit full-state resume."""
+    from train import train
+
+    full_dir = tmp_path / "ls_full"
+    s1_dir = tmp_path / "ls_s1"
+    s2_dir = tmp_path / "ls_s2"
+    common = [
+        "--env-id", "CartPole-v1",
+        "--hidden-dims", "8", "8",
+        "--num-pairs", "4",
+        "--episodes-per-policy", "1",
+        "--critic-d-model", "8",
+        "--critic-d-edge", "4",
+        "--critic-num-layers", "1",
+        "--critic-num-heads", "2",
+        "--critic-batch-size", "8",
+        "--critic-updates-per-iter", "1",
+        "--eval-every", "2",
+        "--eval-episodes", "2",
+        "--num-rollout-workers", "1",
+        "--ars-line-search",
+        "--ars-line-search-eps", "2",
+        "--seed", "31",
+    ]
+    train(common + ["--warmup-iters", "1", "--iters", "4", "--schedule-iters", "4", "--save-dir", str(full_dir)])
+    train(common + ["--warmup-iters", "1", "--iters", "2", "--schedule-iters", "4", "--save-dir", str(s1_dir)])
+    train(
+        common
+        + [
+            "--resume-from", str(s1_dir / "latest_checkpoint.pt"),
+            "--iters", "2",
+            "--schedule-iters", "4",
+            "--save-dir", str(s2_dir),
+        ]
+    )
+    c_full = torch.load(full_dir / "latest_checkpoint.pt", map_location="cpu", weights_only=False)
+    c_res = torch.load(s2_dir / "latest_checkpoint.pt", map_location="cpu", weights_only=False)
+    assert torch.allclose(c_full["theta"], c_res["theta"], atol=1e-6)
+    assert torch.allclose(c_full["v_mom"], c_res["v_mom"], atol=1e-6)
+
+
+
 
 
 
