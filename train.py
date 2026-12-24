@@ -1356,14 +1356,16 @@ def train(argv=None):
                         )
                         if max(ls_rets) > best_return:
                             best_return = float(max(ls_rets))
+                        ls_margin = max(0.5, 0.01 * abs(float(ls_rets[0])))
                         best_ls = int(np.argmax(ls_rets))
-                        if best_ls == 1:
-                            theta, v_mom = theta_full, v_full
-                        elif best_ls == 2:
-                            theta, v_mom = theta_small, v_small
-                        elif best_ls == 3:
-                            theta = best_pert
-                            v_mom.mul_(0.5)
+                        if best_ls != 0 and float(ls_rets[best_ls]) > float(ls_rets[0]) + ls_margin:
+                            if best_ls == 1:
+                                theta, v_mom = theta_full, v_full
+                            elif best_ls == 2:
+                                theta, v_mom = theta_small, v_small
+                            elif best_ls == 3:
+                                theta = best_pert
+                                v_mom.mul_(0.5)
                         else:
                             v_mom.mul_(0.5)
                     else:
