@@ -1273,13 +1273,56 @@ def test_multi_niche_emitter_pool_and_resume():
         assert abs(a["ema_progress"] - b["ema_progress"]) < 1e-6
 
 
+def test_global_fresh_ladder_and_resume(tmp_path):
+    """Verify per_policy_steps keeps 0-step policies untouched while advancing deeper tiers, and --global-fresh-frac resumes bit-for-bit."""
+    from train import optimize_policies_via_critic, train
 
+    torch.manual_seed(5)
+    model = PolicyModel(input_dim=4, hidden_dims=(8,), action_dim=2)
+    spec = PolicyGraphSpec.from_policy_model(model)
+    ens = StrategyCriticEnsemble(spec, num_critics=1, critic_arch="hier_gt", d_model=16, num_layers=2, num_heads=4, head_dropout=0.0)
+    inits = 0.2 * torch.randn(4, spec.total_params)
+    steps = torch.tensor([0, 2, 5, 10], dtype=torch.long)
+    out, _, _, _ = optimize_policies_via_critic(
+        critic=ens,
+        init_params=inits,
+        num_steps=10,
+        lr=0.02,
+        lcb_beta=0.0,
+        weight_reg=1e-4,
+        trust_reg=1e-3,
+        grad_clip=1.0,
+        device=torch.device("cpu"),
+        per_policy_steps=steps,
+    )
+    # Tier 0 (0 steps) stays strictly identical; deeper tiers move non-trivially.
+    assert torch.allclose(out[0], inits[0], atol=1e-6)
+    assert float((out[3] - inits[3]).norm().item()) > 1e-3
 
-
-
-
-
-
-
-
-
+    # End-to-end bit-for-bit resume with --global-fresh-frac 0.5
+    full_dir = tmp_path / "gf_full"
+    s1_dir = tmp_path / "gf_s1"
+    s2_dir = tmp_path / "gf_s2"
+    common = [
+        "--env-id", "CartPole-v1",
+        "--hidden-dims", "8", "8",
+        "--critic-arch", "hier_gt",
+        "--critic-d-model", "16",
+        "--critic-num-layers", "2",
+        "--critic-num-heads", "4",
+        "--critic-batch-size", "8",
+        "--critic-updates-per-iter", "1",
+        "--num-pairs", "8",
+        "--global-fresh-frac", "0.5",
+        "--episodes-per-policy", "1",
+        "--eval-every", "2",
+        "--eval-episodes", "2",
+        "--num-rollout-workers", "1",
+        "--seed", "51",
+    ]
+    train(common + ["--warmup-iters", "1", "--iters", "4", "--schedule-iters", "4", "--save-dir", str(full_dir)])
+    train(common + ["--warmup-iters", "1", "--iters", "2", "--schedule-iters", "4", "--save-dir", str(s1_dir)])
+    train(common + ["--resume-from", str(s1_dir / "latest_checkpoint.pt"), "--iters", "2", "--schedule-iters", "4", "--save-dir", str(s2_dir)])
+    c_full = torch.load(full_dir / "latest_checkpoint.pt", map_location="cpu", weights_only=False)
+    c_res = torch.load(s2_dir / "latest_checkpoint.pt", map_location="cpu", weights_only=False)
+    assert torch.allclose(c_full["theta"], c_res["theta"], atol=1e-6)

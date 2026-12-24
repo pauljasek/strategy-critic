@@ -153,6 +153,7 @@ def optimize_policies_via_critic(
     archive_embeddings: torch.Tensor | None = None,
     ucb_mask: torch.Tensor | None = None,
     div_mask: torch.Tensor | None = None,
+    per_policy_steps: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, float, float, float]:
     """Trust-region gradient ascent through the Graph Transformer with optional masked hypersphere repulsion."""
     if init_params.shape[0] == 0 or num_steps <= 0:
@@ -170,6 +171,11 @@ def optimize_policies_via_critic(
         radii_dev = None if max_step_radii is None else max_step_radii.detach().to(device=device, dtype=torch.float32)
         ucb_dev = None if ucb_mask is None else ucb_mask.detach().to(device=device, dtype=torch.bool)
         div_dev = None if div_mask is None else div_mask.detach().to(device=device, dtype=torch.bool)
+        steps_dev = (
+            None
+            if per_policy_steps is None
+            else per_policy_steps.detach().to(device=device, dtype=torch.long).reshape(-1)
+        )
         arch_dev = (
             None
             if (archive_embeddings is None or archive_embeddings.numel() == 0)
@@ -182,8 +188,9 @@ def optimize_policies_via_critic(
         last_unc = 0.0
         n = params_var.shape[0]
         step_bs = max(1, min(microbatch_size, n))
+        max_steps = int(steps_dev.max().item()) if steps_dev is not None else int(num_steps)
 
-        for _ in range(num_steps):
+        for step_idx in range(max_steps):
             optimizer.zero_grad()
             total_ret_val = 0.0
             total_reg_val = 0.0
@@ -235,7 +242,17 @@ def optimize_policies_via_critic(
 
             if grad_clip > 0.0:
                 torch.nn.utils.clip_grad_norm_([params_var], grad_clip)
-            optimizer.step()
+            if steps_dev is not None:
+                active = (steps_dev > step_idx).unsqueeze(-1)
+                with torch.no_grad():
+                    prev_snap = params_var.detach().clone()
+                    if params_var.grad is not None:
+                        params_var.grad.mul_(active.to(params_var.grad.dtype))
+                optimizer.step()
+                with torch.no_grad():
+                    params_var.copy_(torch.where(active, params_var, prev_snap))
+            else:
+                optimizer.step()
 
             if radii_dev is not None:
                 with torch.no_grad():
@@ -483,6 +500,7 @@ def parse_args(argv=None):
     parser.add_argument("--no-diverse-warmup", action="store_true", help="Disable functional action-space k-center warmup")
     parser.add_argument("--diversity-weight", type=float, default=0.35, help="Hypersphere embedding repulsion weight on exploration probes")
     parser.add_argument("--probe-pool-size", type=int, default=2, help="In-silico global random/stepping-stone probe batch size optimized via critic before rolling out top-2 diverse winners")
+    parser.add_argument("--global-fresh-frac", type=float, default=0.0, help="Fraction of per-iter rollout budget dedicated to fresh diverse random policies across a multi-depth critic ascent ladder [0, 4, 10, 20]")
     parser.add_argument("--qd-explorer", action="store_true", help="Enable secondary Quality-Diversity explorer anchor (default: on)")
     parser.add_argument("--no-qd-explorer", action="store_true", help="Disable secondary Quality-Diversity explorer anchor")
     parser.add_argument("--no-map-elites", action="store_true", help="Disable Voronoi MAP-Elites stepping-stone archive and PGA-ME emitters")
@@ -983,9 +1001,15 @@ def train(argv=None):
                 encoder_frozen = True
 
             # 1. Build candidate batch
-            n_pairs = args.num_pairs
+            total_budget = 2 * args.num_pairs
+            if (not is_warmup) and args.global_fresh_frac > 0.0:
+                n_global_fresh = max(4, int(round(total_budget * min(0.75, float(args.global_fresh_frac)))))
+                n_pairs = max(4, (total_budget - n_global_fresh) // 2)
+            else:
+                n_global_fresh = 0
+                n_pairs = args.num_pairs
             if use_qd_explorer and (not is_warmup) and ref_obs.shape[0] > 0 and n_pairs >= 4:
-                n_exp_pairs = max(4, n_pairs // 4) if n_pairs >= 12 else 2
+                n_exp_pairs = max(4, n_pairs // 4) if n_pairs >= 12 else max(2, n_pairs // 3)
             else:
                 n_exp_pairs = 0
             n_main_pairs = n_pairs - n_exp_pairs
@@ -1135,6 +1159,71 @@ def train(argv=None):
                     parts.append(selected_gt)
                     cursor += 6
 
+                # (c) Per-iteration diverse random policy batch across multi-depth critic ascent ladder [0, 4, 10, 20]
+                if n_global_fresh > 0:
+                    use_div_gf = (ref_obs.shape[0] > 0) and (world_model is None)
+                    gf_pool = make_random_policy_params(
+                        n_global_fresh * 3 if use_div_gf else n_global_fresh,
+                        policy_kwargs,
+                        gains=(0.8, 1.0, math.sqrt(2.0)),
+                        output_gains=(0.05, 0.1, 0.25),
+                        output_bias_stds=(0.0, 0.05, 0.25, 0.5),
+                        policy_cls=policy_cls,
+                    )
+                    if use_div_gf:
+                        gf_inits, _ = select_diverse_policies_functional(
+                            pool_params=gf_pool,
+                            num_select=n_global_fresh,
+                            ref_obs=ref_obs,
+                            policy_cls=policy_cls,
+                            policy_kwargs=policy_kwargs,
+                            action_type=env_info["action_type"],
+                            obs_mean=obs_mean,
+                            obs_std=obs_std,
+                        )
+                    else:
+                        gf_inits = gf_pool
+                    # Multi-depth ascent ladder prevents critic mode collapse:
+                    # 25% pure diverse random (0 steps), 25% light (4), 25% medium (10), 25% deep (20).
+                    depth_tiers = (0, 4, 10, 20)
+                    gf_steps = torch.tensor(
+                        [depth_tiers[(i * 4) // n_global_fresh] for i in range(n_global_fresh)],
+                        dtype=torch.long,
+                    )
+                    gf_radii = 0.45 * gf_inits.norm(dim=-1).clamp(min=1.0)
+                    # Seed up to half of the deepest tier from distinct Voronoi stepping stones (rest stay pure random).
+                    if (not args.no_map_elites) and len(map_archive) >= 2:
+                        deep_indices = [i for i in range(n_global_fresh) if int(gf_steps[i].item()) == 20]
+                        for ss_idx in deep_indices[: max(1, len(deep_indices) // 2)]:
+                            ss_pick = map_archive.sample_stepping_stone()
+                            if ss_pick is not None:
+                                gf_inits[ss_idx] = ss_pick[1]
+                                gf_radii[ss_idx] = 0.30 * gf_inits[ss_idx].norm().clamp(min=1.0)
+                    gf_mask = torch.ones(n_global_fresh, dtype=torch.bool)
+                    arch_z = diversity_archive.get_embeddings_tensor(device=device)
+                    gf_pols, _, _, _ = optimize_policies_via_critic(
+                        critic=critic,
+                        init_params=gf_inits,
+                        num_steps=20,
+                        lr=args.policy_lr,
+                        lcb_beta=args.lcb_beta,
+                        weight_reg=0.0,
+                        trust_reg=args.policy_trust_reg,
+                        grad_clip=args.policy_grad_clip,
+                        device=device,
+                        microbatch_size=args.critic_batch_size,
+                        max_step_radii=gf_radii,
+                        diversity_weight=args.diversity_weight,
+                        archive_embeddings=arch_z,
+                        ucb_mask=gf_mask,
+                        div_mask=gf_mask,
+                        per_policy_steps=gf_steps,
+                    )
+                    fresh_slice = (cursor, cursor + n_global_fresh)
+                    parts.append(gf_pols)
+                    cursor += n_global_fresh
+
+                if do_gt or n_global_fresh > 0:
                     # Anchor current theta on identical CRN seeds for strict head-to-head leap acceptance.
                     idx_anchor = cursor
                     parts.append(theta.unsqueeze(0))
@@ -1321,7 +1410,7 @@ def train(argv=None):
                 # Check if any direct Graph Transformer ascent candidate strictly beat anchor on CRN seeds.
                 if idx_anchor >= 0:
                     anc_ret = float(returns_tensor[idx_anchor].item())
-                    gt_start = gt_slice[0]
+                    gt_start = gt_slice[0] if gt_slice[1] > gt_slice[0] else fresh_slice[0]
                     gt_end = idx_anchor
                     if gt_end > gt_start:
                         gt_block = returns_tensor[gt_start:gt_end]

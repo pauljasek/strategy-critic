@@ -127,7 +127,7 @@ def main(argv=None) -> None:
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--out-dir", type=str, default=str(ROOT / "checkpoints" / "universal_v1"))
     parser.add_argument("--iters-override", type=int, default=None)
-    parser.add_argument("--extra", nargs="*", default=[], help="Extra universal CLI flags applied identically to every env")
+    parser.add_argument("--extra", nargs=argparse.REMAINDER, default=[], help="Extra universal CLI flags applied identically to every env")
     args = parser.parse_args(argv)
 
     out_root = Path(args.out_dir)
