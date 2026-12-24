@@ -723,6 +723,94 @@ def test_true_full_state_resume_equivalence(tmp_path):
     for pid in s_full:
         assert torch.allclose(s_full[pid]["exp_avg"], s_split[pid]["exp_avg"], atol=1e-6)
         assert torch.allclose(s_full[pid]["exp_avg_sq"], s_split[pid]["exp_avg_sq"], atol=1e-6)
+    assert set(c_full["map_archive_state"]["cells"].keys()) == set(c_split["map_archive_state"]["cells"].keys())
+
+
+def test_multihead_epistemic_disagreement_and_map_elites():
+    from policy_diversity import MAPElitesArchive
+
+    torch.manual_seed(13)
+    model = PolicyModel(input_dim=4, hidden_dims=(12, 10), action_dim=2, activation="tanh")
+    with torch.no_grad():
+        for layer in model.layers:
+            layer.weight.normal_(std=0.5)
+            layer.bias.normal_(std=0.2)
+    spec = PolicyGraphSpec.from_policy_model(model)
+    ens = StrategyCriticEnsemble(
+        graph_spec=spec,
+        num_critics=1,
+        num_value_heads=4,
+        prior_scale=0.35,
+        bootstrap_prob=0.75,
+        d_model=16,
+        d_edge=8,
+        num_layers=2,
+        num_heads=4,
+        head_dropout=0.0,
+    )
+    ens.eval()
+    assert ens.total_heads == 4
+
+    # 1. Exact permutation invariance of BOTH epistemic mean and epistemic std with M=1, K=4.
+    perm0 = torch.randperm(12)
+    perm1 = torch.randperm(10)
+    permuted = permute_hidden_layer(permute_hidden_layer(model, 0, perm0), 1, perm1)
+    p_orig = model.flatten_parameters().detach().unsqueeze(0)
+    p_perm = permuted.flatten_parameters().detach().unsqueeze(0)
+    with torch.no_grad():
+        m1, s1 = ens.forward_mean_std(p_orig)
+        m2, s2 = ens.forward_mean_std(p_perm)
+    assert torch.allclose(m1, m2, atol=1e-5)
+    assert torch.allclose(s1, s2, atol=1e-5)
+    assert float(s1.item()) > 0.0
+
+    # 2. Train on a tight in-distribution cluster -> OOD policies exhibit strictly higher epistemic std.
+    in_dist = p_orig.expand(32, -1) + 0.02 * torch.randn(32, spec.total_params)
+    in_rets = torch.full((32,), 100.0) + 2.0 * torch.randn(32)
+    ood_pols = torch.randn(32, spec.total_params) * 1.5
+    ens.set_return_stats_from_raw(torch.cat([in_rets, torch.tensor([0.0, 200.0])]))
+    opt = torch.optim.AdamW([p for p in ens.parameters() if p.requires_grad], lr=5e-3)
+    ens.train()
+    for _ in range(35):
+        loss, _ = ens.critics[0].compute_loss(in_dist, in_rets, rank_loss_weight=0.0)
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    # Frozen prior_heads must never receive gradients.
+    for p in ens.critics[0].prior_heads.parameters():
+        assert p.grad is None
+    ens.eval()
+    with torch.no_grad():
+        _, std_id = ens.forward_mean_std(in_dist)
+        _, std_ood = ens.forward_mean_std(ood_pols)
+    assert float(std_ood.mean().item()) > float(std_id.mean().item()) * 1.5, (
+        f"Expected OOD epistemic std > 1.5x ID std: ood={std_ood.mean():.3f} vs id={std_id.mean():.3f}"
+    )
+
+    # 3. MAP-Elites protects high-excursion/high-rate stepping stones from stand-still elites.
+    ma = MAPElitesArchive()
+    p_stand = torch.ones(1, 8)
+    p_hop = torch.full((1, 8), 2.0)
+    sd_stand = np.array([[0.0, 0.0, 0.1, 0.1, 0.0, 0.0]], dtype=np.float32)  # tiny excursion
+    sd_hop = np.array([[-2.0, -2.0, 2.0, 2.0, 1.5, 1.0]], dtype=np.float32)  # large excursion
+    ma.add_batch(
+        flat_params=torch.cat([p_stand, p_hop], dim=0),
+        returns=torch.tensor([1100.0, 650.0]),
+        ep_lengths=torch.tensor([1000.0, 200.0]),
+        state_descs=np.concatenate([sd_stand, sd_hop], axis=0),
+    )
+    assert len(ma) == 2
+    stand_exc, _ = ma.compute_excursion(state_desc=sd_stand[0])
+    stand_key = ma.cell_key(1000.0, stand_exc, is_state_exc=True)
+    picked = ma.sample_stepping_stone(exclude_key=stand_key, prefer_high_rate=True)
+    assert picked is not None and torch.allclose(picked[1], p_hop[0])
+
+    # State dict round-trip
+    ma2 = MAPElitesArchive()
+    ma2.load_state_dict(ma.state_dict())
+    assert len(ma2) == 2
+    assert set(ma2.cells.keys()) == set(ma.cells.keys())
+
 
 
 

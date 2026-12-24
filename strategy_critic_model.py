@@ -424,6 +424,9 @@ class StrategyCriticModel(nn.Module):
         return_transform: str = "symlog",
         return_mean: float = 0.0,
         return_std: float = 1.0,
+        num_value_heads: int = 4,
+        prior_scale: float = 0.25,
+        bootstrap_prob: float = 0.75,
     ):
         super().__init__()
         if return_transform not in ("raw", "symlog", "log1p"):
@@ -435,6 +438,9 @@ class StrategyCriticModel(nn.Module):
         self.num_layers = num_layers
         self.num_heads = num_heads
         self.return_transform = return_transform
+        self.num_value_heads = max(1, int(num_value_heads))
+        self.prior_scale = float(prior_scale)
+        self.bootstrap_prob = float(bootstrap_prob)
 
         self.node_encoder = NodeEncoder(graph_spec, d_model=d_model)
         self.edge_encoder = EdgeEncoder(graph_spec, d_edge=d_edge)
@@ -466,14 +472,34 @@ class StrategyCriticModel(nn.Module):
             + 2 * num_hidden_layers * d_model
         )
         head_hidden = max(64, d_model * 3)
-        self.readout_head = nn.Sequential(
-            nn.Linear(readout_dim, head_hidden),
-            nn.GELU(),
-            nn.Dropout(head_dropout),
-            nn.Linear(head_hidden, head_hidden // 2),
-            nn.GELU(),
-            nn.Linear(head_hidden // 2, 1),
+        self.readout_heads = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.Linear(readout_dim, head_hidden),
+                    nn.GELU(),
+                    nn.Dropout(head_dropout),
+                    nn.Linear(head_hidden, head_hidden // 2),
+                    nn.GELU(),
+                    nn.Linear(head_hidden // 2, 1),
+                )
+                for _ in range(self.num_value_heads)
+            ]
         )
+        if self.num_value_heads > 1 and self.prior_scale > 0.0:
+            self.prior_heads = nn.ModuleList(
+                [
+                    nn.Sequential(
+                        nn.Linear(readout_dim, head_hidden // 2),
+                        nn.GELU(),
+                        nn.Linear(head_hidden // 2, 1),
+                    )
+                    for _ in range(self.num_value_heads)
+                ]
+            )
+            for p in self.prior_heads.parameters():
+                p.requires_grad_(False)
+        else:
+            self.prior_heads = None
 
         self.register_buffer("return_mean", torch.tensor(float(return_mean), dtype=torch.float32))
         self.register_buffer("return_std", torch.tensor(max(float(return_std), 1e-4), dtype=torch.float32))
@@ -535,13 +561,23 @@ class StrategyCriticModel(nn.Module):
 
         return torch.cat(pool_parts, dim=-1)
 
-    def forward_with_embedding(self, flat_params: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return (normalized return prediction [B], unit-hypersphere permutation-invariant embedding [B, D])."""
+    def forward_heads(self, flat_params: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return (all value head predictions [B, K], unit-hypersphere embedding [B, D])."""
         readout = self.encode_policy(flat_params)
         z_hat = F.normalize(readout, p=2, dim=-1, eps=1e-6)
-        raw_norm = self.readout_head(readout).squeeze(-1)
-        pred = 12.0 * torch.tanh(raw_norm / 12.0)
-        return pred, z_hat
+        head_outs = []
+        for idx, head in enumerate(self.readout_heads):
+            raw_k = head(readout).squeeze(-1)
+            if self.prior_heads is not None:
+                raw_k = raw_k + self.prior_scale * self.prior_heads[idx](readout).squeeze(-1)
+            head_outs.append(12.0 * torch.tanh(raw_k / 12.0))
+        preds = torch.stack(head_outs, dim=-1)  # [B, K]
+        return preds, z_hat
+
+    def forward_with_embedding(self, flat_params: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return (mean normalized return prediction [B], unit-hypersphere permutation-invariant embedding [B, D])."""
+        head_preds, z_hat = self.forward_heads(flat_params)
+        return head_preds.mean(dim=-1), z_hat
 
     def forward(self, flat_params: torch.Tensor) -> torch.Tensor:
         pred, _ = self.forward_with_embedding(flat_params)
@@ -554,19 +590,45 @@ class StrategyCriticModel(nn.Module):
         rank_loss_weight: float = 0.5,
         rank_margin_eps: float = 0.05,
     ) -> tuple[torch.Tensor, dict[str, float]]:
-        preds = self.forward(flat_params)
+        head_preds, _ = self.forward_heads(flat_params)  # [B, K]
         targets = self.normalize_return(raw_returns)
-        primary_loss = F.huber_loss(preds, targets, delta=2.0)
+        b_size, k_heads = head_preds.shape
 
-        rank_loss = preds.new_tensor(0.0)
-        if rank_loss_weight > 0.0:
-            rank_loss = pairwise_ranking_loss(preds, targets, margin_eps=rank_margin_eps)
+        if k_heads == 1:
+            preds = head_preds[:, 0]
+            primary_loss = F.huber_loss(preds, targets, delta=2.0)
+            rank_loss = preds.new_tensor(0.0)
+            if rank_loss_weight > 0.0:
+                rank_loss = pairwise_ranking_loss(preds, targets, margin_eps=rank_margin_eps)
+            head_std_val = 0.0
+        else:
+            p_losses = []
+            r_losses = []
+            use_boot = (self.bootstrap_prob < 1.0) and (b_size >= 6)
+            for k in range(k_heads):
+                pk = head_preds[:, k]
+                if use_boot:
+                    mask = torch.rand(b_size, device=pk.device) < self.bootstrap_prob
+                    if int(mask.sum().item()) < 4:
+                        mask = torch.ones(b_size, dtype=torch.bool, device=pk.device)
+                    pk_m = pk[mask]
+                    tk_m = targets[mask]
+                else:
+                    pk_m = pk
+                    tk_m = targets
+                p_losses.append(F.huber_loss(pk_m, tk_m, delta=2.0))
+                if rank_loss_weight > 0.0:
+                    r_losses.append(pairwise_ranking_loss(pk_m, tk_m, margin_eps=rank_margin_eps))
+            primary_loss = torch.stack(p_losses).mean()
+            rank_loss = torch.stack(r_losses).mean() if r_losses else head_preds.new_tensor(0.0)
+            head_std_val = float(torch.sqrt(head_preds.detach().var(dim=-1, unbiased=False) + 1e-6).mean().item())
 
         total = primary_loss + rank_loss_weight * rank_loss
         return total, {
             "primary_loss": float(primary_loss.detach().item()),
             "rank_loss": float(rank_loss.detach().item()),
             "total_loss": float(total.detach().item()),
+            "head_std": head_std_val,
         }
 
     def predict_return(self, flat_params: torch.Tensor) -> torch.Tensor:
@@ -574,15 +636,19 @@ class StrategyCriticModel(nn.Module):
 
 
 class StrategyCriticEnsemble(nn.Module):
-    """Ensemble of independent Graph Transformer critics supporting LCB/UCB and hypersphere diversity."""
+    """Ensemble of Graph Transformer critics with multi-head epistemic disagreement (LCB/UCB) and hypersphere diversity."""
 
-    def __init__(self, graph_spec: PolicyGraphSpec, num_critics: int = 3, **critic_kwargs):
+    def __init__(self, graph_spec: PolicyGraphSpec, num_critics: int = 1, **critic_kwargs):
         super().__init__()
         self.graph_spec = graph_spec
         self.num_critics = max(1, int(num_critics))
         self.critics = nn.ModuleList(
             [StrategyCriticModel(graph_spec=graph_spec, **critic_kwargs) for _ in range(self.num_critics)]
         )
+
+    @property
+    def total_heads(self) -> int:
+        return sum(c.num_value_heads for c in self.critics)
 
     @property
     def return_transform(self) -> str:
@@ -599,34 +665,36 @@ class StrategyCriticEnsemble(nn.Module):
             c.set_return_stats_from_raw(raw_returns)
 
     def forward_all(self, flat_params: torch.Tensor) -> torch.Tensor:
-        return torch.stack([c(flat_params) for c in self.critics], dim=0)
+        """Return predictions across all ensemble members and value heads [M * K, B]."""
+        blocks = [c.forward_heads(flat_params)[0].transpose(0, 1) for c in self.critics]
+        return torch.cat(blocks, dim=0)
 
     def forward_mean_std(self, flat_params: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        preds = self.forward_all(flat_params)
+        preds = self.forward_all(flat_params)  # [M * K, B]
         mean = preds.mean(dim=0)
-        if self.num_critics == 1:
+        if preds.shape[0] <= 1:
             std = torch.zeros_like(mean)
         else:
             std = torch.sqrt(preds.var(dim=0, unbiased=False) + 1e-6)
         return mean, std
 
     def forward_mean_std_embed(self, flat_params: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return (mean_pred [B], std_pred [B], concatenated unit-hypersphere embedding [B, D])."""
+        """Return (mean_pred [B], epistemic_std [B], concatenated unit-hypersphere embedding [B, D])."""
         preds_list = []
         embeds_list = []
         for c in self.critics:
-            p, z = c.forward_with_embedding(flat_params)
-            preds_list.append(p)
+            pk, z = c.forward_heads(flat_params)  # [B, K], [B, D]
+            preds_list.append(pk.transpose(0, 1))
             embeds_list.append(z)
-        preds = torch.stack(preds_list, dim=0)
+        preds = torch.cat(preds_list, dim=0)  # [M * K, B]
         mean = preds.mean(dim=0)
-        std = torch.zeros_like(mean) if self.num_critics == 1 else torch.sqrt(preds.var(dim=0, unbiased=False) + 1e-6)
+        std = torch.zeros_like(mean) if preds.shape[0] <= 1 else torch.sqrt(preds.var(dim=0, unbiased=False) + 1e-6)
         z_cat = F.normalize(torch.cat(embeds_list, dim=-1), p=2, dim=-1, eps=1e-6)
         return mean, std, z_cat
 
     def forward(self, flat_params: torch.Tensor, lcb_beta: float = 0.0) -> torch.Tensor:
         mean, std = self.forward_mean_std(flat_params)
-        if lcb_beta > 0.0 and self.num_critics > 1:
+        if lcb_beta > 0.0 and self.total_heads > 1:
             return mean - lcb_beta * std
         return mean
 

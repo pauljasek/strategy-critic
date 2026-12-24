@@ -271,3 +271,147 @@ class PolicyDiversityArchive:
         self.state_descs = [d.detach().cpu().float().clone() for d in state.get("state_descs", [])]
         self.returns = [float(r) for r in state.get("returns", [])]
 
+
+class MAPElitesArchive:
+    """Universal 5x5 MAP-Elites stepping-stone archive indexed by (episode_duration, behavioral_excursion).
+
+    Protects high-excursion / high-rate stepping stones across return valleys (e.g., short fast hopping
+    policies vs. full-horizon stand-still policies) with zero environment-specific assumptions.
+    """
+
+    LEN_EDGES: tuple[float, ...] = (35.0, 100.0, 260.0, 600.0)
+    EXCURSION_EDGES_STATE: tuple[float, ...] = (0.8, 1.6, 2.6, 4.0)
+    EXCURSION_EDGES_ACTION: tuple[float, ...] = (0.15, 0.30, 0.50, 0.70)
+
+    def __init__(self):
+        # Maps (len_bin, exc_bin) -> dict(params, ret, ep_len, excursion, rate)
+        self.cells: dict[tuple[int, int], dict] = {}
+
+    def __len__(self) -> int:
+        return len(self.cells)
+
+    @staticmethod
+    def _bin_index(val: float, edges: tuple[float, ...]) -> int:
+        for idx, edge in enumerate(edges):
+            if val < edge:
+                return idx
+        return len(edges)
+
+    @staticmethod
+    def compute_excursion(
+        state_desc: np.ndarray | torch.Tensor | None = None,
+        action_sig: torch.Tensor | None = None,
+    ) -> tuple[float, bool]:
+        """Compute scalar behavioral excursion from [obs_min, obs_max, obs_final] or action_sig."""
+        if state_desc is not None:
+            arr = np.asarray(
+                state_desc.detach().cpu().numpy() if hasattr(state_desc, "detach") else state_desc,
+                dtype=np.float32,
+            ).reshape(-1)
+            d = arr.size // 3
+            if d > 0:
+                span = arr[d : 2 * d] - arr[:d]
+                return float(np.linalg.norm(span) / max(float(d) ** 0.5, 1.0)), True
+        if action_sig is not None and action_sig.numel() > 1:
+            return float(action_sig.detach().cpu().float().std(unbiased=False).item()), False
+        return 0.0, False
+
+    def cell_key(self, ep_len: float, excursion: float, is_state_exc: bool = True) -> tuple[int, int]:
+        edges = self.EXCURSION_EDGES_STATE if is_state_exc else self.EXCURSION_EDGES_ACTION
+        return (self._bin_index(float(ep_len), self.LEN_EDGES), self._bin_index(float(excursion), edges))
+
+    @torch.no_grad()
+    def add_batch(
+        self,
+        flat_params: torch.Tensor,
+        returns: torch.Tensor,
+        ep_lengths: torch.Tensor | np.ndarray,
+        state_descs: np.ndarray | None = None,
+        action_sigs: torch.Tensor | None = None,
+    ) -> int:
+        """Insert policies into their behavioral cells whenever they improve a cell's elite return."""
+        n = flat_params.shape[0]
+        if n == 0:
+            return 0
+        lens = np.asarray(
+            ep_lengths.detach().cpu().numpy() if hasattr(ep_lengths, "detach") else ep_lengths,
+            dtype=np.float32,
+        ).reshape(-1)
+        rets = returns.detach().cpu().float().reshape(-1)
+        updates = 0
+        for i in range(n):
+            sd = None if state_descs is None else state_descs[i]
+            asig = None if action_sigs is None else action_sigs[i]
+            exc, is_state = self.compute_excursion(state_desc=sd, action_sig=asig)
+            ep_l = float(lens[i])
+            r_val = float(rets[i].item())
+            key = self.cell_key(ep_l, exc, is_state_exc=is_state)
+            cur = self.cells.get(key)
+            if cur is None or r_val > cur["ret"]:
+                self.cells[key] = {
+                    "params": flat_params[i].detach().cpu().float().clone(),
+                    "ret": r_val,
+                    "ep_len": ep_l,
+                    "excursion": exc,
+                    "rate": r_val / (ep_l + 100.0),
+                }
+                updates += 1
+        return updates
+
+    @torch.no_grad()
+    def sample_stepping_stone(
+        self,
+        exclude_key: tuple[int, int] | None = None,
+        prefer_high_rate: bool = True,
+    ) -> tuple[tuple[int, int], torch.Tensor] | None:
+        """Sample a diverse stepping-stone elite biased toward high excursion and high smoothed reward rate."""
+        if not self.cells:
+            return None
+        keys = [k for k in self.cells.keys() if k != exclude_key]
+        if not keys:
+            keys = list(self.cells.keys())
+        # Rank-score cells by excursion + smoothed reward rate so dynamic stepping stones are sampled frequently.
+        scores = []
+        for k in keys:
+            c = self.cells[k]
+            s = float(k[1]) * 0.5 + (float(c["rate"]) if prefer_high_rate else 0.0)
+            scores.append(s)
+        arr = np.asarray(scores, dtype=np.float64)
+        if np.std(arr) > 1e-6:
+            z = (arr - arr.mean()) / (arr.std() + 1e-8)
+            logits = np.clip(z, -3.0, 3.0)
+            probs = np.exp(logits - logits.max())
+            probs /= probs.sum()
+        else:
+            probs = np.full(len(keys), 1.0 / len(keys), dtype=np.float64)
+        idx = int(np.random.choice(len(keys), p=probs))
+        chosen = keys[idx]
+        return chosen, self.cells[chosen]["params"].clone()
+
+    def state_dict(self) -> dict:
+        return {
+            "cells": {
+                k: {
+                    "params": v["params"].clone(),
+                    "ret": float(v["ret"]),
+                    "ep_len": float(v["ep_len"]),
+                    "excursion": float(v["excursion"]),
+                    "rate": float(v["rate"]),
+                }
+                for k, v in self.cells.items()
+            }
+        }
+
+    def load_state_dict(self, state: dict) -> None:
+        self.cells = {}
+        for k, v in state.get("cells", {}).items():
+            key = (int(k[0]), int(k[1]))
+            self.cells[key] = {
+                "params": v["params"].detach().cpu().float().clone(),
+                "ret": float(v["ret"]),
+                "ep_len": float(v["ep_len"]),
+                "excursion": float(v["excursion"]),
+                "rate": float(v.get("rate", float(v["ret"]) / (float(v["ep_len"]) + 100.0))),
+            }
+
+

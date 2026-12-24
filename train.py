@@ -10,6 +10,7 @@ from tqdm import tqdm
 from batch_utils import create_batch, shuffle_batch, create_minibatches
 from policy import Policy
 from policy_diversity import (
+    MAPElitesArchive,
     PolicyDiversityArchive,
     compute_action_signatures,
     hypersphere_repulsion_loss,
@@ -35,12 +36,12 @@ ENV_PRESETS: dict[str, dict] = {
     "InvertedDoublePendulum-v5": {"hidden_dims": [64, 64], "solve_return": 9000.0, "deterministic": True, "sigma": 0.03, "lr": 0.025},
     "Reacher-v5": {"hidden_dims": [64, 64], "solve_return": -6.0, "deterministic": True, "sigma": 0.015, "lr": 0.012},
     "Swimmer-v5": {"hidden_dims": [64, 64], "solve_return": 120.0, "deterministic": True, "sigma": 0.03, "lr": 0.025},
-    "Hopper-v5": {"hidden_dims": [64, 64], "solve_return": 2500.0, "deterministic": True, "sigma": 0.03, "lr": 0.025, "step_reward_shift": 1.0},
-    "Walker2d-v5": {"hidden_dims": [64, 64], "solve_return": 2500.0, "deterministic": True, "sigma": 0.03, "lr": 0.025, "step_reward_shift": 1.0},
+    "Hopper-v5": {"hidden_dims": [64, 64], "solve_return": 2500.0, "deterministic": True, "sigma": 0.03, "lr": 0.025, "qd_explorer": True, "qd_novelty_weight": 0.50},
+    "Walker2d-v5": {"hidden_dims": [64, 64], "solve_return": 2500.0, "deterministic": True, "sigma": 0.03, "lr": 0.025, "qd_explorer": True, "qd_novelty_weight": 0.50},
     "HalfCheetah-v5": {"hidden_dims": [128, 128], "solve_return": 3000.0, "deterministic": True, "sigma": 0.025, "lr": 0.02},
     "BipedalWalker-v3": {"hidden_dims": [128, 128], "solve_return": 300.0, "deterministic": True, "sigma": 0.025, "lr": 0.02},
-    "BipedalWalkerHardcore-v3": {"hidden_dims": [128, 128], "solve_return": 300.0, "deterministic": True, "sigma": 0.03, "lr": 0.025},
-    "Humanoid-v5": {"hidden_dims": [128, 128], "solve_return": 5000.0, "deterministic": True, "sigma": 0.02, "lr": 0.02, "step_reward_shift": 5.0},
+    "BipedalWalkerHardcore-v3": {"hidden_dims": [128, 128], "solve_return": 300.0, "deterministic": True, "sigma": 0.03, "lr": 0.025, "qd_explorer": True, "qd_novelty_weight": 0.50},
+    "Humanoid-v5": {"hidden_dims": [128, 128], "solve_return": 5000.0, "deterministic": True, "sigma": 0.008, "lr": 0.008, "qd_explorer": True, "qd_novelty_weight": 0.50},
     "CarRacing-v3": {
         "policy_type": "cnn",
         "conv_specs": [(16, 5, 2, 2), (32, 3, 2, 1), (32, 3, 2, 1)],
@@ -206,7 +207,7 @@ def optimize_policies_via_critic(
                     pred_mean, pred_std = critic.forward_mean_std(p_slice)
                     z_hat = None
 
-                if lcb_beta > 0.0 and critic.num_critics > 1:
+                if lcb_beta > 0.0 and critic.total_heads > 1:
                     if ucb_dev is not None:
                         sign = torch.where(ucb_dev[start:end], 1.0, -1.0)
                         score = pred_mean + sign * lcb_beta * pred_std
@@ -456,6 +457,9 @@ def parse_args(argv=None):
     parser.add_argument("--critic-d-edge", type=int, default=8)
     parser.add_argument("--critic-num-layers", type=int, default=3)
     parser.add_argument("--critic-num-heads", type=int, default=4)
+    parser.add_argument("--critic-value-heads", type=int, default=4, help="Multi-head epistemic disagreement heads per critic")
+    parser.add_argument("--critic-prior-scale", type=float, default=0.25, help="Frozen randomized prior scale for OOD epistemic disagreement")
+    parser.add_argument("--critic-bootstrap-prob", type=float, default=0.75, help="Per-head bootstrap mask probability")
     parser.add_argument("--critic-dropout", type=float, default=0.0)
     parser.add_argument("--critic-head-dropout", type=float, default=0.1)
     parser.add_argument("--rank-loss-weight", type=float, default=0.5, help="Pairwise RankNet loss weight")
@@ -669,6 +673,9 @@ def train(argv=None):
         d_edge=args.critic_d_edge,
         num_layers=args.critic_num_layers,
         num_heads=args.critic_num_heads,
+        num_value_heads=args.critic_value_heads,
+        prior_scale=args.critic_prior_scale,
+        bootstrap_prob=args.critic_bootstrap_prob,
         dropout=args.critic_dropout,
         head_dropout=args.critic_head_dropout,
         update_edges=args.update_edges,
@@ -680,18 +687,18 @@ def train(argv=None):
         num_critics=args.num_critics,
         **critic_kwargs,
     ).to(device)
-    critic_params_count = sum(p.numel() for p in critic.parameters())
+    critic_params_count = sum(p.numel() for p in critic.parameters() if p.requires_grad)
     print(
-        f"GraphTransformerEnsemble M={args.num_critics} d_model={args.critic_d_model} "
+        f"GraphTransformerEnsemble M={args.num_critics} K_val={args.critic_value_heads} d_model={args.critic_d_model} "
         f"d_edge={args.critic_d_edge} L={args.critic_num_layers} H={args.critic_num_heads} "
         f"update_edges={args.update_edges} transform={args.return_transform} "
-        f"total_params={critic_params_count}",
+        f"trainable_params={critic_params_count}",
         flush=True,
     )
 
     critic_optimizers = [
         torch.optim.AdamW(
-            member.parameters(),
+            [p for p in member.parameters() if p.requires_grad],
             lr=args.critic_lr,
             weight_decay=args.critic_weight_decay,
         )
@@ -699,6 +706,7 @@ def train(argv=None):
     ]
     replay_buffer = PolicyReplayBuffer(capacity=args.buffer_size, param_dim=graph_spec.total_params)
     diversity_archive = PolicyDiversityArchive(max_size=128, min_action_dist=0.03)
+    map_archive = MAPElitesArchive()
 
     # Persistent policy vector theta (exploiter) + optional secondary Quality-Diversity explorer anchor.
     theta = template_policy.flatten_parameters().detach().clone()
@@ -706,6 +714,7 @@ def train(argv=None):
     theta_exp = theta.clone()
     v_mom_exp = torch.zeros_like(theta)
     qd_promotions = 0
+    exp_stall_iters = 0
     best_return = -float("inf")
     best_eval_return = -float("inf")
     best_eval_params: torch.Tensor | None = None
@@ -740,6 +749,7 @@ def train(argv=None):
         if ckpt.get("v_mom_exp") is not None:
             v_mom_exp = ckpt["v_mom_exp"].detach().cpu().float().clone()
         qd_promotions = int(ckpt.get("qd_promotions", 0))
+        exp_stall_iters = int(ckpt.get("exp_stall_iters", 0))
         if ckpt.get("best_return") is not None:
             best_return = float(ckpt["best_return"])
         if ckpt.get("best_eval_return") is not None:
@@ -764,6 +774,8 @@ def train(argv=None):
         if ckpt.get("diversity_archive_state") is not None:
             diversity_archive.load_state_dict(ckpt["diversity_archive_state"])
             resumed_archive = True
+        if ckpt.get("map_archive_state") is not None:
+            map_archive.load_state_dict(ckpt["map_archive_state"])
 
         resumed_obs_mean = ckpt.get("obs_mean")
         resumed_obs_std = ckpt.get("obs_std")
@@ -869,6 +881,7 @@ def train(argv=None):
                 "theta_exp": theta_exp.detach().cpu().clone(),
                 "v_mom_exp": v_mom_exp.detach().cpu().clone(),
                 "qd_promotions": qd_promotions,
+                "exp_stall_iters": exp_stall_iters,
                 "best_policy_params": (best_eval_params if best_eval_params is not None else theta).detach().cpu().clone(),
                 "best_eval_return": best_eval_return,
                 "best_return": best_return,
@@ -882,6 +895,7 @@ def train(argv=None):
                 "encoder_frozen": encoder_frozen,
                 "replay_buffer_state": replay_buffer.state_dict(),
                 "diversity_archive_state": diversity_archive.state_dict(),
+                "map_archive_state": map_archive.state_dict(),
                 "next_iter_num": int(next_iter_num),
                 "orig_warmup_iters": int(warmup_iters),
                 "schedule_iters": int(schedule_iters),
@@ -984,6 +998,12 @@ def train(argv=None):
                         policy_cls=policy_cls,
                     )
                     f_radii = 0.40 * f_inits.norm(dim=-1).clamp(min=1.0)
+                    # PGA-ME: seed one epistemic-UCB GT probe from a protected MAP-Elites stepping-stone cell.
+                    if len(map_archive) >= 2:
+                        ss_pick = map_archive.sample_stepping_stone(prefer_high_rate=(step_reward_shift == 0.0))
+                        if ss_pick is not None:
+                            f_inits[0] = ss_pick[1]
+                            f_radii[0] = 0.25 * f_inits[0].norm().clamp(min=1.0)
 
                     opt_inits = torch.cat([e_inits, f_inits], dim=0)
                     opt_radii = torch.cat([radii_elite, f_radii], dim=0)
@@ -1073,6 +1093,11 @@ def train(argv=None):
                     shared_env_seeds=not args.no_shared_eval_seeds,
                 )
             bdescs = rollout_manager.last_behavior_descs if collect_bdesc else None
+            ep_lengths = (
+                torch.as_tensor(rollout_manager.last_ep_lengths, dtype=torch.float32)
+                if rollout_manager.last_ep_lengths is not None
+                else None
+            )
             returns_tensor = torch.tensor(mean_returns, dtype=torch.float32)
 
             iter_best_idx = int(torch.argmax(returns_tensor).item())
@@ -1098,8 +1123,15 @@ def train(argv=None):
                 if math.isfinite(oos_r):
                     ema_oos_r = oos_r if post_iter == 1 else (0.75 * ema_oos_r + 0.25 * oos_r)
 
-            # 4. Update replay buffer.
+            # 4. Update replay buffer & MAP-Elites stepping-stone archive.
             replay_buffer.add_batch(candidate_params, returns_tensor)
+            if ep_lengths is not None:
+                map_archive.add_batch(
+                    flat_params=candidate_params,
+                    returns=returns_tensor,
+                    ep_lengths=ep_lengths,
+                    state_descs=bdescs,
+                )
 
             # 5. Compute-balanced critic training (thorough during warmup, fast periodic RankNet+Huber post-warmup).
             do_critic_train = is_warmup or (post_iter <= 6) or (post_iter % args.critic_update_every == 0)
@@ -1238,13 +1270,26 @@ def train(argv=None):
                         ret=float(returns_tensor[: 2 * n_main_pairs].mean().item()),
                     )
                 if bdescs is not None:
-                    diversity_archive.add_state_desc(bdescs[: 2 * n_main_pairs].mean(axis=0))
+                    # Periodically force-refresh theta's state descriptor so FIFO eviction never drops the current exploiter basin.
+                    diversity_archive.add_state_desc(
+                        bdescs[: 2 * n_main_pairs].mean(axis=0), force=(post_iter % 8 == 0)
+                    )
 
-                # Update secondary Quality-Diversity explorer anchor (return + rollout state-trajectory novelty).
+                # Update secondary Quality-Diversity explorer anchor (smoothed reward rate + rollout state-trajectory novelty).
                 if n_exp_pairs > 0 and eps_exp is not None:
                     es, ee = exp_slice
-                    exp_rets_p = returns_tensor[es : es + n_exp_pairs]
-                    exp_rets_n = returns_tensor[es + n_exp_pairs : ee]
+                    use_rate = (step_reward_shift == 0.0) and (qd_novelty_weight < 0.80) and (ep_lengths is not None)
+                    if use_rate:
+                        smooth_rate = returns_tensor / (ep_lengths + 100.0)
+                        exp_q_p = smooth_rate[es : es + n_exp_pairs]
+                        exp_q_n = smooth_rate[es + n_exp_pairs : ee]
+                        main_q_mean = float(smooth_rate[: 2 * n_main_pairs].mean().item())
+                        exp_q_mean = float(smooth_rate[es:ee].mean().item())
+                    else:
+                        exp_q_p = returns_tensor[es : es + n_exp_pairs]
+                        exp_q_n = returns_tensor[es + n_exp_pairs : ee]
+                        main_q_mean = float(returns_tensor[: 2 * n_main_pairs].mean().item())
+                        exp_q_mean = float(returns_tensor[es:ee].mean().item())
                     if bdescs is not None and len(diversity_archive.state_descs) > 0:
                         nov_scores = diversity_archive.state_novelty(bdescs[es:ee], k=5)
                         diversity_archive.add_state_desc(bdescs[es + int(torch.argmax(nov_scores).item())])
@@ -1259,21 +1304,53 @@ def train(argv=None):
                             obs_std,
                         )
                         nov_scores = diversity_archive.functional_novelty(exp_sigs, k=5)
-                    theta_exp, v_mom_exp = _ars_step(
-                        theta=theta_exp,
-                        v_mom=v_mom_exp,
-                        eps=eps_exp,
-                        rp=exp_rets_p,
-                        rn=exp_rets_n,
-                        cur_lr=cur_lr * 1.15,
-                        momentum=args.ars_momentum,
-                        weight_decay=args.ars_weight_decay,
-                        top_frac=args.ars_top_frac,
-                        shaping="rank",
-                        extra_scores_p=nov_scores[:n_exp_pairs],
-                        extra_scores_n=nov_scores[n_exp_pairs:],
-                        extra_weight=qd_novelty_weight,
+
+                    # MAP-Elites stepping-stone emitter: periodically or on stall, re-seed theta_exp from a protected
+                    # high-excursion/high-rate MAP-Elites cell (excluding theta's own cell) to cross return valleys.
+                    if main_q_mean > 0.0 and qd_novelty_weight < 0.80 and exp_q_mean < 0.55 * main_q_mean:
+                        exp_stall_iters += 1
+                    else:
+                        exp_stall_iters = 0
+
+                    emit_from_map = (
+                        (qd_novelty_weight < 0.80)
+                        and (len(map_archive) >= 2)
+                        and ((exp_stall_iters >= 8) or (post_iter % 15 == 0))
                     )
+                    if emit_from_map:
+                        main_len = float(ep_lengths[: 2 * n_main_pairs].mean().item()) if ep_lengths is not None else 0.0
+                        main_sd = None if bdescs is None else bdescs[: 2 * n_main_pairs].mean(axis=0)
+                        m_exc, m_is_s = map_archive.compute_excursion(state_desc=main_sd)
+                        main_key = map_archive.cell_key(main_len, m_exc, is_state_exc=m_is_s)
+                        ss_pick = map_archive.sample_stepping_stone(
+                            exclude_key=main_key, prefer_high_rate=(step_reward_shift == 0.0)
+                        )
+                        if ss_pick is not None:
+                            theta_exp = ss_pick[1] + (cur_sigma * 1.5) * torch.randn_like(theta)
+                        else:
+                            theta_exp = theta.clone() + (cur_sigma * 2.0) * torch.randn_like(theta)
+                        v_mom_exp.zero_()
+                        exp_stall_iters = 0
+                    elif exp_stall_iters >= 10:
+                        theta_exp = theta.clone() + (cur_sigma * 2.0) * torch.randn_like(theta)
+                        v_mom_exp.zero_()
+                        exp_stall_iters = 0
+                    else:
+                        theta_exp, v_mom_exp = _ars_step(
+                            theta=theta_exp,
+                            v_mom=v_mom_exp,
+                            eps=eps_exp,
+                            rp=exp_q_p,
+                            rn=exp_q_n,
+                            cur_lr=cur_lr * 1.15,
+                            momentum=args.ars_momentum,
+                            weight_decay=args.ars_weight_decay,
+                            top_frac=args.ars_top_frac,
+                            shaping="rank",
+                            extra_scores_p=nov_scores[:n_exp_pairs],
+                            extra_scores_n=nov_scores[n_exp_pairs:],
+                            extra_weight=qd_novelty_weight,
+                        )
 
                     # Promote QD explorer if it discovers a strictly stronger basin than exploiter theta!
                     best_exp_rel = int(torch.argmax(returns_tensor[es:ee]).item())
@@ -1337,7 +1414,11 @@ def train(argv=None):
                 elite_m = _smean(gt_slice)
                 fresh_m = _smean(fresh_slice)
                 rand_m = float(returns_tensor.mean().item()) if is_warmup else float("nan")
-                qd_tag = f" qd_p={qd_promotions} s_arch={len(diversity_archive.state_descs)}" if use_qd_explorer else ""
+                qd_tag = (
+                    f" qd_p={qd_promotions} s_arch={len(diversity_archive.state_descs)} map={len(map_archive)}"
+                    if use_qd_explorer
+                    else f" map={len(map_archive)}"
+                )
                 print(
                     f"[iter {iter_num:03d}] mean={float(returns_tensor.mean()):7.1f} "
                     f"elite={elite_m:7.1f} local={pair_m:7.1f} fresh={fresh_m:7.1f} rand={rand_m:7.1f} "
