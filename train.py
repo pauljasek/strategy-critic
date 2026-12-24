@@ -1215,13 +1215,13 @@ def train(argv=None):
                         if best_gt_ret > max(anc_ret, pair_mean_r) + margin:
                             cand_theta = candidate_params[gt_start + best_gt_rel].clone()
                             confirmed = True
-                            if args.episodes_per_policy < 3 and encoder_cpu is None:
+                            if args.episodes_per_policy < 5 and encoder_cpu is None:
                                 _, ver_rets, _ = rollout_manager.rollout_flat(
                                     flat_params_cpu=torch.stack([cand_theta, theta], dim=0),
                                     layer_dims=None if cnn_kwargs is not None else graph_spec.layer_dims,
                                     activation=graph_spec.activation,
                                     deterministic=deterministic,
-                                    episodes_per_policy=3,
+                                    episodes_per_policy=5,
                                     base_seed=args.seed * 20000 + iter_num * 37 + 19,
                                     collect_trajectories=False,
                                     shared_env_seeds=True,
@@ -1281,7 +1281,11 @@ def train(argv=None):
                     es, ee = exp_slice
                     use_rate = (step_reward_shift == 0.0) and (qd_novelty_weight < 0.80) and (ep_lengths is not None)
                     if use_rate:
-                        smooth_rate = returns_tensor / ((ep_lengths + 25.0) ** 0.7)
+                        smooth_rate = torch.where(
+                            returns_tensor > 0.0,
+                            returns_tensor / ((ep_lengths + 25.0) ** 0.7),
+                            returns_tensor,
+                        )
                         exp_q_p = smooth_rate[es : es + n_exp_pairs]
                         exp_q_n = smooth_rate[es + n_exp_pairs : ee]
                         main_q_mean = float(smooth_rate[: 2 * n_main_pairs].mean().item())
@@ -1307,7 +1311,8 @@ def train(argv=None):
                         nov_scores = diversity_archive.functional_novelty(exp_sigs, k=5)
 
                     # MAP-Elites stepping-stone emitter: only re-seed theta_exp on genuine stall (never interrupt a climbing emitter!).
-                    if main_q_mean > 0.0 and qd_novelty_weight < 0.80 and exp_q_mean < 0.80 * main_q_mean:
+                    stall_thresh = main_q_mean - max(0.5, 0.20 * abs(main_q_mean))
+                    if qd_novelty_weight < 0.80 and exp_q_mean < stall_thresh:
                         exp_stall_iters += 1
                     else:
                         exp_stall_iters = 0
@@ -1364,7 +1369,7 @@ def train(argv=None):
                             layer_dims=None if cnn_kwargs is not None else graph_spec.layer_dims,
                             activation=graph_spec.activation,
                             deterministic=deterministic,
-                            episodes_per_policy=3,
+                            episodes_per_policy=max(5, args.episodes_per_policy),
                             base_seed=args.seed * 30000 + iter_num * 41 + 7,
                             collect_trajectories=False,
                             shared_env_seeds=True,

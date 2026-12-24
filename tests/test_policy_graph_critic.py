@@ -805,6 +805,13 @@ def test_multihead_epistemic_disagreement_and_map_elites():
     picked = ma.sample_stepping_stone(exclude_key=stand_key, prefer_high_rate=True)
     assert picked is not None and torch.allclose(picked[1], p_hop[0])
 
+    # Sign-safe smoothed_rate: positive returns penalize passive survival, negative returns never invert via large T.
+    assert MAPElitesArchive.smoothed_rate(650.0, 200.0) > MAPElitesArchive.smoothed_rate(1100.0, 1000.0)
+    assert MAPElitesArchive.smoothed_rate(-15.0, 2000.0) == -15.0
+    assert MAPElitesArchive.smoothed_rate(-70.0, 300.0) == -70.0
+    assert MAPElitesArchive.smoothed_rate(-70.0, 300.0) < MAPElitesArchive.smoothed_rate(-15.0, 2000.0)
+    assert MAPElitesArchive.smoothed_rate(-20.0, 300.0) > MAPElitesArchive.smoothed_rate(-25.0, 2000.0)
+
     # State dict round-trip
     ma2 = MAPElitesArchive()
     ma2.load_state_dict(ma.state_dict())

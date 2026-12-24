@@ -316,6 +316,18 @@ class MAPElitesArchive:
             return float(action_sig.detach().cpu().float().std(unbiased=False).item()), False
         return 0.0, False
 
+    @staticmethod
+    def smoothed_rate(ret: float, ep_len: float) -> float:
+        """Sublinear duration-adjusted rate for positive returns; raw return for non-positive returns.
+
+        Prevents dividing negative returns by large episode length T, which would otherwise
+        make passive full-horizon timeouts look better than active exploratory falls.
+        """
+        r = float(ret)
+        if r > 0.0:
+            return r / ((float(ep_len) + 25.0) ** 0.7)
+        return r
+
     def cell_key(self, ep_len: float, excursion: float, is_state_exc: bool = True) -> tuple[int, int]:
         edges = self.EXCURSION_EDGES_STATE if is_state_exc else self.EXCURSION_EDGES_ACTION
         return (self._bin_index(float(ep_len), self.LEN_EDGES), self._bin_index(float(excursion), edges))
@@ -353,7 +365,7 @@ class MAPElitesArchive:
                     "ret": r_val,
                     "ep_len": ep_l,
                     "excursion": exc,
-                    "rate": r_val / ((ep_l + 25.0) ** 0.7),
+                    "rate": self.smoothed_rate(r_val, ep_l),
                 }
                 updates += 1
         return updates
@@ -411,7 +423,7 @@ class MAPElitesArchive:
                 "ret": float(v["ret"]),
                 "ep_len": float(v["ep_len"]),
                 "excursion": float(v["excursion"]),
-                "rate": float(v["ret"]) / ((float(v["ep_len"]) + 25.0) ** 0.7),
+                "rate": self.smoothed_rate(float(v["ret"]), float(v["ep_len"])),
             }
 
 
