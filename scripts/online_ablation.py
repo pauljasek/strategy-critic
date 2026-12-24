@@ -21,6 +21,8 @@ from run_benchmark_suite import parse_train_log  # noqa: E402
 ABLATION_VARIANTS: dict[str, list[str]] = {
     "full": [],
     "no_gt_critic": ["--gt-gate-r", "2.0", "--critic-updates-per-iter", "0", "--num-policy-update-iters", "0"],
+    "no_epistemic_heads": ["--critic-value-heads", "1"],
+    "no_map_elites": ["--no-map-elites"],
     "no_rank_loss": ["--rank-loss-weight", "0.0"],
     "shaping_raw": ["--ars-shaping", "raw"],
     "shaping_rank": ["--ars-shaping", "rank"],

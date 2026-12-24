@@ -486,6 +486,7 @@ def parse_args(argv=None):
     parser.add_argument("--diversity-weight", type=float, default=0.35, help="Hypersphere embedding repulsion weight on exploration probes")
     parser.add_argument("--qd-explorer", action="store_true", help="Enable secondary Quality-Diversity explorer anchor repelled from visited archive")
     parser.add_argument("--no-qd-explorer", action="store_true", help="Disable preset Quality-Diversity explorer anchor")
+    parser.add_argument("--no-map-elites", action="store_true", help="Disable MAP-Elites stepping-stone archive and PGA-ME emitters")
     parser.add_argument("--qd-novelty-weight", type=float, default=None, help="Novelty rank weight for QD explorer anchor")
     parser.add_argument("--ars-sigma", type=float, default=None, help="Per-weight exploration std for unbiased ARS pairs")
     parser.add_argument("--ars-lr", type=float, default=None, help="Momentum-SGD step size for unbiased ARS update")
@@ -999,7 +1000,7 @@ def train(argv=None):
                     )
                     f_radii = 0.40 * f_inits.norm(dim=-1).clamp(min=1.0)
                     # PGA-ME: seed one epistemic-UCB GT probe from a protected MAP-Elites stepping-stone cell.
-                    if len(map_archive) >= 2:
+                    if (not args.no_map_elites) and len(map_archive) >= 2:
                         ss_pick = map_archive.sample_stepping_stone(prefer_high_rate=(step_reward_shift == 0.0))
                         if ss_pick is not None:
                             f_inits[0] = ss_pick[1]
@@ -1125,7 +1126,7 @@ def train(argv=None):
 
             # 4. Update replay buffer & MAP-Elites stepping-stone archive.
             replay_buffer.add_batch(candidate_params, returns_tensor)
-            if ep_lengths is not None:
+            if (not args.no_map_elites) and ep_lengths is not None:
                 map_archive.add_batch(
                     flat_params=candidate_params,
                     returns=returns_tensor,
@@ -1313,7 +1314,8 @@ def train(argv=None):
                         exp_stall_iters = 0
 
                     emit_from_map = (
-                        (qd_novelty_weight < 0.80)
+                        (not args.no_map_elites)
+                        and (qd_novelty_weight < 0.80)
                         and (len(map_archive) >= 2)
                         and ((exp_stall_iters >= 8) or (post_iter % 15 == 0))
                     )
