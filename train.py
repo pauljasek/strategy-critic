@@ -720,6 +720,7 @@ def train(argv=None):
     qd_promotions = 0
     exp_best_ret = -float("inf")
     exp_stall_iters = 0
+    exp_age_iters = 0
     exp_parent_idx = -1
     exp_improved_archive = False
     best_return = -float("inf")
@@ -762,6 +763,7 @@ def train(argv=None):
         if ckpt.get("exp_best_ret") is not None:
             exp_best_ret = float(ckpt["exp_best_ret"])
         exp_stall_iters = int(ckpt.get("exp_stall_iters", 0))
+        exp_age_iters = int(ckpt.get("exp_age_iters", 0))
         exp_parent_idx = int(ckpt.get("exp_parent_idx", -1))
         exp_improved_archive = bool(ckpt.get("exp_improved_archive", False))
         if ckpt.get("best_return") is not None:
@@ -924,6 +926,7 @@ def train(argv=None):
                 "qd_promotions": qd_promotions,
                 "exp_best_ret": float(exp_best_ret),
                 "exp_stall_iters": int(exp_stall_iters),
+                "exp_age_iters": int(exp_age_iters),
                 "exp_parent_idx": int(exp_parent_idx),
                 "exp_improved_archive": bool(exp_improved_archive),
                 "best_policy_params": (best_eval_params if best_eval_params is not None else theta).detach().cpu().clone(),
@@ -1413,7 +1416,7 @@ def train(argv=None):
                         if r_exp_std < 0.25 or (r_exp_max <= 0.0 and r_exp_span < 5.0):
                             eff_nov_w = 0.85
                         else:
-                            eff_nov_w = 0.18
+                            eff_nov_w = 0.25
 
                     if bdescs is not None and len(diversity_archive.state_descs) > 0:
                         nov_scores = diversity_archive.state_novelty(bdescs[es:ee], k=5)
@@ -1430,9 +1433,12 @@ def train(argv=None):
                         )
                         nov_scores = diversity_archive.functional_novelty(exp_sigs, k=5)
 
-                    # Self-stall detection: let stepping-stone emitters climb uninterrupted as long as they beat their own best raw return.
+                    # Self-stall + emitter-budget rotation: let promising emitters threatening main climb freely,
+                    # otherwise rotate across distinct Voronoi stepping stones so every niche is explored.
                     best_exp_rel = int(torch.argmax(r_exp).item())
                     best_exp_ret = float(r_exp[best_exp_rel].item())
+                    main_max_ret = float(returns_tensor[: 2 * n_main_pairs].max().item())
+                    exp_age_iters += 1
                     if not math.isfinite(exp_best_ret):
                         exp_best_ret = best_exp_ret
                         exp_stall_iters = 0
@@ -1443,11 +1449,13 @@ def train(argv=None):
                     else:
                         exp_stall_iters += 1
 
+                    threatening_main = best_exp_ret >= main_max_ret - max(1.0, 0.15 * abs(main_max_ret))
+                    should_rotate = (exp_stall_iters >= 8) or (exp_age_iters >= 18 and not threatening_main)
                     emit_from_map = (
                         (not args.no_map_elites)
                         and (eff_nov_w < 0.80)
                         and (len(map_archive) >= 2)
-                        and (exp_stall_iters >= 12)
+                        and should_rotate
                     )
                     if emit_from_map:
                         map_archive.record_emitter_outcome(exp_parent_idx, exp_improved_archive)
@@ -1464,13 +1472,15 @@ def train(argv=None):
                         v_mom_exp.zero_()
                         exp_best_ret = -float("inf")
                         exp_stall_iters = 0
+                        exp_age_iters = 0
                         exp_improved_archive = False
-                    elif (eff_nov_w < 0.80) and (exp_stall_iters >= 12):
+                    elif (eff_nov_w < 0.80) and should_rotate:
                         exp_parent_idx = -1
                         theta_exp = theta.clone() + (cur_sigma * 2.0) * param_scale * torch.randn_like(theta)
                         v_mom_exp.zero_()
                         exp_best_ret = -float("inf")
                         exp_stall_iters = 0
+                        exp_age_iters = 0
                         exp_improved_archive = False
                     else:
                         theta_exp, v_mom_exp = _ars_step(
@@ -1491,7 +1501,6 @@ def train(argv=None):
                         )
 
                     # Promote QD explorer if it discovers a strictly stronger basin than exploiter theta!
-                    main_max_ret = float(returns_tensor[: 2 * n_main_pairs].max().item())
                     if best_exp_ret > main_max_ret + max(5.0, 0.05 * abs(main_max_ret)) and encoder_cpu is None:
                         cand_exp = candidate_params[es + best_exp_rel].clone()
                         _, ver_rets, _ = rollout_manager.rollout_flat(
@@ -1535,6 +1544,7 @@ def train(argv=None):
                             v_mom_exp.zero_()
                             exp_best_ret = -float("inf")
                             exp_stall_iters = 0
+                            exp_age_iters = 0
                             exp_parent_idx = -1
                             exp_improved_archive = False
 

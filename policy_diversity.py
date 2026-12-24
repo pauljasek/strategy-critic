@@ -299,19 +299,20 @@ class MAPElitesArchive:
         state_desc: np.ndarray | torch.Tensor | None = None,
         action_sig: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Build a compact, scale-free behavioral descriptor vector in a bounded Euclidean space."""
-        len_feat = torch.tensor([0.35 * math.log1p(max(float(ep_len), 0.0)) / 8.0], dtype=torch.float32)
+        """Build a compact, scale-free, magnitude-preserving behavioral descriptor in a bounded Euclidean space.
+
+        Unlike unit L2 normalization (which blows up tiny stand-still noise across the whole sphere),
+        RMS-bounded `tanh(vec / 2.5) / sqrt(D)` preserves zero-motion proximity while staying bounded
+        with total L2 norm <= 1.0 across any observation dimension D.
+        """
+        len_feat = torch.tensor([0.60 * math.log1p(max(float(ep_len), 0.0)) / 8.0], dtype=torch.float32)
         if state_desc is not None:
             vec = torch.as_tensor(state_desc, dtype=torch.float32).detach().cpu().reshape(-1)
-            norm = float(vec.norm().item())
-            if norm > 1e-6:
-                vec = vec / norm
+            vec = torch.tanh(vec / 2.5) / math.sqrt(max(int(vec.numel()), 1))
             return torch.cat([vec, len_feat], dim=0)
         if action_sig is not None and action_sig.numel() > 0:
             vec = action_sig.detach().cpu().float().reshape(-1)
-            norm = float(vec.norm().item())
-            if norm > 1e-6:
-                vec = vec / norm
+            vec = torch.tanh(vec / 2.5) / math.sqrt(max(int(vec.numel()), 1))
             return torch.cat([vec, len_feat], dim=0)
         return len_feat
 
@@ -421,12 +422,18 @@ class MAPElitesArchive:
         """Sample a diverse stepping-stone parent via standard curiosity / inverse-visit weighting."""
         if not self.elites:
             return None
-        exclude_idx = -1
+        cand_indices = list(range(len(self.elites)))
         if exclude_bd is not None and len(self.elites) > 1:
-            exclude_idx, _ = self.nearest_index(exclude_bd)
-        cand_indices = [i for i in range(len(self.elites)) if i != exclude_idx]
-        if not cand_indices:
-            cand_indices = list(range(len(self.elites)))
+            bds = torch.stack([e["bd"] for e in self.elites], dim=0)
+            if bds.shape[1] == exclude_bd.numel():
+                dists = torch.cdist(exclude_bd.unsqueeze(0), bds).squeeze(0)
+                excl_r = 1.5 * self._adaptive_radius()
+                far = [i for i in range(len(self.elites)) if float(dists[i].item()) > excl_r]
+                if far:
+                    cand_indices = far
+                else:
+                    nearest = int(torch.argmin(dists).item())
+                    cand_indices = [i for i in range(len(self.elites)) if i != nearest]
 
         weights = np.array(
             [

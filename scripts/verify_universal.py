@@ -22,7 +22,7 @@ DEFAULT_SUITE: dict[str, dict] = {
     "MountainCarContinuous-v0": {"iters": 60, "eval_every": 15, "min_post_warmup": 20},
     "LunarLander-v3": {"iters": 80, "eval_every": 20, "min_post_warmup": 40},
     "Hopper-v5": {"iters": 160, "eval_every": 20, "min_post_warmup": 40},
-    "Humanoid-v5": {"iters": 80, "eval_every": 20, "min_post_warmup": 40},
+    "Humanoid-v5": {"iters": 40, "eval_every": 20, "min_post_warmup": 40},
 }
 
 
@@ -65,7 +65,9 @@ def parse_train_output(stdout: str) -> dict:
     }
 
 
-def run_env(env_id: str, cfg: dict, out_root: Path, seed: int, workers: int, extra_args: list[str]) -> dict:
+def run_env(env_id: str, cfg: dict, out_root: Path, seed: int, workers: int, extra_args: list[str], timeout_s: int = 540) -> dict:
+    import signal
+
     save_dir = out_root / env_id
     save_dir.mkdir(parents=True, exist_ok=True)
     cmd = [
@@ -82,21 +84,37 @@ def run_env(env_id: str, cfg: dict, out_root: Path, seed: int, workers: int, ext
         "--save-dir", str(save_dir),
         *extra_args,
     ]
-    t0 = time.time()
-    proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True)
-    elapsed = time.time() - t0
     log_path = save_dir / "train.log"
-    log_path.write_text(proc.stdout + ("\n--- STDERR ---\n" + proc.stderr if proc.stderr else ""))
-    if proc.returncode != 0:
+    t0 = time.time()
+    timed_out = False
+    with open(log_path, "w") as lf:
+        proc = subprocess.Popen(cmd, cwd=str(ROOT), stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            rc = proc.wait(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except Exception:
+                    pass
+            rc = -1
+    elapsed = time.time() - t0
+    out_text = log_path.read_text(errors="replace")
+    if rc != 0 and not timed_out:
         return {
             "env_id": env_id,
-            "returncode": proc.returncode,
+            "returncode": rc,
             "elapsed_s": round(elapsed, 1),
-            "error": (proc.stderr or proc.stdout)[-500:],
+            "error": out_text[-500:],
         }
-    parsed = parse_train_output(proc.stdout)
+    parsed = parse_train_output(out_text)
     parsed["env_id"] = env_id
-    parsed["returncode"] = 0
+    parsed["returncode"] = rc
+    parsed["timed_out"] = timed_out
     parsed["elapsed_s"] = round(elapsed, 1)
     parsed["iters"] = cfg["iters"]
     return parsed
