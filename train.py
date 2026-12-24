@@ -136,6 +136,47 @@ def build_policies_from_flat(
     return policies
 
 
+def sample_orthogonal_perturbations(num_pairs: int, param_dim: int) -> torch.Tensor:
+    """Sample mutually orthogonal Gaussian perturbations with exact chi_D row norms (Orthogonal ES)."""
+    g = torch.randn(num_pairs, param_dim, dtype=torch.float32)
+    if num_pairs <= 1 or num_pairs > param_dim:
+        return g
+    norms = g.norm(dim=-1, keepdim=True).clamp(min=1e-8)
+    gram = g @ g.transpose(0, 1)  # [P, P]
+    eye = torch.eye(num_pairs, dtype=torch.float32)
+    jitter = float(gram.diag().mean().item()) * 1e-6 + 1e-6
+    try:
+        chol = torch.linalg.cholesky(gram + jitter * eye)
+        q = torch.linalg.solve_triangular(chol, g, upper=False)
+    except RuntimeError:
+        q, _ = torch.linalg.qr(g.transpose(0, 1), mode="reduced")
+        q = q.transpose(0, 1)
+    q = q / q.norm(dim=-1, keepdim=True).clamp(min=1e-8)
+    return q * norms
+
+
+def _build_epistemic_spectrum(
+    num_candidates: int,
+    total_heads: int,
+    lcb_beta: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Assign alternating Thompson-sampled single heads and acquisition-beta spectrum [-b, 0, +b, +3b]."""
+    ts_ids = torch.full((num_candidates,), -1, dtype=torch.long)
+    betas = torch.full((num_candidates,), float(lcb_beta), dtype=torch.float32)
+    if total_heads <= 1 or num_candidates <= 0:
+        return ts_ids, betas
+    b = max(float(lcb_beta), 0.25)
+    beta_cycle = (-b, 0.0, b, 3.0 * b)
+    for i in range(num_candidates):
+        if i % 2 == 0:
+            ts_ids[i] = (i // 2) % total_heads
+            betas[i] = 0.0
+        else:
+            ts_ids[i] = -1
+            betas[i] = beta_cycle[(i // 2) % len(beta_cycle)]
+    return ts_ids, betas
+
+
 def optimize_policies_via_critic(
     critic: StrategyCriticEnsemble,
     init_params: torch.Tensor,
@@ -154,8 +195,10 @@ def optimize_policies_via_critic(
     ucb_mask: torch.Tensor | None = None,
     div_mask: torch.Tensor | None = None,
     per_policy_steps: torch.Tensor | None = None,
+    per_policy_betas: torch.Tensor | None = None,
+    thompson_head_ids: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, float, float, float]:
-    """Trust-region gradient ascent through the Graph Transformer with optional masked hypersphere repulsion."""
+    """Trust-region gradient ascent through the Graph Transformer with optional masked hypersphere repulsion, per-policy depths, and epistemic Thompson/beta spectrum."""
     if init_params.shape[0] == 0 or num_steps <= 0:
         return init_params.detach().cpu(), 0.0, 0.0, 0.0
 
@@ -175,6 +218,16 @@ def optimize_policies_via_critic(
             None
             if per_policy_steps is None
             else per_policy_steps.detach().to(device=device, dtype=torch.long).reshape(-1)
+        )
+        betas_dev = (
+            None
+            if per_policy_betas is None
+            else per_policy_betas.detach().to(device=device, dtype=torch.float32).reshape(-1)
+        )
+        ts_dev = (
+            None
+            if thompson_head_ids is None
+            else thompson_head_ids.detach().to(device=device, dtype=torch.long).reshape(-1)
         )
         arch_dev = (
             None
@@ -204,20 +257,42 @@ def optimize_policies_via_critic(
                 need_div = (diversity_weight > 0.0) and (
                     slice_div_mask is None or bool(slice_div_mask.any().item())
                 )
-                if need_div:
+                use_all_heads = (ts_dev is not None) and (critic.total_heads > 1)
+                if use_all_heads:
+                    if need_div:
+                        all_preds, z_hat = critic.forward_all_and_embed(p_slice)
+                    else:
+                        all_preds = critic.forward_all(p_slice)
+                        z_hat = None
+                    pred_mean = all_preds.mean(dim=0)
+                    pred_std = torch.sqrt(all_preds.var(dim=0, unbiased=False) + 1e-6)
+                elif need_div:
                     pred_mean, pred_std, z_hat = critic.forward_mean_std_embed(p_slice)
+                    all_preds = None
                 else:
                     pred_mean, pred_std = critic.forward_mean_std(p_slice)
+                    all_preds = None
                     z_hat = None
 
-                if lcb_beta > 0.0 and critic.total_heads > 1:
+                base_score = pred_mean
+                if use_all_heads and all_preds is not None:
+                    ts_slice = ts_dev[start:end]
+                    ts_valid = (ts_slice >= 0) & (ts_slice < all_preds.shape[0])
+                    if bool(ts_valid.any().item()):
+                        safe_ids = ts_slice.clamp(0, all_preds.shape[0] - 1)
+                        picked = all_preds[safe_ids, torch.arange(end - start, device=device)]
+                        base_score = torch.where(ts_valid, picked, pred_mean)
+
+                if critic.total_heads > 1 and betas_dev is not None:
+                    score = base_score + betas_dev[start:end] * pred_std
+                elif lcb_beta > 0.0 and critic.total_heads > 1:
                     if ucb_dev is not None:
                         sign = torch.where(ucb_dev[start:end], 1.0, -1.0)
-                        score = pred_mean + sign * lcb_beta * pred_std
+                        score = base_score + sign * lcb_beta * pred_std
                     else:
-                        score = pred_mean - lcb_beta * pred_std
+                        score = base_score - lcb_beta * pred_std
                 else:
-                    score = pred_mean
+                    score = base_score
 
                 return_loss = -score.sum()
                 reg_loss = params_var.new_tensor(0.0)
@@ -501,6 +576,7 @@ def parse_args(argv=None):
     parser.add_argument("--diversity-weight", type=float, default=0.35, help="Hypersphere embedding repulsion weight on exploration probes")
     parser.add_argument("--probe-pool-size", type=int, default=2, help="In-silico global random/stepping-stone probe batch size optimized via critic before rolling out top-2 diverse winners")
     parser.add_argument("--global-fresh-frac", type=float, default=0.0, help="Fraction of per-iter rollout budget dedicated to fresh diverse random policies across a multi-depth critic ascent ladder [0, 4, 10, 20]")
+    parser.add_argument("--diverse-dual-pool", action="store_true", help="Enable dual-side diversity: orthogonalized multi-scale local ARS/QD pairs + per-policy epistemic Thompson sampling and acquisition-beta spectrum on global critic ascent")
     parser.add_argument("--qd-explorer", action="store_true", help="Enable secondary Quality-Diversity explorer anchor (default: on)")
     parser.add_argument("--no-qd-explorer", action="store_true", help="Disable secondary Quality-Diversity explorer anchor")
     parser.add_argument("--no-map-elites", action="store_true", help="Disable Voronoi MAP-Elites stepping-stone archive and PGA-ME emitters")
@@ -1055,7 +1131,7 @@ def train(argv=None):
                 cur_sigma = ars_sigma * (0.45 + 0.55 * cos_f)
                 cur_lr = ars_lr * (0.25 + 0.75 * cos_f)
 
-                # (a) Main exploiter antithetic pairs around theta (optionally Critic-Guided ES)
+                # (a) Main exploiter antithetic pairs around theta (optionally Critic-Guided ES or Orthogonal Multi-Scale)
                 if args.guided_es:
                     eps_main, _ = guided_subspace.sample_perturbations(
                         num_pairs=n_main_pairs,
@@ -1064,10 +1140,18 @@ def train(argv=None):
                         gate_r=args.gt_gate_r,
                         max_subspace_frac=args.guided_es_frac,
                     )
+                elif args.diverse_dual_pool:
+                    eps_main = sample_orthogonal_perturbations(n_main_pairs, graph_spec.total_params)
                 else:
                     eps_main = torch.randn(n_main_pairs, graph_spec.total_params)
-                pos = theta.unsqueeze(0) + cur_sigma * (eps_main * param_scale.unsqueeze(0))
-                neg = theta.unsqueeze(0) - cur_sigma * (eps_main * param_scale.unsqueeze(0))
+                if args.diverse_dual_pool and n_main_pairs >= 8:
+                    main_sigmas = torch.full((n_main_pairs, 1), cur_sigma, dtype=torch.float32)
+                    n_wide = max(2, n_main_pairs // 4)
+                    main_sigmas[-n_wide:] = cur_sigma * 2.0
+                else:
+                    main_sigmas = cur_sigma
+                pos = theta.unsqueeze(0) + main_sigmas * (eps_main * param_scale.unsqueeze(0))
+                neg = theta.unsqueeze(0) - main_sigmas * (eps_main * param_scale.unsqueeze(0))
                 parts.append(pos)
                 parts.append(neg)
                 cursor = 2 * n_main_pairs
@@ -1079,9 +1163,17 @@ def train(argv=None):
                     cur_slot = emitter_pool.slots[active_emitter_idx]
                     theta_exp = cur_slot["theta"]
                     v_mom_exp = cur_slot["v_mom"]
-                    eps_exp = torch.randn(n_exp_pairs, graph_spec.total_params)
-                    exp_pos = theta_exp.unsqueeze(0) + (cur_sigma * 1.25) * (eps_exp * param_scale.unsqueeze(0))
-                    exp_neg = theta_exp.unsqueeze(0) - (cur_sigma * 1.25) * (eps_exp * param_scale.unsqueeze(0))
+                    if args.diverse_dual_pool:
+                        eps_exp = sample_orthogonal_perturbations(n_exp_pairs, graph_spec.total_params)
+                        exp_sigmas = (
+                            cur_sigma
+                            * torch.exp(torch.linspace(math.log(0.75), math.log(3.0), steps=n_exp_pairs))
+                        ).unsqueeze(-1)
+                    else:
+                        eps_exp = torch.randn(n_exp_pairs, graph_spec.total_params)
+                        exp_sigmas = cur_sigma * 1.25
+                    exp_pos = theta_exp.unsqueeze(0) + exp_sigmas * (eps_exp * param_scale.unsqueeze(0))
+                    exp_neg = theta_exp.unsqueeze(0) - exp_sigmas * (eps_exp * param_scale.unsqueeze(0))
                     exp_slice = (cursor, cursor + 2 * n_exp_pairs)
                     parts.append(exp_pos)
                     parts.append(exp_neg)
@@ -1119,6 +1211,12 @@ def train(argv=None):
                     opt_radii = torch.cat([radii_elite, f_radii], dim=0)
                     # Elite leaps stay 100% return-focused (LCB, no repulsion); fresh probes use UCB + hypersphere repulsion.
                     probe_mask = torch.tensor([False] * 4 + [True] * n_probe_pool, dtype=torch.bool)
+                    gt_ts_ids = None
+                    gt_betas = None
+                    if args.diverse_dual_pool and critic.total_heads > 1:
+                        p_ts, p_betas = _build_epistemic_spectrum(n_probe_pool, critic.total_heads, args.lcb_beta)
+                        gt_ts_ids = torch.cat([torch.full((4,), -1, dtype=torch.long), p_ts], dim=0)
+                        gt_betas = torch.cat([torch.full((4,), -float(args.lcb_beta), dtype=torch.float32), p_betas], dim=0)
                     arch_z = diversity_archive.get_embeddings_tensor(device=device)
                     gt_pols, _, _, _ = optimize_policies_via_critic(
                         critic=critic,
@@ -1136,6 +1234,8 @@ def train(argv=None):
                         archive_embeddings=arch_z,
                         ucb_mask=probe_mask,
                         div_mask=probe_mask,
+                        per_policy_betas=gt_betas,
+                        thompson_head_ids=gt_ts_ids,
                     )
                     elite_pols = gt_pols[:4]
                     probe_pols = gt_pols[4:]
@@ -1200,6 +1300,10 @@ def train(argv=None):
                                 gf_inits[ss_idx] = ss_pick[1]
                                 gf_radii[ss_idx] = 0.30 * gf_inits[ss_idx].norm().clamp(min=1.0)
                     gf_mask = torch.ones(n_global_fresh, dtype=torch.bool)
+                    gf_ts_ids = None
+                    gf_betas = None
+                    if args.diverse_dual_pool and critic.total_heads > 1:
+                        gf_ts_ids, gf_betas = _build_epistemic_spectrum(n_global_fresh, critic.total_heads, args.lcb_beta)
                     arch_z = diversity_archive.get_embeddings_tensor(device=device)
                     gf_pols, _, _, _ = optimize_policies_via_critic(
                         critic=critic,
@@ -1218,6 +1322,8 @@ def train(argv=None):
                         ucb_mask=gf_mask,
                         div_mask=gf_mask,
                         per_policy_steps=gf_steps,
+                        per_policy_betas=gf_betas,
+                        thompson_head_ids=gf_ts_ids,
                     )
                     fresh_slice = (cursor, cursor + n_global_fresh)
                     parts.append(gf_pols)

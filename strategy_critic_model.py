@@ -1043,8 +1043,8 @@ class StrategyCriticEnsemble(nn.Module):
             std = torch.sqrt(preds.var(dim=0, unbiased=False) + 1e-6)
         return mean, std
 
-    def forward_mean_std_embed(self, flat_params: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return (mean_pred [B], epistemic_std [B], concatenated unit-hypersphere embedding [B, D])."""
+    def forward_all_and_embed(self, flat_params: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return (all head predictions [M * K, B], concatenated unit-hypersphere embedding [B, D])."""
         preds_list = []
         embeds_list = []
         for c in self.critics:
@@ -1052,9 +1052,14 @@ class StrategyCriticEnsemble(nn.Module):
             preds_list.append(pk.transpose(0, 1))
             embeds_list.append(z)
         preds = torch.cat(preds_list, dim=0)  # [M * K, B]
+        z_cat = F.normalize(torch.cat(embeds_list, dim=-1), p=2, dim=-1, eps=1e-6)
+        return preds, z_cat
+
+    def forward_mean_std_embed(self, flat_params: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return (mean_pred [B], epistemic_std [B], concatenated unit-hypersphere embedding [B, D])."""
+        preds, z_cat = self.forward_all_and_embed(flat_params)
         mean = preds.mean(dim=0)
         std = torch.zeros_like(mean) if preds.shape[0] <= 1 else torch.sqrt(preds.var(dim=0, unbiased=False) + 1e-6)
-        z_cat = F.normalize(torch.cat(embeds_list, dim=-1), p=2, dim=-1, eps=1e-6)
         return mean, std, z_cat
 
     def forward(self, flat_params: torch.Tensor, lcb_beta: float = 0.0) -> torch.Tensor:

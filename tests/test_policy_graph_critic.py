@@ -1326,3 +1326,81 @@ def test_global_fresh_ladder_and_resume(tmp_path):
     c_full = torch.load(full_dir / "latest_checkpoint.pt", map_location="cpu", weights_only=False)
     c_res = torch.load(s2_dir / "latest_checkpoint.pt", map_location="cpu", weights_only=False)
     assert torch.allclose(c_full["theta"], c_res["theta"], atol=1e-6)
+
+
+def test_dual_pool_diversity_and_resume(tmp_path):
+    """Verify orthogonal ES perturbations, Thompson/beta epistemic spectrum divergence, and bit-for-bit resume with --diverse-dual-pool."""
+    from train import _build_epistemic_spectrum, optimize_policies_via_critic, sample_orthogonal_perturbations, train
+
+    torch.manual_seed(11)
+    # 1. Orthogonal perturbations have mutually orthogonal rows and preserved chi_D norms.
+    eps = sample_orthogonal_perturbations(num_pairs=12, param_dim=256)
+    assert eps.shape == (12, 256)
+    unit = eps / eps.norm(dim=-1, keepdim=True)
+    gram = unit @ unit.transpose(0, 1)
+    off_diag = gram - torch.eye(12)
+    assert float(off_diag.abs().max().item()) < 1e-4
+
+    # 2. Epistemic Thompson + beta spectrum pushes identical initial weights in distinct directions.
+    model = PolicyModel(input_dim=4, hidden_dims=(8,), action_dim=2)
+    spec = PolicyGraphSpec.from_policy_model(model)
+    ens = StrategyCriticEnsemble(
+        spec,
+        num_critics=1,
+        critic_arch="hier_gt",
+        d_model=16,
+        num_layers=2,
+        num_heads=4,
+        num_value_heads=4,
+        prior_scale=0.5,
+        head_dropout=0.0,
+    )
+    base_init = 0.2 * torch.randn(1, spec.total_params).expand(6, -1).clone()
+    ts_ids, betas = _build_epistemic_spectrum(6, total_heads=ens.total_heads, lcb_beta=0.5)
+    out, _, _, _ = optimize_policies_via_critic(
+        critic=ens,
+        init_params=base_init,
+        num_steps=6,
+        lr=0.02,
+        lcb_beta=0.5,
+        weight_reg=1e-4,
+        trust_reg=1e-3,
+        grad_clip=1.0,
+        device=torch.device("cpu"),
+        per_policy_betas=betas,
+        thompson_head_ids=ts_ids,
+    )
+    # Distinct Thompson heads (0 vs 2) and distinct acquisition betas (1 vs 3) must diverge cleanly.
+    assert float((out[0] - out[2]).norm().item()) > 1e-3
+    assert float((out[1] - out[3]).norm().item()) > 1e-3
+
+    # 3. End-to-end bit-for-bit resume with --global-fresh-frac 0.5 --diverse-dual-pool --critic-value-heads 4
+    full_dir = tmp_path / "dp_full"
+    s1_dir = tmp_path / "dp_s1"
+    s2_dir = tmp_path / "dp_s2"
+    common = [
+        "--env-id", "CartPole-v1",
+        "--hidden-dims", "8", "8",
+        "--critic-arch", "hier_gt",
+        "--critic-d-model", "16",
+        "--critic-num-layers", "2",
+        "--critic-num-heads", "4",
+        "--critic-value-heads", "4",
+        "--critic-batch-size", "8",
+        "--critic-updates-per-iter", "1",
+        "--num-pairs", "12",
+        "--global-fresh-frac", "0.5",
+        "--diverse-dual-pool",
+        "--episodes-per-policy", "1",
+        "--eval-every", "2",
+        "--eval-episodes", "2",
+        "--num-rollout-workers", "1",
+        "--seed", "61",
+    ]
+    train(common + ["--warmup-iters", "1", "--iters", "4", "--schedule-iters", "4", "--save-dir", str(full_dir)])
+    train(common + ["--warmup-iters", "1", "--iters", "2", "--schedule-iters", "4", "--save-dir", str(s1_dir)])
+    train(common + ["--resume-from", str(s1_dir / "latest_checkpoint.pt"), "--iters", "2", "--schedule-iters", "4", "--save-dir", str(s2_dir)])
+    c_full = torch.load(full_dir / "latest_checkpoint.pt", map_location="cpu", weights_only=False)
+    c_res = torch.load(s2_dir / "latest_checkpoint.pt", map_location="cpu", weights_only=False)
+    assert torch.allclose(c_full["theta"], c_res["theta"], atol=1e-6)
+
