@@ -11,6 +11,8 @@ permutation symmetries) and domain-specific control hacks by combining:
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -425,5 +427,84 @@ class MAPElitesArchive:
                 "excursion": float(v["excursion"]),
                 "rate": self.smoothed_rate(float(v["ret"]), float(v["ep_len"])),
             }
+
+
+class GuidedESSubspace:
+    """Critic-Guided ES perturbation subspace (Maheswaranathan et al., ICML 2019).
+
+    Tracks a sliding window of up to `max_k` unit-normalized Graph Transformer critic gradients
+    g_t = ∇_θ J_critic(θ), builds an orthonormal basis U ∈ R^{D × k} via thin QR, and samples
+    norm-preserving antithetic perturbations:
+        eps = sqrt(1 - s) * z + sqrt(s * D / k) * (U @ c),   z ~ N(0, I_D), c ~ N(0, I_k),
+    where `s` is confidence-gated by the critic's out-of-sample correlation `ema_oos_r`.
+    """
+
+    def __init__(self, max_k: int = 8):
+        self.max_k = max(1, int(max_k))
+        self.grads: list[torch.Tensor] = []
+
+    def __len__(self) -> int:
+        return len(self.grads)
+
+    @torch.no_grad()
+    def add_gradient(self, grad: torch.Tensor) -> bool:
+        g = grad.detach().cpu().float().reshape(-1)
+        if not torch.isfinite(g).all():
+            return False
+        norm = float(g.norm().item())
+        if norm < 1e-8:
+            return False
+        self.grads.append((g / norm).clone())
+        if len(self.grads) > self.max_k:
+            self.grads.pop(0)
+        return True
+
+    @torch.no_grad()
+    def orthonormal_basis(self) -> torch.Tensor | None:
+        if not self.grads:
+            return None
+        mat = torch.stack(self.grads, dim=1)  # [D, m]
+        q, r = torch.linalg.qr(mat, mode="reduced")
+        diag = torch.diagonal(r).abs()
+        keep = diag > 1e-5
+        if not bool(keep.any().item()):
+            return None
+        return q[:, keep]
+
+    @torch.no_grad()
+    def sample_perturbations(
+        self,
+        num_pairs: int,
+        param_dim: int,
+        ema_oos_r: float,
+        gate_r: float = 0.15,
+        max_subspace_frac: float = 0.25,
+    ) -> tuple[torch.Tensor, float]:
+        z = torch.randn(num_pairs, param_dim)
+        if max_subspace_frac <= 0.0 or ema_oos_r <= gate_r or not self.grads:
+            return z, 0.0
+        conf = min(1.0, max(0.0, (float(ema_oos_r) - float(gate_r)) / max(0.65 - float(gate_r), 1e-4)))
+        s = min(0.90, max(0.0, float(max_subspace_frac) * conf))
+        if s <= 1e-6:
+            return z, 0.0
+        basis = self.orthonormal_basis()
+        if basis is None or basis.shape[1] == 0:
+            return z, 0.0
+        k = basis.shape[1]
+        c = torch.randn(num_pairs, k)
+        guided = c @ basis.T
+        eps = math.sqrt(1.0 - s) * z + math.sqrt(s * (float(param_dim) / float(k))) * guided
+        return eps, s
+
+    def state_dict(self) -> dict:
+        return {
+            "max_k": self.max_k,
+            "grads": [g.clone() for g in self.grads],
+        }
+
+    def load_state_dict(self, state: dict) -> None:
+        self.max_k = max(1, int(state.get("max_k", self.max_k)))
+        self.grads = [g.detach().cpu().float().clone() for g in state.get("grads", [])][-self.max_k :]
+
 
 

@@ -888,6 +888,95 @@ def test_online_obs_norm_stats_and_full_state_resume(tmp_path):
     assert torch.allclose(c_full["theta"], c_res["theta"], atol=1e-6)
 
 
+def test_guided_es_subspace_norm_equivariance_and_resume(tmp_path):
+    """Verify GuidedESSubspace preserves E[||eps||^2]=D, gates at low oos_r, commutes with hidden permutations, and resumes bit-for-bit."""
+    from policy_diversity import GuidedESSubspace
+    from train import train
+
+    # 1. Orthonormal basis, variance preservation, and low-oos_r gating.
+    torch.manual_seed(7)
+    d = 64
+    ges = GuidedESSubspace(max_k=4)
+    for _ in range(4):
+        ges.add_gradient(torch.randn(d))
+    u = ges.orthonormal_basis()
+    assert u is not None and u.shape == (d, 4)
+    assert torch.allclose(u.T @ u, torch.eye(4), atol=1e-5)
+
+    # Below gate -> pure isotropic (s == 0).
+    _, s_low = ges.sample_perturbations(16, d, ema_oos_r=0.10, gate_r=0.15, max_subspace_frac=0.30)
+    assert s_low == 0.0
+
+    # Above gate -> E[||eps||^2] ≈ D AND subspace energy fraction ≈ 0.30 + 0.70*(4/64).
+    eps, s_hi = ges.sample_perturbations(4000, d, ema_oos_r=0.80, gate_r=0.15, max_subspace_frac=0.30)
+    assert abs(s_hi - 0.30) < 1e-6
+    mean_norm_sq = float((eps ** 2).sum(dim=-1).mean().item())
+    assert abs(mean_norm_sq - d) / d < 0.05
+    proj_sq = float(((eps @ u) ** 2).sum(dim=-1).mean().item())
+    expected_proj_sq = d * (0.30 + 0.70 * (4.0 / d))
+    assert abs(proj_sq - expected_proj_sq) / expected_proj_sq < 0.08
+
+    # 2. Exact hidden-neuron permutation equivariance of Graph Transformer critic gradient ∇_θ J_critic(θ).
+    model = PolicyModel(input_dim=4, hidden_dims=[6, 5], action_dim=2)
+    spec = PolicyGraphSpec.from_policy_model(model)
+    critic = StrategyCriticModel(spec, d_model=12, d_edge=6, num_layers=2, num_heads=2)
+    critic.eval()
+    perm0 = torch.randperm(6)
+    perm1 = torch.randperm(5)
+    permuted = permute_hidden_layer(permute_hidden_layer(model, 0, perm0), 1, perm1)
+
+    p1 = model.flatten_parameters().detach().unsqueeze(0).requires_grad_(True)
+    g1 = torch.autograd.grad(critic(p1).sum(), p1)[0].squeeze(0)
+    p2 = permuted.flatten_parameters().detach().unsqueeze(0).requires_grad_(True)
+    g2 = torch.autograd.grad(critic(p2).sum(), p2)[0].squeeze(0)
+
+    # Apply identical hidden permutation to g1 (loaded as a PolicyModel) -> must match g2 to <1e-5!
+    g1_model = PolicyModel(input_dim=4, hidden_dims=[6, 5], action_dim=2)
+    torch.nn.utils.vector_to_parameters(g1.detach(), g1_model.parameters())
+    g1_perm = permute_hidden_layer(permute_hidden_layer(g1_model, 0, perm0), 1, perm1).flatten_parameters().detach()
+    assert torch.allclose(g1_perm, g2.detach(), atol=1e-5)
+
+    # 3. Bit-for-bit full-state resume equivalence with --guided-es.
+    full_dir = tmp_path / "ges_full"
+    s1_dir = tmp_path / "ges_s1"
+    s2_dir = tmp_path / "ges_s2"
+    common = [
+        "--env-id", "CartPole-v1",
+        "--hidden-dims", "8", "8",
+        "--num-pairs", "4",
+        "--episodes-per-policy", "1",
+        "--critic-d-model", "8",
+        "--critic-d-edge", "4",
+        "--critic-num-layers", "1",
+        "--critic-num-heads", "2",
+        "--critic-batch-size", "8",
+        "--critic-updates-per-iter", "1",
+        "--eval-every", "2",
+        "--eval-episodes", "2",
+        "--num-rollout-workers", "1",
+        "--guided-es",
+        "--guided-es-frac", "0.25",
+        "--gt-gate-r", "-1.0",
+        "--seed", "23",
+    ]
+    train(common + ["--warmup-iters", "1", "--iters", "4", "--schedule-iters", "4", "--save-dir", str(full_dir)])
+    train(common + ["--warmup-iters", "1", "--iters", "2", "--schedule-iters", "4", "--save-dir", str(s1_dir)])
+    train(
+        common
+        + [
+            "--resume-from", str(s1_dir / "latest_checkpoint.pt"),
+            "--iters", "2",
+            "--schedule-iters", "4",
+            "--save-dir", str(s2_dir),
+        ]
+    )
+    c_full = torch.load(full_dir / "latest_checkpoint.pt", map_location="cpu", weights_only=False)
+    c_res = torch.load(s2_dir / "latest_checkpoint.pt", map_location="cpu", weights_only=False)
+    assert len(c_full["guided_subspace_state"]["grads"]) >= 1
+    assert torch.allclose(c_full["theta"], c_res["theta"], atol=1e-6)
+
+
+
 
 
 

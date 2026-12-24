@@ -10,6 +10,7 @@ from tqdm import tqdm
 from batch_utils import create_batch, shuffle_batch, create_minibatches
 from policy import Policy
 from policy_diversity import (
+    GuidedESSubspace,
     MAPElitesArchive,
     PolicyDiversityArchive,
     compute_action_signatures,
@@ -495,6 +496,9 @@ def parse_args(argv=None):
     parser.add_argument("--ars-weight-decay", type=float, default=1e-4)
     parser.add_argument("--ars-top-frac", type=float, default=0.5)
     parser.add_argument("--ars-shaping", type=str, default="rank", choices=["rank", "hybrid", "raw"])
+    parser.add_argument("--guided-es", action="store_true", help="Sample ARS perturbations using Critic-Guided ES subspace (∇_θ J_critic)")
+    parser.add_argument("--guided-es-frac", type=float, default=0.25, help="Max perturbation variance fraction placed in GT critic gradient subspace")
+    parser.add_argument("--guided-es-k", type=int, default=8, help="Number of recent GT critic gradients spanning Guided ES subspace")
 
     # Evaluation & checkpointing
     parser.add_argument("--eval-every", type=int, default=20)
@@ -709,6 +713,7 @@ def train(argv=None):
     replay_buffer = PolicyReplayBuffer(capacity=args.buffer_size, param_dim=graph_spec.total_params)
     diversity_archive = PolicyDiversityArchive(max_size=128, min_action_dist=0.03)
     map_archive = MAPElitesArchive()
+    guided_subspace = GuidedESSubspace(max_k=args.guided_es_k)
 
     # Persistent policy vector theta (exploiter) + optional secondary Quality-Diversity explorer anchor.
     theta = template_policy.flatten_parameters().detach().clone()
@@ -786,6 +791,8 @@ def train(argv=None):
             resumed_archive = True
         if ckpt.get("map_archive_state") is not None:
             map_archive.load_state_dict(ckpt["map_archive_state"])
+        if ckpt.get("guided_subspace_state") is not None:
+            guided_subspace.load_state_dict(ckpt["guided_subspace_state"])
 
         resumed_obs_mean = ckpt.get("obs_mean")
         resumed_obs_std = ckpt.get("obs_std")
@@ -926,6 +933,7 @@ def train(argv=None):
                 "replay_buffer_state": replay_buffer.state_dict(),
                 "diversity_archive_state": diversity_archive.state_dict(),
                 "map_archive_state": map_archive.state_dict(),
+                "guided_subspace_state": guided_subspace.state_dict(),
                 "next_iter_num": int(next_iter_num),
                 "orig_warmup_iters": int(warmup_iters),
                 "schedule_iters": int(schedule_iters),
@@ -993,8 +1001,17 @@ def train(argv=None):
                 cur_sigma = ars_sigma * (0.45 + 0.55 * cos_f)
                 cur_lr = ars_lr * (0.25 + 0.75 * cos_f)
 
-                # (a) Main exploiter antithetic pairs around theta
-                eps_main = torch.randn(n_main_pairs, graph_spec.total_params)
+                # (a) Main exploiter antithetic pairs around theta (optionally Critic-Guided ES)
+                if args.guided_es:
+                    eps_main, _ = guided_subspace.sample_perturbations(
+                        num_pairs=n_main_pairs,
+                        param_dim=graph_spec.total_params,
+                        ema_oos_r=ema_oos_r,
+                        gate_r=args.gt_gate_r,
+                        max_subspace_frac=args.guided_es_frac,
+                    )
+                else:
+                    eps_main = torch.randn(n_main_pairs, graph_spec.total_params)
                 pos = theta.unsqueeze(0) + cur_sigma * eps_main
                 neg = theta.unsqueeze(0) - cur_sigma * eps_main
                 parts.append(pos)
@@ -1194,6 +1211,15 @@ def train(argv=None):
                         member_opt.step()
                         c_losses.append(metrics["total_loss"])
                 critic_loss_avg = sum(c_losses) / max(1, len(c_losses))
+
+            if args.guided_es and do_critic_train and len(replay_buffer) >= min(args.critic_batch_size, 8):
+                critic.eval()
+                theta_req = theta.detach().to(device).unsqueeze(0).requires_grad_(True)
+                pm_g, ps_g = critic.forward_mean_std(theta_req)
+                obj_g = (pm_g - 0.25 * args.lcb_beta * ps_g).sum()
+                grad_theta = torch.autograd.grad(obj_g, theta_req)[0].squeeze(0)
+                guided_subspace.add_gradient(grad_theta)
+                critic.train()
 
             # 6. Update persistent policy theta (+ optional QD explorer anchor & diversity archive).
             gt_leaped = False
