@@ -553,19 +553,22 @@ def compute_switched_return_targets(
     mode: str = "blend",
     gamma: float = 0.99,
     uncertainty_tau: float = 0.5,
+    switch_lambda: float = 1.0,
+    cached_pool_readouts: Sequence[torch.Tensor] | None = None,
     oracle_v_fn=None,
 ) -> tuple[torch.Tensor, torch.Tensor, list[tuple[int, int, int]]]:
     """Compute exact return targets for a mid-episode switched trajectory.
 
     Supports all 4 modes via the exact unified backward recursion at every switch boundary tau_j:
-        acc <- v_before[j] + w_j * (acc - v_after[j])
+        acc <- v_before[j] + (switch_lambda * w_j) * (acc - v_after[j])
     where:
         - mode == "none":      suffix-only MC (mc_mask=1 only after the last switch; 0 before)
         - mode == "trunc":     Method A (w_j = 0): exact truncated n-step bootstrap
         - mode == "telescope": Method B (w_j = 1): exact multi-switch telescoping value-difference correction
                                (cancels shared state-level critic bias b(s_tau)!)
         - mode == "blend":     Method C (w_j = exp(-sigma_after_norm[j] / uncertainty_tau)):
-                               epistemic-uncertainty-gated interpolation between B (low uncertainty) and A (high uncertainty).
+                               epistemic-uncertainty-gated interpolation between B (low uncertainty) and A (high uncertainty),
+                               optionally damped by switch_lambda in [0, 1] to bound variance across 20-40+ switches.
 
     Args:
         obs: [T, D_obs] raw observations.
@@ -574,11 +577,14 @@ def compute_switched_return_targets(
         step_policy_idx: [T] integer policy index active at each step t.
         pool_params: [P, D_param] candidate pool parameters indexed by step_policy_idx.
         critic: StrategyCriticEnsemble with state critic enabled (ignored if oracle_v_fn is provided).
+        switch_lambda: optional TD(lambda)-style damping across switch boundaries (1.0 = undamped; e.g. 0.85 for 20+ switches).
+        cached_pool_readouts: optional precomputed critic.encode_policy_readouts(pool_params) to skip redundant GNN passes.
         oracle_v_fn: optional callable (obs_raw [K, D], policy_indices [K]) -> (v_raw [K], sigma_norm [K]) for exact tests.
     Returns:
         (targets [T] float32, mc_mask [T] float32, segments list of (start, end, policy_idx))
     """
     assert mode in ("none", "trunc", "telescope", "blend"), f"Unknown switch bootstrap mode: {mode}"
+    lam = float(np.clip(switch_lambda, 0.0, 1.0))
     n_t = int(reward.shape[0])
     pids = step_policy_idx.reshape(n_t).long().cpu()
     rews = reward.reshape(n_t).float().cpu()
@@ -633,10 +639,25 @@ def compute_switched_return_targets(
         critic.eval()
         try:
             sw_obs_norm = normalize_obs_tensor(sw_obs_raw, obs_mean, obs_std)  # [M, D_obs]
-            # Evaluate both before and after policies in a single vectorized [2*M, 1, D_obs] call!
-            p_both = torch.cat([pool_params[before_pids], pool_params[after_pids]], dim=0).to(device)  # [2M, P]
+            idx_both = torch.cat([before_pids, after_pids], dim=0)  # [2M]
+            p_both = pool_params[idx_both].to(device)  # [2M, P]
             o_both = torch.cat([sw_obs_norm, sw_obs_norm], dim=0).unsqueeze(1)  # [2M, 1, D_obs]
-            v_norm, std_norm, _ = critic.forward_state_v_lcb(p_both, o_both, lcb_beta=0.0, target=True)
+            if cached_pool_readouts is not None:
+                idx_dev = idx_both.to(device)
+                ro_both = [ro[idx_dev] for ro in cached_pool_readouts]
+            else:
+                # Deduplicate policy GNN encoding across repeated policies in high-frequency switched trajectories
+                uniq_pids, inv_idx = torch.unique(idx_both, return_inverse=True)
+                uniq_ro = critic.encode_policy_readouts(pool_params[uniq_pids].to(device))
+                inv_dev = inv_idx.to(device)
+                ro_both = [ro[inv_dev] for ro in uniq_ro]
+            v_norm, std_norm, _ = critic.forward_state_v_lcb_from_readout(
+                readouts=ro_both,
+                flat_params=p_both,
+                norm_obs=o_both,
+                lcb_beta=0.0,
+                target=True,
+            )
             v_raw_both = critic.denormalize_return(v_norm.squeeze(1)).cpu().float()
             std_norm_both = std_norm.squeeze(1).cpu().float()
             v_before = v_raw_both[:m_sw]
@@ -645,15 +666,15 @@ def compute_switched_return_targets(
         finally:
             critic.train(was_training)
 
-    # Map switch step -> (v_before, v_after, blend weight w_j)
+    # Map switch step -> (v_before, v_after, effective blend weight lam * w_j)
     sw_map: dict[int, tuple[float, float, float]] = {}
     for j, tau in enumerate(switch_steps):
         if mode == "trunc":
             w_j = 0.0
         elif mode == "telescope":
-            w_j = 1.0
+            w_j = lam
         else:
-            w_j = math.exp(-float(sigma_after_norm[j].item()) / max(uncertainty_tau, 1e-4))
+            w_j = lam * math.exp(-float(sigma_after_norm[j].item()) / max(uncertainty_tau, 1e-4))
         sw_map[tau] = (float(v_before[j].item()), float(v_after[j].item()), w_j)
 
     # Exact unified O(T) backward recursion!
@@ -679,9 +700,21 @@ def ingest_switched_trajectories(
     device: torch.device,
     bootstrap_mode: str = "blend",
     gamma: float = 0.99,
+    switch_lambda: float = 1.0,
 ) -> int:
     """Reconstruct switched return targets and ingest each policy-pure segment into SequenceTrajectoryBuffer."""
     total_added = 0
+    # Pre-encode the entire pool ONCE for the whole batch of switched trajectories (huge speedup for 20-40 switches/ep!)
+    cached_pool_ro = None
+    if critic is not None and critic.has_state_critic and bootstrap_mode != "none" and len(switched_trajs) > 0:
+        was_training = critic.training
+        critic.eval()
+        try:
+            with torch.no_grad():
+                cached_pool_ro = critic.encode_policy_readouts(pool_params.to(device))
+        finally:
+            critic.train(was_training)
+
     for tr in switched_trajs:
         if not tr or "obs" not in tr or "step_policy_idx" not in tr:
             continue
@@ -707,6 +740,8 @@ def ingest_switched_trajectories(
             device=device,
             mode=bootstrap_mode,
             gamma=gamma,
+            switch_lambda=switch_lambda,
+            cached_pool_readouts=cached_pool_ro,
         )
         seg_dicts = []
         for s_start, s_end, pid in segments:

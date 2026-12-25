@@ -66,8 +66,26 @@ def normalize_action_tensor(
     return a.clamp(-1.0, 1.0)
 
 
+def _maybe_compress_fp16(t: torch.Tensor, enabled: bool) -> torch.Tensor:
+    if (not enabled) or t.numel() == 0:
+        return t.float()
+    t32 = t.float()
+    if torch.isfinite(t32).all() and float(t32.abs().max().item()) < 5.0e4:
+        return t32.to(torch.float16)
+    return t32
+
+
 class SequenceTrajectoryBuffer:
-    """Ring buffer storing contiguous trajectory windows paired with exact full-episode RTG and generating policy weights."""
+    """Off-policy trajectory buffer pairing contiguous trajectory windows with discounted RTGs and policy weights.
+
+    Supports two retention policies:
+      - 'fifo': simple ring buffer up to max_episodes.
+      - 'stratified' (default): two-zone off-policy retention splitting capacity into:
+            * Recent FIFO window (~40%): recent un-switched full episodes (25%) + recent switched segments (15%).
+            * Return-stratified off-policy archive (~60%): historical un-switched full episodes (35%) +
+              historical switched segments (25%), each balanced across 4 return quartiles so short switched
+              segments never crowd out full episodes and early/diverse/elite off-policy policies stay retained.
+    """
 
     def __init__(
         self,
@@ -76,25 +94,95 @@ class SequenceTrajectoryBuffer:
         action_type: str,
         param_dim: int,
         max_episodes: int = 400,
+        buffer_mode: str = "stratified",
+        recent_frac: float = 0.40,
+        compress_fp16: bool = True,
     ):
+        assert buffer_mode in ("fifo", "stratified"), f"Unknown buffer_mode: {buffer_mode}"
         self.obs_dim = int(obs_dim)
         self.action_dim = int(action_dim)
         self.action_type = str(action_type)
         self.param_dim = int(param_dim)
-        self.max_episodes = int(max_episodes)
-        self.episodes: list[dict[str, torch.Tensor]] = []
+        self.max_episodes = max(4, int(max_episodes))
+        self.buffer_mode = str(buffer_mode)
+        self.recent_frac = float(np.clip(recent_frac, 0.1, 0.9))
+        self.compress_fp16 = bool(compress_fp16)
+
+        # Zone capacities (used in 'stratified' mode)
+        recent_cap = max(2, int(round(self.max_episodes * self.recent_frac)))
+        archive_cap = max(2, self.max_episodes - recent_cap)
+        self._cap_recent_full = max(1, int(round(recent_cap * 0.625)))
+        self._cap_recent_sw = max(1, recent_cap - self._cap_recent_full)
+        self._cap_archive_full = max(1, int(round(archive_cap * 0.583)))
+        self._cap_archive_sw = max(1, archive_cap - self._cap_archive_full)
+
+        # Backing lists
+        self._fifo: list[dict[str, torch.Tensor]] = []
+        self._recent_full: list[dict[str, torch.Tensor]] = []
+        self._recent_sw: list[dict[str, torch.Tensor]] = []
+        self._archive_full: list[dict[str, torch.Tensor]] = []
+        self._archive_sw: list[dict[str, torch.Tensor]] = []
         self.ptr = 0
+        self._ptr_recent_full = 0
+        self._ptr_recent_sw = 0
         self.total_transitions = 0
+        self._dirty = True
+        self._episodes_cache: list[dict[str, torch.Tensor]] = []
+
+    @property
+    def episodes(self) -> list[dict[str, torch.Tensor]]:
+        if self._dirty:
+            if self.buffer_mode == "fifo":
+                self._episodes_cache = list(self._fifo)
+            else:
+                self._episodes_cache = (
+                    self._recent_full + self._archive_full + self._recent_sw + self._archive_sw
+                )
+            self._dirty = False
+        return self._episodes_cache
 
     def __len__(self) -> int:
         return len(self.episodes)
+
+    def _insert_stratified_archive(
+        self,
+        archive: list[dict[str, torch.Tensor]],
+        cap: int,
+        entry: dict[str, torch.Tensor],
+    ) -> None:
+        """Insert an evicted recent episode into a 4-quartile return-stratified off-policy archive."""
+        n_new = int(entry["obs"].shape[0])
+        if len(archive) < cap:
+            archive.append(entry)
+            self.total_transitions += n_new
+            return
+        # Bucket existing archive entries into 4 return quartiles by init_rtg and evict from the fullest bucket
+        rets = np.array([float(ep["init_rtg"].item()) for ep in archive], dtype=np.float64)
+        q25, q50, q75 = np.quantile(rets, [0.25, 0.50, 0.75])
+        buckets: list[list[int]] = [[], [], [], []]
+        for idx, r in enumerate(rets):
+            if r <= q25:
+                buckets[0].append(idx)
+            elif r <= q50:
+                buckets[1].append(idx)
+            elif r <= q75:
+                buckets[2].append(idx)
+            else:
+                buckets[3].append(idx)
+        # Prefer replacing from the bucket with the largest population (breaks ties toward middle buckets to preserve extremes)
+        best_b = max(range(4), key=lambda b: (len(buckets[b]), 1 if b in (1, 2) else 0))
+        victims = buckets[best_b] if buckets[best_b] else list(range(len(archive)))
+        vic_idx = victims[int(torch.randint(0, len(victims), (1,)).item())]
+        self.total_transitions -= int(archive[vic_idx]["obs"].shape[0])
+        archive[vic_idx] = entry
+        self.total_transitions += n_new
 
     def add_trajectories(
         self,
         trajectories: Sequence[dict],
         candidate_params: torch.Tensor,
     ) -> int:
-        """Ingest contiguous trajectory dicts tagged with policy_idx into the ring buffer."""
+        """Ingest contiguous trajectory dicts tagged with policy_idx into the off-policy buffer."""
         added = 0
         for traj in trajectories:
             if not traj or "obs" not in traj:
@@ -119,10 +207,21 @@ class SequenceTrajectoryBuffer:
                 if "init_rtg" in traj
                 else rtg_t[0].clone()
             )
+            obs_store = _maybe_compress_fp16(o.cpu(), self.compress_fp16)
+            nobs_store = _maybe_compress_fp16(
+                torch.as_tensor(traj["next_obs"], dtype=torch.float32).reshape(n, self.obs_dim).cpu(),
+                self.compress_fp16,
+            )
+            act_store = (
+                _maybe_compress_fp16(act_t, self.compress_fp16)
+                if self.action_type == "continuous"
+                else act_t
+            )
+            is_sw = int(traj.get("is_switched_seg", 0))
             entry = {
-                "obs": o.cpu().clone(),
-                "next_obs": torch.as_tensor(traj["next_obs"], dtype=torch.float32).reshape(n, self.obs_dim).cpu().clone(),
-                "action": act_t,
+                "obs": obs_store,
+                "next_obs": nobs_store,
+                "action": act_store,
                 "reward": torch.as_tensor(traj["reward"], dtype=torch.float32).reshape(n).cpu().clone(),
                 "terminated": torch.as_tensor(traj["terminated"], dtype=torch.float32).reshape(n).cpu().clone(),
                 "rtg": rtg_t,
@@ -134,38 +233,114 @@ class SequenceTrajectoryBuffer:
                 "init_obs": torch.as_tensor(traj.get("init_obs", o[0]), dtype=torch.float32).reshape(self.obs_dim).cpu().clone(),
                 "init_action": init_act,
                 "init_rtg": init_rtg,
-                "is_switched_seg": torch.tensor(int(traj.get("is_switched_seg", 0)), dtype=torch.int64),
+                "is_switched_seg": torch.tensor(is_sw, dtype=torch.int64),
                 "params": candidate_params[p_idx].detach().cpu().float().clone(),
             }
-            if len(self.episodes) < self.max_episodes:
-                self.episodes.append(entry)
-                self.total_transitions += n
+            if self.buffer_mode == "fifo":
+                if len(self._fifo) < self.max_episodes:
+                    self._fifo.append(entry)
+                    self.total_transitions += n
+                else:
+                    self.total_transitions -= int(self._fifo[self.ptr]["obs"].shape[0])
+                    self._fifo[self.ptr] = entry
+                    self.total_transitions += n
+                    self.ptr = (self.ptr + 1) % self.max_episodes
             else:
-                self.total_transitions -= int(self.episodes[self.ptr]["obs"].shape[0])
-                self.episodes[self.ptr] = entry
-                self.total_transitions += n
-                self.ptr = (self.ptr + 1) % self.max_episodes
+                if is_sw == 0:
+                    if len(self._recent_full) < self._cap_recent_full:
+                        self._recent_full.append(entry)
+                        self.total_transitions += n
+                    else:
+                        evicted = self._recent_full[self._ptr_recent_full]
+                        self.total_transitions -= int(evicted["obs"].shape[0])
+                        self._recent_full[self._ptr_recent_full] = entry
+                        self.total_transitions += n
+                        self._ptr_recent_full = (self._ptr_recent_full + 1) % self._cap_recent_full
+                        self._insert_stratified_archive(self._archive_full, self._cap_archive_full, evicted)
+                else:
+                    if len(self._recent_sw) < self._cap_recent_sw:
+                        self._recent_sw.append(entry)
+                        self.total_transitions += n
+                    else:
+                        evicted = self._recent_sw[self._ptr_recent_sw]
+                        self.total_transitions -= int(evicted["obs"].shape[0])
+                        self._recent_sw[self._ptr_recent_sw] = entry
+                        self.total_transitions += n
+                        self._ptr_recent_sw = (self._ptr_recent_sw + 1) % self._cap_recent_sw
+                        self._insert_stratified_archive(self._archive_sw, self._cap_archive_sw, evicted)
+            self._dirty = True
             added += n
         return added
 
+    def sample_episode_indices(self, batch_size: int) -> list[int]:
+        """Sample episode indices into `self.episodes` balancing recent vs. off-policy archive & full vs. switched."""
+        eps = self.episodes
+        n_eps = len(eps)
+        if n_eps == 0 or batch_size <= 0:
+            return []
+        if self.buffer_mode == "fifo":
+            return torch.randint(0, n_eps, (batch_size,)).tolist()
+
+        # Slices into self.episodes = _recent_full + _archive_full + _recent_sw + _archive_sw
+        n_rf = len(self._recent_full)
+        n_af = len(self._archive_full)
+        n_rs = len(self._recent_sw)
+        n_as = len(self._archive_sw)
+        off_rf = 0
+        off_af = n_rf
+        off_rs = off_af + n_af
+        off_as = off_rs + n_rs
+
+        # Target balanced mixture: 30% recent_full, 30% archive_full, 20% recent_sw, 20% archive_sw
+        zones = [
+            (off_rf, n_rf, 0.30),
+            (off_af, n_af, 0.30),
+            (off_rs, n_rs, 0.20),
+            (off_as, n_as, 0.20),
+        ]
+        active = [(off, cnt, w) for off, cnt, w in zones if cnt > 0]
+        if not active:
+            return torch.randint(0, n_eps, (batch_size,)).tolist()
+        w_sum = sum(w for _, _, w in active)
+        probs = torch.tensor([w / w_sum for _, _, w in active], dtype=torch.float32)
+        zone_picks = torch.multinomial(probs, num_samples=batch_size, replacement=True).tolist()
+        out = []
+        for zp in zone_picks:
+            off, cnt, _ = active[zp]
+            out.append(off + int(torch.randint(0, cnt, (1,)).item()))
+        return out
+
     def sample_init_obs(self, batch_size: int, device: torch.device) -> torch.Tensor:
         """Sample true episode initial states s_0 ~ rho_0 [batch_size, obs_dim] (preferring un-switched episodes)."""
-        n_eps = len(self.episodes)
+        eps = self.episodes
+        n_eps = len(eps)
         if n_eps == 0:
             return torch.zeros((0, self.obs_dim), dtype=torch.float32, device=device)
-        unswitched = [i for i, ep in enumerate(self.episodes) if int(ep.get("is_switched_seg", 0)) == 0]
+        if self.buffer_mode == "stratified":
+            n_full = len(self._recent_full) + len(self._archive_full)
+            if n_full > 0:
+                picks = torch.randint(0, n_full, (batch_size,)).tolist()
+                return torch.stack([eps[i]["init_obs"].float() for i in picks], dim=0).to(device)
+        unswitched = [i for i, ep in enumerate(eps) if int(ep.get("is_switched_seg", 0)) == 0]
         src = unswitched if unswitched else list(range(n_eps))
         picks = [src[int(torch.randint(0, len(src), (1,)).item())] for _ in range(batch_size)]
-        return torch.stack([self.episodes[i]["init_obs"] for i in picks], dim=0).to(device)
+        return torch.stack([eps[i]["init_obs"].float() for i in picks], dim=0).to(device)
 
     def sample_rtgs(self, max_samples: int = 2048) -> torch.Tensor:
         """Collect discounted RTG samples across buffer episodes to fit the single consistent state-Q normalizer."""
-        n_eps = len(self.episodes)
+        eps = self.episodes
+        n_eps = len(eps)
         if n_eps == 0:
             return torch.zeros((1,), dtype=torch.float32)
-        per_ep = max(4, max_samples // n_eps)
+        # Subsample episodes evenly if buffer is large so fitting stays O(1) fast
+        if n_eps > 256:
+            ep_idx = torch.linspace(0, n_eps - 1, steps=256).long().tolist()
+            src_eps = [eps[i] for i in ep_idx]
+        else:
+            src_eps = eps
+        per_ep = max(4, max_samples // max(1, len(src_eps)))
         chunks = []
-        for ep in self.episodes:
+        for ep in src_eps:
             rtg = ep["rtg"]
             ep_mask = ep.get("mc_mask")
             if ep_mask is not None:
@@ -185,7 +360,8 @@ class SequenceTrajectoryBuffer:
 
     def sample_states(self, batch_size: int, device: torch.device, init_frac: float = 0.25) -> torch.Tensor:
         """Sample a mix of episode-initial states and visited trajectory states [batch_size, obs_dim]."""
-        n_eps = len(self.episodes)
+        eps = self.episodes
+        n_eps = len(eps)
         if n_eps == 0:
             return torch.zeros((0, self.obs_dim), dtype=torch.float32, device=device)
         n_init = int(round(batch_size * init_frac))
@@ -194,12 +370,12 @@ class SequenceTrajectoryBuffer:
         if n_init > 0:
             out.append(self.sample_init_obs(n_init, device=torch.device("cpu")))
         if n_buf > 0:
-            ep_ids = torch.randint(0, n_eps, (n_buf,)).tolist()
+            ep_ids = self.sample_episode_indices(n_buf)
             picks = []
             for i in ep_ids:
-                ep = self.episodes[i]
+                ep = eps[i]
                 t = int(torch.randint(0, ep["obs"].shape[0], (1,)).item())
-                picks.append(ep["obs"][t])
+                picks.append(ep["obs"][t].float())
             out.append(torch.stack(picks, dim=0))
         return torch.cat(out, dim=0).to(device)
 
@@ -215,9 +391,10 @@ class SequenceTrajectoryBuffer:
         device: torch.device,
     ) -> dict[str, torch.Tensor]:
         """Sample B policies with initial-state (s0, a0, G0) + M interior MC transitions + M_td cross-policy TD transitions."""
-        n_eps = len(self.episodes)
+        eps = self.episodes
+        n_eps = len(eps)
         b_size = min(num_policies, n_eps)
-        ep_ids = torch.randint(0, n_eps, (b_size,)).tolist()
+        ep_ids = self.sample_episode_indices(b_size)
 
         params_list = []
         init_obs_l, init_act_l, init_rtg_l = [], [], []
@@ -225,30 +402,30 @@ class SequenceTrajectoryBuffer:
         td_obs_l, td_act_l, td_rew_l, td_nobs_l, td_term_l = [], [], [], [], []
 
         for eid in ep_ids:
-            ep = self.episodes[eid]
+            ep = eps[eid]
             params_list.append(ep["params"])
-            init_obs_l.append(ep["init_obs"])
-            init_act_l.append(ep.get("init_action", ep["action"][0]))
-            init_rtg_l.append(ep.get("init_rtg", ep["rtg"][0]))
+            init_obs_l.append(ep["init_obs"].float())
+            init_act_l.append(ep.get("init_action", ep["action"][0]).float())
+            init_rtg_l.append(ep.get("init_rtg", ep["rtg"][0]).float())
             n_t = ep["obs"].shape[0]
             mc_idx = torch.randint(0, n_t, (mc_states_per_pol,))
-            mc_obs_l.append(ep["obs"][mc_idx])
-            mc_act_l.append(ep["action"][mc_idx])
-            mc_rtg_l.append(ep["rtg"][mc_idx])
+            mc_obs_l.append(ep["obs"][mc_idx].float())
+            mc_act_l.append(ep["action"][mc_idx].float())
+            mc_rtg_l.append(ep["rtg"][mc_idx].float())
             ep_mask = ep.get("mc_mask")
-            mc_mask_l.append(ep_mask[mc_idx] if ep_mask is not None else torch.ones(mc_states_per_pol, dtype=torch.float32))
+            mc_mask_l.append(ep_mask[mc_idx].float() if ep_mask is not None else torch.ones(mc_states_per_pol, dtype=torch.float32))
 
-            # Cross-policy off-policy TD transitions sampled from arbitrary episodes in buffer
-            src_eids = torch.randint(0, n_eps, (td_states_per_pol,)).tolist()
+            # Cross-policy off-policy TD transitions sampled across both recent & archived episodes
+            src_eids = self.sample_episode_indices(td_states_per_pol)
             o_b, a_b, r_b, no_b, t_b = [], [], [], [], []
             for sid in src_eids:
-                sep = self.episodes[sid]
+                sep = eps[sid]
                 st = int(torch.randint(0, sep["obs"].shape[0], (1,)).item())
-                o_b.append(sep["obs"][st])
-                a_b.append(sep["action"][st])
-                r_b.append(sep["reward"][st])
-                no_b.append(sep["next_obs"][st])
-                t_b.append(sep["terminated"][st])
+                o_b.append(sep["obs"][st].float())
+                a_b.append(sep["action"][st].float())
+                r_b.append(sep["reward"][st].float())
+                no_b.append(sep["next_obs"][st].float())
+                t_b.append(sep["terminated"][st].float())
             td_obs_l.append(torch.stack(o_b, dim=0))
             td_act_l.append(torch.stack(a_b, dim=0))
             td_rew_l.append(torch.stack(r_b, dim=0))
@@ -298,26 +475,27 @@ class SequenceTrajectoryBuffer:
         device: torch.device,
     ) -> dict[str, torch.Tensor] | None:
         """Sample B contiguous length-L sequences [B, L, ...] for Dreamer RSSM training or posterior warm-start."""
-        valid = [i for i, ep in enumerate(self.episodes) if ep["obs"].shape[0] >= seq_len]
+        eps = self.episodes
+        valid = [i for i, ep in enumerate(eps) if ep["obs"].shape[0] >= seq_len]
         if not valid:
             # Fallback to shortest available length >= 2
-            valid = [i for i, ep in enumerate(self.episodes) if ep["obs"].shape[0] >= 2]
+            valid = [i for i, ep in enumerate(eps) if ep["obs"].shape[0] >= 2]
             if not valid:
                 return None
-            seq_len = min(seq_len, min(int(self.episodes[i]["obs"].shape[0]) for i in valid))
+            seq_len = min(seq_len, min(int(eps[i]["obs"].shape[0]) for i in valid))
 
         picks = [valid[int(torch.randint(0, len(valid), (1,)).item())] for _ in range(batch_size)]
         o_l, no_l, a_l, r_l, d_l = [], [], [], [], []
         for eid in picks:
-            ep = self.episodes[eid]
+            ep = eps[eid]
             n_t = int(ep["obs"].shape[0])
             start = int(torch.randint(0, n_t - seq_len + 1, (1,)).item())
             end = start + seq_len
-            o_l.append(ep["obs"][start:end])
-            no_l.append(ep["next_obs"][start:end])
-            a_l.append(ep["action"][start:end])
-            r_l.append(ep["reward"][start:end])
-            d_l.append(ep["terminated"][start:end])
+            o_l.append(ep["obs"][start:end].float())
+            no_l.append(ep["next_obs"][start:end].float())
+            a_l.append(ep["action"][start:end].float())
+            r_l.append(ep["reward"][start:end].float())
+            d_l.append(ep["terminated"][start:end].float())
 
         return {
             "obs": normalize_obs_tensor(torch.stack(o_l, dim=0).to(device), obs_mean, obs_std),
@@ -328,19 +506,59 @@ class SequenceTrajectoryBuffer:
         }
 
     def state_dict(self) -> dict:
+        def _clone_list(lst: list[dict[str, torch.Tensor]]) -> list[dict[str, torch.Tensor]]:
+            return [{k: v.clone() for k, v in ep.items()} for ep in lst]
+
         return {
-            "episodes": [
-                {k: v.clone() for k, v in ep.items()}
-                for ep in self.episodes
-            ],
+            "buffer_mode": self.buffer_mode,
+            "fifo": _clone_list(self._fifo),
+            "recent_full": _clone_list(self._recent_full),
+            "recent_sw": _clone_list(self._recent_sw),
+            "archive_full": _clone_list(self._archive_full),
+            "archive_sw": _clone_list(self._archive_sw),
             "ptr": self.ptr,
+            "ptr_recent_full": self._ptr_recent_full,
+            "ptr_recent_sw": self._ptr_recent_sw,
             "total_transitions": self.total_transitions,
         }
 
     def load_state_dict(self, state: dict) -> None:
-        eps = state.get("episodes", [])
-        self.episodes = [{k: v.detach().cpu().clone() for k, v in ep.items()} for ep in eps[: self.max_episodes]]
-        self.ptr = int(state.get("ptr", len(self.episodes))) % max(1, self.max_episodes)
+        def _load_list(lst: list[dict], cap: int) -> list[dict[str, torch.Tensor]]:
+            return [{k: v.detach().cpu().clone() for k, v in ep.items()} for ep in lst[:cap]]
+
+        if "recent_full" in state or "fifo" in state:
+            self.buffer_mode = str(state.get("buffer_mode", self.buffer_mode))
+            self._fifo = _load_list(state.get("fifo", []), self.max_episodes)
+            self._recent_full = _load_list(state.get("recent_full", []), self._cap_recent_full)
+            self._recent_sw = _load_list(state.get("recent_sw", []), self._cap_recent_sw)
+            self._archive_full = _load_list(state.get("archive_full", []), self._cap_archive_full)
+            self._archive_sw = _load_list(state.get("archive_sw", []), self._cap_archive_sw)
+            self.ptr = int(state.get("ptr", len(self._fifo))) % max(1, self.max_episodes)
+            self._ptr_recent_full = int(state.get("ptr_recent_full", len(self._recent_full))) % max(1, self._cap_recent_full)
+            self._ptr_recent_sw = int(state.get("ptr_recent_sw", len(self._recent_sw))) % max(1, self._cap_recent_sw)
+        else:
+            # Backward compatibility with legacy checkpoints storing flat "episodes"
+            eps = state.get("episodes", [])
+            if self.buffer_mode == "fifo":
+                self._fifo = _load_list(eps, self.max_episodes)
+                self.ptr = int(state.get("ptr", len(self._fifo))) % max(1, self.max_episodes)
+            else:
+                self._recent_full, self._recent_sw, self._archive_full, self._archive_sw = [], [], [], []
+                for ep in eps[: self.max_episodes]:
+                    ep_c = {k: v.detach().cpu().clone() for k, v in ep.items()}
+                    if int(ep_c.get("is_switched_seg", 0)) == 0:
+                        if len(self._recent_full) < self._cap_recent_full:
+                            self._recent_full.append(ep_c)
+                        elif len(self._archive_full) < self._cap_archive_full:
+                            self._archive_full.append(ep_c)
+                    else:
+                        if len(self._recent_sw) < self._cap_recent_sw:
+                            self._recent_sw.append(ep_c)
+                        elif len(self._archive_sw) < self._cap_archive_sw:
+                            self._archive_sw.append(ep_c)
+                self._ptr_recent_full = len(self._recent_full) % max(1, self._cap_recent_full)
+                self._ptr_recent_sw = len(self._recent_sw) % max(1, self._cap_recent_sw)
+        self._dirty = True
         self.total_transitions = int(sum(int(ep["obs"].shape[0]) for ep in self.episodes))
 
 
@@ -859,10 +1077,11 @@ def train_unified_state_critic_steps(
 
     # Phase 2: High-UTD state-head refinement over cached policy readouts
     if head_updates > 0 and len(state_head_optimizers) == len(critic.critics):
-        n_eps = len(buffer.episodes)
+        eps_all = buffer.episodes
+        n_eps = len(eps_all)
         cache_n = min(n_eps, 64)
-        cache_eids = torch.randint(0, n_eps, (cache_n,)).tolist()
-        cache_params = torch.stack([buffer.episodes[i]["params"] for i in cache_eids], dim=0).to(device)
+        cache_eids = buffer.sample_episode_indices(cache_n)
+        cache_params = torch.stack([eps_all[i]["params"] for i in cache_eids], dim=0).to(device)
         with torch.no_grad():
             cached_readouts = [member.encode_policy(cache_params).detach() for member in critic.critics]
 
@@ -876,28 +1095,28 @@ def train_unified_state_critic_steps(
             mc_obs_l, mc_act_l, mc_rtg_l, mc_mask_l = [], [], [], []
             td_obs_l, td_act_l, td_rew_l, td_nobs_l, td_term_l = [], [], [], [], []
             for eid in sub_eids:
-                ep = buffer.episodes[eid]
-                init_obs_l.append(ep["init_obs"])
-                init_act_l.append(ep.get("init_action", ep["action"][0]))
-                init_rtg_l.append(ep.get("init_rtg", ep["rtg"][0]))
+                ep = eps_all[eid]
+                init_obs_l.append(ep["init_obs"].float())
+                init_act_l.append(ep.get("init_action", ep["action"][0]).float())
+                init_rtg_l.append(ep.get("init_rtg", ep["rtg"][0]).float())
                 n_t = ep["obs"].shape[0]
                 mi = torch.randint(0, n_t, (mc_states_per_pol,))
-                mc_obs_l.append(ep["obs"][mi])
-                mc_act_l.append(ep["action"][mi])
-                mc_rtg_l.append(ep["rtg"][mi])
+                mc_obs_l.append(ep["obs"][mi].float())
+                mc_act_l.append(ep["action"][mi].float())
+                mc_rtg_l.append(ep["rtg"][mi].float())
                 ep_mask = ep.get("mc_mask")
-                mc_mask_l.append(ep_mask[mi] if ep_mask is not None else torch.ones(mc_states_per_pol, dtype=torch.float32))
+                mc_mask_l.append(ep_mask[mi].float() if ep_mask is not None else torch.ones(mc_states_per_pol, dtype=torch.float32))
 
-                src_eids = torch.randint(0, n_eps, (td_states_per_pol,)).tolist()
+                src_eids = buffer.sample_episode_indices(td_states_per_pol)
                 o_b, a_b, r_b, no_b, t_b = [], [], [], [], []
                 for sid in src_eids:
-                    sep = buffer.episodes[sid]
+                    sep = eps_all[sid]
                     st = int(torch.randint(0, sep["obs"].shape[0], (1,)).item())
-                    o_b.append(sep["obs"][st])
-                    a_b.append(sep["action"][st])
-                    r_b.append(sep["reward"][st])
-                    no_b.append(sep["next_obs"][st])
-                    t_b.append(sep["terminated"][st])
+                    o_b.append(sep["obs"][st].float())
+                    a_b.append(sep["action"][st].float())
+                    r_b.append(sep["reward"][st].float())
+                    no_b.append(sep["next_obs"][st].float())
+                    t_b.append(sep["terminated"][st].float())
                 td_obs_l.append(torch.stack(o_b, dim=0))
                 td_act_l.append(torch.stack(a_b, dim=0))
                 td_rew_l.append(torch.stack(r_b, dim=0))

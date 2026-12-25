@@ -717,5 +717,185 @@ class MultiNicheEmitterPool:
             )
 
 
+def subset_mutation_alpha(p: float, sigma0: float) -> tuple[float, float]:
+    """Exact single-parameter VP-SDE mixing coefficients (keep_coeff, fresh_coeff) for subset fraction p in (0, 1].
+
+    Given target constant expected functional step size sigma0 in (0, 1), defines:
+        theta'_i = keep * theta_i + alpha * theta_target_i    for i in selected subset (fraction p)
+        theta'_i = theta_i                                    otherwise
+    where keep = sqrt(1 - alpha^2) preserves per-parameter variance identically for all p, and solving
+        p * 2 * (1 - sqrt(1 - alpha^2)) = 2 * (1 - sqrt(1 - sigma0^2))
+    gives u = min(1.0, (1 - sqrt(1 - sigma0^2)) / p), keep = 1 - u, alpha = sqrt(2u - u^2):
+      - p = 1.0 (full network):     alpha = sigma0 (small delta across all weights)
+      - p in (p_sat, 1.0) (chunks): alpha ~ sigma0 / sqrt(p), EXACT constant expected squared change
+      - p <= p_sat (tiny subset):   alpha = 1.0, keep = 0.0 (complete replacement of that small subset!)
+    """
+    s0 = float(np.clip(sigma0, 1e-4, 0.9999))
+    pf = float(np.clip(p, 1e-6, 1.0))
+    u = min(1.0, (1.0 - math.sqrt(max(0.0, 1.0 - s0 * s0))) / pf)
+    keep = max(0.0, 1.0 - u)
+    alpha = math.sqrt(max(0.0, 2.0 * u - u * u))
+    return keep, alpha
+
+
+def _sample_structured_subset_mask(
+    graph_spec,
+    target_frac: float,
+    mode: str,
+) -> torch.Tensor:
+    """Build a binary parameter mask [D] with approximate active fraction target_frac using PolicyGraphSpec topology.
+
+    Modes:
+      - 'neurons': select a random subset of hidden neurons (masking incoming rows, biases, and outgoing columns).
+      - 'layer_head': select a random layer or subset of output-actuator rows (preserving hidden features).
+      - 'weights': random sparse mask over individual parameters.
+    """
+    d_tot = int(graph_spec.total_params)
+    mask = torch.zeros(d_tot, dtype=torch.bool)
+    slices = list(getattr(graph_spec, "param_slices", []))
+    if (not slices) or target_frac >= 0.995:
+        mask.fill_(True)
+        return mask
+
+    if mode == "neurons" and len(slices) >= 2:
+        n_hidden_layers = len(slices) - 1
+        if float(torch.rand(1).item()) < 0.60:
+            hl_indices = [int(torch.randint(0, n_hidden_layers, (1,)).item())]
+            layer_param_frac = max(
+                1e-4,
+                float(
+                    (slices[hl_indices[0]].w_end - slices[hl_indices[0]].w_start)
+                    + (slices[hl_indices[0]].b_end - slices[hl_indices[0]].b_start)
+                    + (slices[hl_indices[0] + 1].w_end - slices[hl_indices[0] + 1].w_start)
+                )
+                / float(d_tot),
+            )
+            q_layer = min(1.0, target_frac / layer_param_frac)
+        else:
+            hl_indices = list(range(n_hidden_layers))
+            q_layer = min(1.0, target_frac * 0.65)
+
+        for hl in hl_indices:
+            sl_in = slices[hl]
+            sl_out = slices[hl + 1]
+            n_u = int(sl_in.out_dim)
+            k_u = max(1, min(n_u, int(round(q_layer * n_u))))
+            chosen = torch.randperm(n_u)[:k_u]
+            w_in_m = torch.zeros((sl_in.out_dim, sl_in.in_dim * sl_in.spatial_size), dtype=torch.bool)
+            w_in_m[chosen, :] = True
+            mask[sl_in.w_start : sl_in.w_end] |= w_in_m.reshape(-1)
+            b_m = torch.zeros(sl_in.out_dim, dtype=torch.bool)
+            b_m[chosen] = True
+            mask[sl_in.b_start : sl_in.b_end] |= b_m
+            w_out_m = torch.zeros((sl_out.out_dim, sl_out.in_dim, sl_out.spatial_size), dtype=torch.bool)
+            w_out_m[:, chosen, :] = True
+            mask[sl_out.w_start : sl_out.w_end] |= w_out_m.reshape(-1)
+        if mask.any():
+            return mask
+
+    if mode == "layer_head":
+        if float(torch.rand(1).item()) < 0.60:
+            sl = slices[-1]
+        else:
+            sl = slices[int(torch.randint(0, len(slices), (1,)).item())]
+        sl_frac = max(1e-4, float((sl.w_end - sl.w_start) + (sl.b_end - sl.b_start)) / float(d_tot))
+        q_rows = min(1.0, target_frac / sl_frac)
+        n_out = int(sl.out_dim)
+        k_out = max(1, min(n_out, int(round(q_rows * n_out))))
+        chosen = torch.randperm(n_out)[:k_out]
+        w_m = torch.zeros((sl.out_dim, sl.in_dim * sl.spatial_size), dtype=torch.bool)
+        w_m[chosen, :] = True
+        mask[sl.w_start : sl.w_end] |= w_m.reshape(-1)
+        b_m = torch.zeros(sl.out_dim, dtype=torch.bool)
+        b_m[chosen] = True
+        mask[sl.b_start : sl.b_end] |= b_m
+        if mask.any():
+            return mask
+
+    k_w = max(1, min(d_tot, int(round(target_frac * d_tot))))
+    if k_w >= d_tot:
+        mask.fill_(True)
+    else:
+        mask[torch.randperm(d_tot)[:k_w]] = True
+    return mask
+
+
+def generate_constant_energy_subset_mutations(
+    parents: torch.Tensor,
+    num_mutations: int,
+    graph_spec,
+    sigma0: float = 0.12,
+    param_scale: torch.Tensor | None = None,
+    fresh_targets: torch.Tensor | None = None,
+    p_min: float | None = None,
+    crossover_prob: float = 0.20,
+) -> torch.Tensor:
+    """Generate diverse multi-scale subset mutations governed by a SINGLE constant-energy parameter sigma0.
+
+    For each candidate:
+      1. Draws a random subset fraction p log-uniformly across [p_min, 1.0] (ranging from tiny surgical subsets
+         where alpha(p) = 1.0 complete replacement up to full-network small deltas where alpha(1) = sigma0).
+      2. Picks a structured mask granularity ('neurons' 45%, 'layer_head' 25%, 'weights' 30%).
+      3. Computes exact active fraction p_actual = mask.float().mean() and derives exact variance-preserving
+         mixing coefficients (keep, alpha) = subset_mutation_alpha(p_actual, sigma0).
+      4. Replaces the masked subset via theta'_m = keep * theta_m + alpha * target_m, where target is either
+         a scale-matched fresh random draw or (with crossover_prob when >=2 parents) another diverse parent actor.
+    """
+    if num_mutations <= 0:
+        return torch.zeros((0, int(graph_spec.total_params)), dtype=torch.float32)
+    parents_2d = parents.unsqueeze(0) if parents.ndim == 1 else parents
+    parents_cpu = parents_2d.detach().cpu().float()
+    n_parents, d_tot = int(parents_cpu.shape[0]), int(parents_cpu.shape[1])
+
+    s0 = float(np.clip(sigma0, 1e-3, 0.99))
+    p_sat = 1.0 - math.sqrt(max(0.0, 1.0 - s0 * s0))
+    lo_p = float(np.clip(p_min if p_min is not None else max(0.005, 0.5 * p_sat), 1.0 / max(1, d_tot), 0.5))
+    log_lo = math.log(lo_p)
+    slices = list(getattr(graph_spec, "param_slices", []))
+
+    out = []
+    for i in range(num_mutations):
+        base_idx = i % n_parents
+        base = parents_cpu[base_idx]
+
+        p_target = math.exp(log_lo + float(torch.rand(1).item()) * (0.0 - log_lo))
+        r_mode = float(torch.rand(1).item())
+        if r_mode < 0.45:
+            mode = "neurons"
+        elif r_mode < 0.70:
+            mode = "layer_head"
+        else:
+            mode = "weights"
+
+        mask = _sample_structured_subset_mask(graph_spec, target_frac=p_target, mode=mode)
+        p_actual = max(1.0 / float(d_tot), float(mask.float().mean().item()))
+        keep, alpha = subset_mutation_alpha(p_actual, s0)
+
+        use_xover = (n_parents >= 2) and (float(torch.rand(1).item()) < crossover_prob)
+        if use_xover:
+            other_choices = [j for j in range(n_parents) if j != base_idx]
+            target = parents_cpu[other_choices[int(torch.randint(0, len(other_choices), (1,)).item())]]
+        elif fresh_targets is not None and fresh_targets.shape[0] > 0:
+            target = fresh_targets[i % fresh_targets.shape[0]].detach().cpu().float()
+        else:
+            target = torch.randn(d_tot, dtype=torch.float32)
+            if slices:
+                for sl in slices:
+                    w_rms = float(base[sl.w_start : sl.w_end].pow(2).mean().sqrt().item())
+                    w_ref = float(param_scale[sl.w_start : sl.w_end].mean().item()) if param_scale is not None else (1.0 / math.sqrt(max(1, sl.in_dim)))
+                    target[sl.w_start : sl.w_end].mul_(max(w_rms, 0.5 * w_ref))
+                    b_rms = float(base[sl.b_start : sl.b_end].pow(2).mean().sqrt().item())
+                    b_ref = float(param_scale[sl.b_start : sl.b_end].mean().item()) if param_scale is not None else 0.1
+                    target[sl.b_start : sl.b_end].mul_(max(b_rms, 0.25 * b_ref))
+            elif param_scale is not None:
+                target = target * param_scale.detach().cpu().float()
+
+        child = base.clone()
+        child[mask] = keep * base[mask] + alpha * target[mask]
+        out.append(child)
+
+    return torch.stack(out, dim=0)
+
+
 
 

@@ -15,6 +15,7 @@ from policy_diversity import (
     MultiNicheEmitterPool,
     PolicyDiversityArchive,
     compute_action_signatures,
+    generate_constant_energy_subset_mutations,
     hypersphere_repulsion_loss,
     select_diverse_policies_functional,
 )
@@ -613,7 +614,8 @@ def parse_args(argv=None):
     parser.add_argument("--traj-critic-mode", type=str, default="none", choices=["none", "pavf", "rssm"], help="Unified trajectory mode: none, pavf (single state-conditioned Q_psi(s,a,theta) + node probes), or rssm (unified Q_psi + Dreamer-v3 RSSM live-bootstrapped imagination)")
     parser.add_argument("--gamma", type=float, default=0.99, help="Consistent discount factor used across unified state-conditioned critic, RTGs, GAE, RSSM, and switch bootstrapping")
     parser.add_argument("--use-node-probes", action="store_true", help="Attach differentiable trajectory probe activation moments to hidden graph nodes (auto-enabled for pavf/rssm)")
-    parser.add_argument("--traj-max-episodes", type=int, default=400, help="Ring buffer capacity in contiguous trajectory episodes")
+    parser.add_argument("--traj-max-episodes", type=int, default=400, help="Off-policy trajectory buffer capacity in contiguous episodes/segments")
+    parser.add_argument("--traj-buffer-mode", type=str, default="stratified", choices=["fifo", "stratified"], help="Trajectory buffer retention: stratified (recent FIFO + 4-quartile off-policy archive) or fifo")
     parser.add_argument("--traj-hidden-dim", type=int, default=128, help="Hidden width of unified state-action head and RSSM")
     parser.add_argument("--traj-joint-updates", type=int, default=6, help="Joint GT+state-Q gradient updates per iteration")
     parser.add_argument("--traj-head-updates", type=int, default=96, help="High-UTD cached-readout state-Q head updates per iteration")
@@ -629,12 +631,20 @@ def parse_args(argv=None):
     parser.add_argument("--rl-updates-per-iter", type=int, default=16, help="Off-policy SAC/TD3 actor update steps per iteration")
     parser.add_argument("--rl-no-param-grad", action="store_true", help="Ablation R20c: stop gradient through GT(theta) during actor updates (1-term vs exact 2-term PBVF gradient)")
     parser.add_argument("--rl-pure", action="store_true", help="Pure PeVFA-RL mode (R20a): disable ARS local pairs and rely on diverse RL actors + MAP-Elites + fresh policies")
+    parser.add_argument("--simple-pevf", action="store_true", help="Stripped-down clean off-policy PeVFA mode: removes legacy ES/ARS, QD/MAP-Elites, 12-probe ascent, hypersphere repulsion, and ascent ladders — keeping only single-head GT state critic + large stratified buffer + diverse PeVFA-RL actors + plain fresh/multi-switch probing")
+    parser.add_argument("--subset-mutation-sigma", type=float, default=0.15, help="Single constant-energy VP-SDE mutation parameter sigma0 governing random subset mutations across all subset sizes p in [p_min, 1.0]")
     parser.add_argument("--ppo-pbvf-weight", type=float, default=0.05, help="Auxiliary exact 2-term PBVF gradient weight inside PeVFA-PPO updates")
 
-    # R21: Macro-interval mid-episode policy switching + telescoping return bootstrap + single-policy GPI distillation
-    parser.add_argument("--switch-mode", type=str, default="none", choices=["none", "explore", "gpi"], help="Mid-episode policy switching mode: none, explore (Go-Explore / de-confounding), or gpi (critic-guided GPI switching)")
+    # R21: Mid-episode policy switching + telescoping return bootstrap + single-policy GPI distillation
+    parser.add_argument("--switch-mode", type=str, default="none", choices=["none", "explore", "gpi", "multi_probe"], help="Mid-episode policy switching mode: none, explore, gpi, or multi_probe (high-frequency random-timestep off-policy probing across a large policy pool)")
     parser.add_argument("--switch-episodes", type=int, default=6, help="Number of switched rollouts collected per post-warmup iteration (kept separate from un-switched eval)")
-    parser.add_argument("--switch-interval", type=int, default=48, help="Macro-step interval K between policy switches")
+    parser.add_argument("--switch-interval", type=int, default=48, help="Macro-step interval K between policy switches (used in gpi/explore)")
+    parser.add_argument("--switch-min-len", type=int, default=None, help="Min random segment length between policy switches (default 8 in multi_probe)")
+    parser.add_argument("--switch-max-len", type=int, default=None, help="Max random segment length between policy switches (default 32 in multi_probe)")
+    parser.add_argument("--switch-max-count", type=int, default=40, help="Max policy switches allowed per episode in multi_probe/random switching")
+    parser.add_argument("--switch-pool-size", type=int, default=48, help="Total policy pool size (carriers + off-policy probes) sampled during multi_probe switching")
+    parser.add_argument("--switch-probe-prob", type=float, default=0.65, help="Probability of switching to a fresh off-policy probe vs. a known carrier in multi_probe mode")
+    parser.add_argument("--switch-lambda", type=float, default=1.0, help="TD(lambda)-style damping across multi-switch boundaries (e.g. 0.85 for 20-40 switches/ep)")
     parser.add_argument("--switch-bootstrap", type=str, default="blend", choices=["none", "trunc", "telescope", "blend"], help="Switched trajectory return target method: none (suffix-only), trunc (Method A), telescope (Method B), or blend (Method C epistemic-gated)")
     parser.add_argument("--switch-distill", action="store_true", help="R21c: distill winning switched GPI trajectories into a single deployable candidate policy")
 
@@ -730,6 +740,20 @@ def _ars_step(
 
 def train(argv=None):
     args = parse_args(argv)
+    if args.simple_pevf:
+        # Stripped-down clean off-policy PeVFA preset: removes legacy ES/ARS, QD/MAP-Elites,
+        # 12-probe critic ascent, hypersphere repulsion, and multi-depth ascent ladders.
+        args.rl_pure = True
+        args.no_map_elites = True
+        args.no_qd_explorer = True
+        args.diverse_dual_pool = False
+        args.diversity_weight = 0.0
+        args.guided_es = False
+        args.ars_line_search = False
+        if args.rl_algo == "none":
+            args.rl_algo = "td3"
+        if args.traj_max_episodes == 400:
+            args.traj_max_episodes = 2400
     set_seed(args.seed)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -754,7 +778,7 @@ def train(argv=None):
         f"Device: {device} | Env: {args.env_id} (obs={env_info['obs_type']}:{obs_dim}, "
         f"{env_info['action_type']}({action_dim})) | det={deterministic} | solve>={solve_return:.1f} "
         f"| sigma={ars_sigma} lr={ars_lr} lw_scale={not args.no_layerwise_scale} shaping={args.ars_shaping} "
-        f"div_w={args.diversity_weight} qd={use_qd_explorer}({nov_str}) | Workers: {args.num_rollout_workers}",
+        f"div_w={args.diversity_weight} qd={use_qd_explorer}({nov_str}) simple_pevf={args.simple_pevf} | Workers: {args.num_rollout_workers}",
         flush=True,
     )
 
@@ -844,7 +868,8 @@ def train(argv=None):
         f"d_model={args.critic_d_model} d_edge={args.critic_d_edge} L={args.critic_num_layers} H={args.critic_num_heads} "
         f"update_edges={args.update_edges} transform={args.return_transform} "
         f"probes={use_node_probes} state_critic={args.traj_critic_mode} rl={args.rl_algo} "
-        f"switch={args.switch_mode}({args.switch_bootstrap}) trainable_params={critic_params_count}",
+        f"switch={args.switch_mode}({args.switch_bootstrap},lam={args.switch_lambda}) "
+        f"traj_buf={args.traj_buffer_mode}({args.traj_max_episodes}) trainable_params={critic_params_count}",
         flush=True,
     )
 
@@ -880,6 +905,7 @@ def train(argv=None):
             action_type=env_info["action_type"],
             param_dim=graph_spec.total_params,
             max_episodes=args.traj_max_episodes,
+            buffer_mode=args.traj_buffer_mode,
         )
         if args.traj_critic_mode == "rssm":
             rssm_wm = DreamerRSSM(
@@ -1327,8 +1353,9 @@ def train(argv=None):
                     cursor += 2 * n_exp_pairs
 
                 # (b) Confidence-gated direct Graph Transformer leaps + probe-only hypersphere-repelled probes
-                do_gt = (post_iter == 1) or (
-                    (post_iter % args.gt_leap_every == 0) and (ema_oos_r >= args.gt_gate_r)
+                do_gt = (not args.simple_pevf) and (
+                    (post_iter == 1)
+                    or ((post_iter % args.gt_leap_every == 0) and (ema_oos_r >= args.gt_gate_r))
                 )
                 if do_gt:
                     base_r = max(float(theta.norm().item()), 1.0)
@@ -1406,72 +1433,100 @@ def train(argv=None):
                     parts.append(selected_gt)
                     cursor += 6
 
-                # (c) Per-iteration diverse random policy batch across multi-depth critic ascent ladder [0, 4, 10, 20]
+                # (c) Per-iteration diverse fresh policy batch (plain random + carrier perturbations in --simple-pevf; multi-depth ascent ladder otherwise)
                 if n_global_fresh > 0:
-                    use_div_gf = (ref_obs.shape[0] > 0) and (world_model is None)
-                    gf_pool = make_random_policy_params(
-                        n_global_fresh * 3 if use_div_gf else n_global_fresh,
-                        policy_kwargs,
-                        gains=(0.8, 1.0, math.sqrt(2.0)),
-                        output_gains=(0.05, 0.1, 0.25),
-                        output_bias_stds=(0.0, 0.05, 0.25, 0.5),
-                        policy_cls=policy_cls,
-                    )
-                    if use_div_gf:
-                        gf_inits, _ = select_diverse_policies_functional(
-                            pool_params=gf_pool,
-                            num_select=n_global_fresh,
-                            ref_obs=ref_obs,
-                            policy_cls=policy_cls,
-                            policy_kwargs=policy_kwargs,
-                            action_type=env_info["action_type"],
-                            obs_mean=obs_mean,
-                            obs_std=obs_std,
-                        )
+                    if args.simple_pevf:
+                        n_rand_s = max(2, n_global_fresh // 2)
+                        n_pert_s = max(0, n_global_fresh - n_rand_s)
+                        s_parts = [
+                            make_random_policy_params(
+                                n_rand_s,
+                                policy_kwargs,
+                                gains=(0.8, 1.0, math.sqrt(2.0)),
+                                output_gains=(0.05, 0.1, 0.25),
+                                output_bias_stds=(0.0, 0.05, 0.25, 0.5),
+                                policy_cls=policy_cls,
+                            )
+                        ]
+                        if n_pert_s > 0:
+                            anchors_p = [theta]
+                            if rl_pop is not None and rl_pop.initialized:
+                                rl_m = rl_pop.get_params_cpu()
+                                anchors_p.extend([rl_m[j] for j in range(rl_m.shape[0])])
+                            mut_pols = generate_constant_energy_subset_mutations(
+                                parents=torch.stack(anchors_p, dim=0),
+                                num_mutations=n_pert_s,
+                                graph_spec=graph_spec,
+                                sigma0=args.subset_mutation_sigma,
+                                param_scale=param_scale,
+                            )
+                            s_parts.append(mut_pols)
+                        gf_pols = torch.cat(s_parts, dim=0)
                     else:
-                        gf_inits = gf_pool
-                    # Multi-depth ascent ladder prevents critic mode collapse:
-                    # 25% pure diverse random (0 steps), 25% light (4), 25% medium (10), 25% deep (20).
-                    depth_tiers = (0, 4, 10, 20)
-                    gf_steps = torch.tensor(
-                        [depth_tiers[(i * 4) // n_global_fresh] for i in range(n_global_fresh)],
-                        dtype=torch.long,
-                    )
-                    gf_radii = 0.45 * gf_inits.norm(dim=-1).clamp(min=1.0)
-                    # Seed up to half of the deepest tier from distinct Voronoi stepping stones (rest stay pure random).
-                    if (not args.no_map_elites) and len(map_archive) >= 2:
-                        deep_indices = [i for i in range(n_global_fresh) if int(gf_steps[i].item()) == 20]
-                        for ss_idx in deep_indices[: max(1, len(deep_indices) // 2)]:
-                            ss_pick = map_archive.sample_stepping_stone()
-                            if ss_pick is not None:
-                                gf_inits[ss_idx] = ss_pick[1]
-                                gf_radii[ss_idx] = 0.30 * gf_inits[ss_idx].norm().clamp(min=1.0)
-                    gf_mask = torch.ones(n_global_fresh, dtype=torch.bool)
-                    gf_ts_ids = None
-                    gf_betas = None
-                    if args.diverse_dual_pool and critic.total_heads > 1:
-                        gf_ts_ids, gf_betas = _build_epistemic_spectrum(n_global_fresh, critic.total_heads, args.lcb_beta)
-                    arch_z = diversity_archive.get_embeddings_tensor(device=device)
-                    gf_pols, _, _, _ = optimize_policies_via_critic(
-                        critic=critic,
-                        init_params=gf_inits,
-                        num_steps=20,
-                        lr=args.policy_lr,
-                        lcb_beta=args.lcb_beta,
-                        weight_reg=0.0,
-                        trust_reg=args.policy_trust_reg,
-                        grad_clip=args.policy_grad_clip,
-                        device=device,
-                        microbatch_size=args.critic_batch_size,
-                        max_step_radii=gf_radii,
-                        diversity_weight=args.diversity_weight,
-                        archive_embeddings=arch_z,
-                        ucb_mask=gf_mask,
-                        div_mask=gf_mask,
-                        per_policy_steps=gf_steps,
-                        per_policy_betas=gf_betas,
-                        thompson_head_ids=gf_ts_ids,
-                    )
+                        use_div_gf = (ref_obs.shape[0] > 0) and (world_model is None)
+                        gf_pool = make_random_policy_params(
+                            n_global_fresh * 3 if use_div_gf else n_global_fresh,
+                            policy_kwargs,
+                            gains=(0.8, 1.0, math.sqrt(2.0)),
+                            output_gains=(0.05, 0.1, 0.25),
+                            output_bias_stds=(0.0, 0.05, 0.25, 0.5),
+                            policy_cls=policy_cls,
+                        )
+                        if use_div_gf:
+                            gf_inits, _ = select_diverse_policies_functional(
+                                pool_params=gf_pool,
+                                num_select=n_global_fresh,
+                                ref_obs=ref_obs,
+                                policy_cls=policy_cls,
+                                policy_kwargs=policy_kwargs,
+                                action_type=env_info["action_type"],
+                                obs_mean=obs_mean,
+                                obs_std=obs_std,
+                            )
+                        else:
+                            gf_inits = gf_pool
+                        # Multi-depth ascent ladder prevents critic mode collapse:
+                        # 25% pure diverse random (0 steps), 25% light (4), 25% medium (10), 25% deep (20).
+                        depth_tiers = (0, 4, 10, 20)
+                        gf_steps = torch.tensor(
+                            [depth_tiers[(i * 4) // n_global_fresh] for i in range(n_global_fresh)],
+                            dtype=torch.long,
+                        )
+                        gf_radii = 0.45 * gf_inits.norm(dim=-1).clamp(min=1.0)
+                        # Seed up to half of the deepest tier from distinct Voronoi stepping stones (rest stay pure random).
+                        if (not args.no_map_elites) and len(map_archive) >= 2:
+                            deep_indices = [i for i in range(n_global_fresh) if int(gf_steps[i].item()) == 20]
+                            for ss_idx in deep_indices[: max(1, len(deep_indices) // 2)]:
+                                ss_pick = map_archive.sample_stepping_stone()
+                                if ss_pick is not None:
+                                    gf_inits[ss_idx] = ss_pick[1]
+                                    gf_radii[ss_idx] = 0.30 * gf_inits[ss_idx].norm().clamp(min=1.0)
+                        gf_mask = torch.ones(n_global_fresh, dtype=torch.bool)
+                        gf_ts_ids = None
+                        gf_betas = None
+                        if args.diverse_dual_pool and critic.total_heads > 1:
+                            gf_ts_ids, gf_betas = _build_epistemic_spectrum(n_global_fresh, critic.total_heads, args.lcb_beta)
+                        arch_z = diversity_archive.get_embeddings_tensor(device=device)
+                        gf_pols, _, _, _ = optimize_policies_via_critic(
+                            critic=critic,
+                            init_params=gf_inits,
+                            num_steps=20,
+                            lr=args.policy_lr,
+                            lcb_beta=args.lcb_beta,
+                            weight_reg=0.0,
+                            trust_reg=args.policy_trust_reg,
+                            grad_clip=args.policy_grad_clip,
+                            device=device,
+                            microbatch_size=args.critic_batch_size,
+                            max_step_radii=gf_radii,
+                            diversity_weight=args.diversity_weight,
+                            archive_embeddings=arch_z,
+                            ucb_mask=gf_mask,
+                            div_mask=gf_mask,
+                            per_policy_steps=gf_steps,
+                            per_policy_betas=gf_betas,
+                            thompson_head_ids=gf_ts_ids,
+                        )
                     fresh_slice = (cursor, cursor + n_global_fresh)
                     parts.append(gf_pols)
                     cursor += n_global_fresh
@@ -1728,7 +1783,7 @@ def train(argv=None):
                     probe_raw = traj_buffer.sample_states(16, device=device, init_frac=0.25)
                     critic.set_probe_obs(normalize_obs_tensor(probe_raw, obs_mean, obs_std))
 
-            # R21: Macro-interval mid-episode policy switching (kept strictly separate from un-switched global J(theta)!)
+            # R21: Mid-episode policy switching (kept strictly separate from un-switched global J(theta)!)
             if use_switch and (not is_warmup) and encoder_cpu is None and traj_buffer is not None and args.switch_episodes > 0:
                 sw_pool_list = [theta.clone()]
                 if rl_pop is not None:
@@ -1744,7 +1799,38 @@ def train(argv=None):
                 for ci in top_k_cand:
                     if len(sw_pool_list) < 10:
                         sw_pool_list.append(candidate_params[int(ci)].clone())
-                sw_pool = torch.stack(sw_pool_list[:10], dim=0)
+                sw_pool_list = sw_pool_list[:10]
+                carrier_count = len(sw_pool_list)
+
+                # In 'multi_probe' mode, expand pool to args.switch_pool_size with extra fresh random +
+                # multi-scale perturbed off-policy policies tested cheaply via random-timestep partial episodes!
+                if args.switch_mode == "multi_probe" and args.switch_pool_size > carrier_count:
+                    n_extra = int(args.switch_pool_size) - carrier_count
+                    n_extra_rand = max(1, n_extra // 3)
+                    n_extra_mut = max(0, n_extra - n_extra_rand)
+                    extra_r = make_random_policy_params(
+                        n_extra_rand,
+                        policy_kwargs,
+                        gains=(0.8, 1.0, math.sqrt(2.0)),
+                        output_gains=(0.05, 0.1, 0.25),
+                        output_bias_stds=(0.0, 0.05, 0.25, 0.5),
+                        policy_cls=policy_cls,
+                    )
+                    for ei in range(extra_r.shape[0]):
+                        sw_pool_list.append(extra_r[ei])
+                    if n_extra_mut > 0:
+                        carrier_mat = torch.stack(sw_pool_list[:carrier_count], dim=0)
+                        mut_sw = generate_constant_energy_subset_mutations(
+                            parents=carrier_mat,
+                            num_mutations=n_extra_mut,
+                            graph_spec=graph_spec,
+                            sigma0=args.subset_mutation_sigma,
+                            param_scale=param_scale,
+                        )
+                        for mi_e in range(mut_sw.shape[0]):
+                            sw_pool_list.append(mut_sw[mi_e])
+
+                sw_pool = torch.stack(sw_pool_list, dim=0)
                 sw_trajs, sw_rets = rollout_manager.rollout_switched(
                     pool_params_cpu=sw_pool,
                     layer_dims=graph_spec.layer_dims,
@@ -1752,7 +1838,12 @@ def train(argv=None):
                     num_episodes=args.switch_episodes,
                     switch_mode=args.switch_mode,
                     switch_interval=args.switch_interval,
-                    critic=critic if args.switch_mode == "gpi" else None,
+                    switch_min_len=args.switch_min_len,
+                    switch_max_len=args.switch_max_len,
+                    switch_max_count=args.switch_max_count,
+                    carrier_count=carrier_count,
+                    probe_prob=args.switch_probe_prob,
+                    critic=critic if args.switch_mode in ("gpi", "multi_probe") else None,
                     critic_device=device,
                     lcb_beta=args.lcb_beta,
                     base_seed=args.seed * 30000 + iter_num * 1000,
@@ -1779,6 +1870,7 @@ def train(argv=None):
                         device=device,
                         bootstrap_mode=args.switch_bootstrap,
                         gamma=args.gamma,
+                        switch_lambda=args.switch_lambda,
                     )
                     if args.switch_distill:
                         ref_bar = float(returns_tensor[idx_anchor].item()) if idx_anchor >= 0 else float(returns_tensor.mean().item())
@@ -2018,11 +2110,22 @@ def train(argv=None):
                                         rl_pop.reset_actor(0, theta)
                                 gt_leaped = True
 
-                # Periodic anti-stagnation: keep exploratory RL actor(s) diverse by reseeding worst explorer from MAP-Elites
-                if rl_pop is not None and rl_pop.pop_size >= 3 and post_iter % 20 == 0 and (not args.no_map_elites) and len(map_archive) >= 2:
-                    sp = map_archive.sample_stepping_stone()
-                    if sp is not None:
-                        rl_pop.reset_actor(rl_pop.pop_size - 1, sp[1])
+                # Periodic anti-stagnation: keep exploratory RL actor(s) diverse by reseeding worst explorer
+                if rl_pop is not None and rl_pop.pop_size >= 3 and post_iter % 20 == 0:
+                    if (not args.no_map_elites) and len(map_archive) >= 2:
+                        sp = map_archive.sample_stepping_stone()
+                        if sp is not None:
+                            rl_pop.reset_actor(rl_pop.pop_size - 1, sp[1])
+                    elif args.simple_pevf:
+                        fresh_seed = make_random_policy_params(
+                            1,
+                            policy_kwargs,
+                            gains=(0.8, 1.0, math.sqrt(2.0)),
+                            output_gains=(0.05, 0.1, 0.25),
+                            output_bias_stds=(0.0, 0.05, 0.25, 0.5),
+                            policy_cls=policy_cls,
+                        )[0]
+                        rl_pop.reset_actor(rl_pop.pop_size - 1, fresh_seed)
 
                 if (not gt_leaped) and eps_main is not None:
                     theta_full, v_full = _ars_step(

@@ -1521,6 +1521,31 @@ class StrategyCriticEnsemble(nn.Module):
         std = torch.zeros_like(mean) if preds.shape[0] <= 1 else torch.sqrt(preds.var(dim=0, unbiased=False) + 1e-6)
         return mean, std, z_cat
 
+    def encode_policy_readouts(self, flat_params: torch.Tensor) -> list[torch.Tensor]:
+        """Precompute Graph Transformer policy readouts [B, D_ro] once per ensemble member for fast repeated state queries."""
+        return [c.encode_policy(flat_params) for c in self.critics]
+
+    def forward_state_v_lcb_from_readout(
+        self,
+        readouts: list[torch.Tensor],
+        flat_params: torch.Tensor,
+        norm_obs: torch.Tensor,
+        lcb_beta: float = 0.5,
+        target: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Fast V_psi(s, theta) = Q_psi(s, pi_theta(s), theta) reusing precomputed GT readouts (skips GNN pass!)."""
+        obs_3d = norm_obs.unsqueeze(0).expand(flat_params.shape[0], -1, -1) if norm_obs.ndim == 2 else norm_obs
+        act_dist = batched_policy_action_dist(flat_params, self.graph_spec, obs_3d, self.critics[0].state_action_type)
+        q_blocks = [
+            c.forward_state_q_from_readout(ro, obs_3d, act_dist, target=target)
+            for c, ro in zip(self.critics, readouts)
+        ]
+        q_all = torch.cat(q_blocks, dim=-1)  # [B, M, M_ens * K]
+        q_mean = q_all.mean(dim=-1)
+        q_std = torch.zeros_like(q_mean) if q_all.shape[-1] <= 1 else torch.sqrt(q_all.var(dim=-1, unbiased=False) + 1e-6)
+        q_lcb = q_mean - lcb_beta * q_std if (lcb_beta > 0.0 and q_all.shape[-1] > 1) else q_mean
+        return q_mean, q_std, q_lcb
+
     def forward_state_v_lcb(
         self,
         flat_params: torch.Tensor,
@@ -1529,14 +1554,14 @@ class StrategyCriticEnsemble(nn.Module):
         target: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Unified live V_psi(s, theta) = Q_psi(s, pi_theta(s), theta) across all ensemble members & heads."""
-        obs_3d = norm_obs.unsqueeze(0).expand(flat_params.shape[0], -1, -1) if norm_obs.ndim == 2 else norm_obs
-        act_dist = batched_policy_action_dist(flat_params, self.graph_spec, obs_3d, self.critics[0].state_action_type)
-        q_blocks = [c.forward_state_q(flat_params, obs_3d, act_dist, target=target) for c in self.critics]
-        q_all = torch.cat(q_blocks, dim=-1)  # [B, M, M_ens * K]
-        q_mean = q_all.mean(dim=-1)
-        q_std = torch.zeros_like(q_mean) if q_all.shape[-1] <= 1 else torch.sqrt(q_all.var(dim=-1, unbiased=False) + 1e-6)
-        q_lcb = q_mean - lcb_beta * q_std if (lcb_beta > 0.0 and q_all.shape[-1] > 1) else q_mean
-        return q_mean, q_std, q_lcb
+        readouts = self.encode_policy_readouts(flat_params)
+        return self.forward_state_v_lcb_from_readout(
+            readouts=readouts,
+            flat_params=flat_params,
+            norm_obs=norm_obs,
+            lcb_beta=lcb_beta,
+            target=target,
+        )
 
     def forward(self, flat_params: torch.Tensor, lcb_beta: float = 0.0) -> torch.Tensor:
         mean, std = self.forward_mean_std(flat_params)

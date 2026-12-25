@@ -570,6 +570,11 @@ class RolloutManager:
         num_episodes: int = 4,
         switch_mode: str = "explore",
         switch_interval: int = 48,
+        switch_min_len: int | None = None,
+        switch_max_len: int | None = None,
+        switch_max_count: int = 40,
+        carrier_count: int = 0,
+        probe_prob: float = 0.65,
         init_policy_indices: Sequence[int] | None = None,
         critic=None,
         critic_device=None,
@@ -586,7 +591,11 @@ class RolloutManager:
         obs_std: np.ndarray | None = None,
         traj_gamma: float = 0.99,
     ) -> tuple[list[dict], list[float]]:
-        """R21: Macro-interval mid-episode policy switching ('explore' Go-Explore or 'gpi' critic-guided switching).
+        """R21: Mid-episode policy switching ('explore', 'gpi', or 'multi_probe' random-timestep off-policy probing).
+
+        In 'multi_probe' mode, switches happen at random timesteps (segment lengths drawn uniformly from
+        [switch_min_len, switch_max_len], up to switch_max_count switches/episode) across a large pool of
+        carriers + off-policy probe policies so a single episode tests dozens of policies across mid-episode states.
 
         Returns:
             (trajectories with step_policy_idx & switch_steps, composite_episode_returns)
@@ -606,14 +615,43 @@ class RolloutManager:
         target_env_id = self.env_id if env_id is None else env_id
         env = _get_worker_env(target_env_id)
         interval = max(4, int(switch_interval))
+        min_len = max(3, int(switch_min_len)) if switch_min_len is not None else (8 if switch_mode == "multi_probe" else max(4, interval // 2))
+        max_len = max(min_len + 1, int(switch_max_len)) if switch_max_len is not None else (32 if switch_mode == "multi_probe" else interval + max(4, interval // 2))
+        max_sw = max(1, int(switch_max_count))
+        n_carriers = int(np.clip(carrier_count, 0, n_pool)) if carrier_count > 0 else min(n_pool, 6)
+
         om = None if obs_mean is None else np.asarray(obs_mean, dtype=np.float32).reshape(-1)
         os_ = None if obs_std is None else np.maximum(np.asarray(obs_std, dtype=np.float32).reshape(-1), 1e-2)
 
-        use_gpi = (switch_mode == "gpi") and (critic is not None) and getattr(critic, "has_state_critic", False)
-        pool_t = torch.from_numpy(arr).to(critic_device) if use_gpi else None
-        was_training = critic.training if use_gpi else False
-        if use_gpi:
+        has_critic = (critic is not None) and getattr(critic, "has_state_critic", False)
+        use_gpi_global = (switch_mode == "gpi") and has_critic
+        use_multi = (switch_mode == "multi_probe")
+        need_critic_cache = use_gpi_global or (use_multi and has_critic and n_carriers >= 2)
+
+        # Pre-encode policy graph readouts ONCE so GPI scoring at any switch point only runs StateActionQHead (<0.3ms)!
+        gpi_n = n_pool if use_gpi_global else n_carriers
+        pool_t = torch.from_numpy(arr[:gpi_n]).to(critic_device) if need_critic_cache else None
+        cached_ro = None
+        was_training = critic.training if need_critic_cache else False
+        if need_critic_cache:
             critic.eval()
+            with torch.no_grad():
+                cached_ro = critic.encode_policy_readouts(pool_t)
+
+        # Round-robin permutation of off-policy probe indices across episodes so every pool policy gets tested
+        global_rng = np.random.default_rng(None if base_seed is None else int(base_seed) + 7919)
+        probe_ids = list(range(n_carriers, n_pool)) if (use_multi and n_pool > n_carriers) else list(range(n_pool))
+        probe_queue: list[int] = []
+
+        def _next_probe(cur_p: int) -> int:
+            nonlocal probe_queue
+            if not probe_queue:
+                probe_queue = list(probe_ids)
+                global_rng.shuffle(probe_queue)
+            for idx_q in range(len(probe_queue)):
+                if probe_queue[idx_q] != cur_p:
+                    return probe_queue.pop(idx_q)
+            return probe_queue.pop(0)
 
         trajectories: list[dict] = []
         ep_returns: list[float] = []
@@ -639,41 +677,70 @@ class RolloutManager:
                     for i in range(n_pool)
                 ]
                 obs, _ = env.reset(seed=ep_seed)
+                # In multi_probe: ~1/3 episodes run random-timestep GPI over carriers (good for stitched elites/distill),
+                # ~2/3 episodes run high-frequency random-timestep off-policy multi-policy probing!
+                ep_is_gpi = use_gpi_global or (use_multi and has_critic and n_carriers >= 2 and (ep % 3 == 0))
+
                 if init_policy_indices:
                     cur_pid = int(init_policy_indices[ep % len(init_policy_indices)]) % n_pool
+                elif use_multi and n_carriers > 0:
+                    # Start with a competent carrier policy to enter rich mid-episode states!
+                    cur_pid = int(ep % n_carriers)
                 else:
                     cur_pid = 0
 
-                # For 'explore' mode, pick 1-2 macro switch points so segments remain coherent & substantial.
-                next_sw = int(rng.integers(max(4, interval // 2), interval + max(4, interval // 2))) if not use_gpi else interval
+                if ep_is_gpi and (not use_multi):
+                    next_sw = interval
+                else:
+                    next_sw = int(rng.integers(min_len, max_len + 1))
                 switches_done = 0
-                max_explore_switches = 2
+                ep_max_sw = max_sw if (use_multi or switch_min_len is not None) else 2
 
                 obs_l, nobs_l, act_l, rew_l, term_l, trunc_l, pid_l = [], [], [], [], [], [], []
                 switch_steps: list[int] = []
                 total_r = 0.0
                 t = 0
                 while True:
-                    if use_gpi and (t == 0 or t % interval == 0):
+                    if ep_is_gpi and (t == 0 or t == next_sw):
                         x_norm = np.asarray(obs, dtype=np.float32).reshape(-1)
                         if om is not None and os_ is not None:
                             x_norm = np.clip((x_norm - om) / os_, -5.0, 5.0)
                         s_t = torch.from_numpy(x_norm).to(device=critic_device, dtype=torch.float32).unsqueeze(0)
                         with torch.no_grad():
-                            # Half LCB (exploitation), half UCB (exploration) across switched batch
-                            beta_ep = lcb_beta if (ep % 2 == 0) else -abs(lcb_beta)
-                            vm, vs, _ = critic.forward_state_v_lcb(pool_t, s_t, lcb_beta=0.0, target=False)
+                            # Half LCB (exploitation), half UCB (exploration) across GPI episodes
+                            beta_ep = lcb_beta if ((ep // (3 if use_multi else 1)) % 2 == 0) else -abs(lcb_beta)
+                            vm, vs, _ = critic.forward_state_v_lcb_from_readout(
+                                readouts=cached_ro,
+                                flat_params=pool_t,
+                                norm_obs=s_t,
+                                lcb_beta=0.0,
+                                target=False,
+                            )
                             score = (vm - beta_ep * vs).squeeze(-1)
                             new_pid = int(torch.argmax(score).item())
                         if t > 0 and new_pid != cur_pid:
                             switch_steps.append(t)
+                            switches_done += 1
                         cur_pid = new_pid
-                    elif (not use_gpi) and t == next_sw and switches_done < max_explore_switches:
-                        choices = [j for j in range(n_pool) if j != cur_pid]
-                        cur_pid = int(choices[int(rng.integers(0, len(choices)))])
-                        switch_steps.append(t)
-                        switches_done += 1
-                        next_sw = t + int(rng.integers(max(4, interval // 2), interval + max(4, interval // 2)))
+                        if t > 0:
+                            next_sw = (t + int(rng.integers(min_len, max_len + 1))) if use_multi else (t + interval)
+                    elif (not ep_is_gpi) and t == next_sw and switches_done < ep_max_sw:
+                        if use_multi:
+                            # Interleave off-policy probes (prob=probe_prob) with known carriers (1-probe_prob)
+                            # so each episode stays alive longer AND creates sharp low-uncertainty telescoping anchors!
+                            if float(rng.random()) < probe_prob or n_carriers < 2:
+                                new_pid = _next_probe(cur_pid)
+                            else:
+                                c_choices = [j for j in range(n_carriers) if j != cur_pid]
+                                new_pid = int(c_choices[int(rng.integers(0, len(c_choices)))])
+                        else:
+                            choices = [j for j in range(n_pool) if j != cur_pid]
+                            new_pid = int(choices[int(rng.integers(0, len(choices)))])
+                        if new_pid != cur_pid:
+                            cur_pid = new_pid
+                            switch_steps.append(t)
+                            switches_done += 1
+                        next_sw = t + int(rng.integers(min_len, max_len + 1))
 
                     action = policies[cur_pid](obs)
                     next_obs, reward, terminated, truncated, _ = env.step(action)
@@ -714,7 +781,7 @@ class RolloutManager:
                 trajectories.append(traj)
                 ep_returns.append(float(total_r))
         finally:
-            if use_gpi:
+            if need_critic_cache:
                 critic.train(was_training)
 
         return trajectories, ep_returns

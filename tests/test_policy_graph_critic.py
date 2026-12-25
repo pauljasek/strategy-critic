@@ -1596,7 +1596,7 @@ def test_unified_state_critic_node_probes_rssm_and_resume(tmp_path):
         c_full = torch.load(full_dir / "latest_checkpoint.pt", map_location="cpu", weights_only=False)
         c_res = torch.load(s2_dir / "latest_checkpoint.pt", map_location="cpu", weights_only=False)
         assert torch.allclose(c_full["theta"], c_res["theta"], atol=1e-6), f"Resume mismatch for mode={mode}"
-        assert c_full["traj_buffer_state"] is not None and len(c_full["traj_buffer_state"]["episodes"]) > 0
+        assert c_full["traj_buffer_state"] is not None and c_full["traj_buffer_state"]["total_transitions"] > 0
         if mode == "rssm":
             assert c_full["rssm_state"] is not None
 
@@ -1857,6 +1857,207 @@ def test_r21_mid_episode_switching_bootstrap_and_distill_resume(tmp_path):
     c_full = torch.load(full_dir / "latest_checkpoint.pt", map_location="cpu", weights_only=False)
     c_res = torch.load(s2_dir / "latest_checkpoint.pt", map_location="cpu", weights_only=False)
     assert torch.allclose(c_full["theta"], c_res["theta"], atol=1e-6), "R21 resume mismatch"
+
+
+def test_stratified_offpolicy_buffer_multi_probe_and_simple_pevf_resume(tmp_path):
+    """Verify stratified off-policy buffer retention, cached readout equivalence, multi_probe random switching, and --simple-pevf bit-for-bit resume."""
+    from pevf_rl import compute_switched_return_targets, ingest_switched_trajectories
+    from rollout_manager import RolloutManager
+    from rssm_world_model import SequenceTrajectoryBuffer
+    from train import train
+
+    torch.manual_seed(77)
+
+    # 1. Stratified off-policy buffer: switched segments NEVER evict un-switched full episodes; fp16 round-trip & checkpointing exact
+    p_dim = 12
+    buf = SequenceTrajectoryBuffer(
+        obs_dim=4,
+        action_dim=2,
+        action_type="continuous",
+        param_dim=p_dim,
+        max_episodes=24,
+        buffer_mode="stratified",
+        compress_fp16=True,
+    )
+    cand_p = torch.randn(60, p_dim)
+    # Add 20 full un-switched episodes spanning returns [-100 .. +100]
+    full_trajs = []
+    for i in range(20):
+        ret_v = float(-100.0 + 10.0 * i)
+        full_trajs.append(
+            {
+                "obs": torch.randn(10, 4),
+                "next_obs": torch.randn(10, 4),
+                "action": torch.randn(10, 2).clamp(-1.0, 1.0),
+                "reward": torch.full((10,), ret_v / 10.0),
+                "terminated": torch.zeros(10),
+                "rtg": torch.full((10,), ret_v),
+                "init_obs": torch.randn(4),
+                "init_action": torch.zeros(2),
+                "init_rtg": torch.tensor(ret_v),
+                "is_switched_seg": 0,
+                "policy_idx": i,
+            }
+        )
+    buf.add_trajectories(full_trajs, cand_p)
+    n_full_before = len(buf._recent_full) + len(buf._archive_full)
+    assert n_full_before >= 12
+    # Flood buffer with 40 switched partial segments -> full episodes MUST remain untouched!
+    sw_trajs_syn = []
+    for i in range(20, 60):
+        sw_trajs_syn.append(
+            {
+                "obs": torch.randn(5, 4),
+                "next_obs": torch.randn(5, 4),
+                "action": torch.randn(5, 2).clamp(-1.0, 1.0),
+                "reward": torch.ones(5),
+                "terminated": torch.zeros(5),
+                "rtg": torch.full((5,), float(i)),
+                "init_obs": torch.randn(4),
+                "init_action": torch.zeros(2),
+                "init_rtg": torch.tensor(float(i)),
+                "is_switched_seg": 1,
+                "policy_idx": i,
+            }
+        )
+    buf.add_trajectories(sw_trajs_syn, cand_p)
+    n_full_after = len(buf._recent_full) + len(buf._archive_full)
+    n_sw_after = len(buf._recent_sw) + len(buf._archive_sw)
+    assert n_full_after == n_full_before, "Switched segments must never evict un-switched full episodes!"
+    assert n_sw_after > 0 and len(buf) <= 24
+    # Verify fp16 storage + float32 batch sampling + state_dict exact reload
+    assert buf.episodes[0]["obs"].dtype == torch.float16
+    batch = buf.sample_policy_mc_td_batch(8, 4, 4, None, None, None, None, torch.device("cpu"))
+    assert batch["mc_obs"].dtype == torch.float32 and batch["td_obs"].dtype == torch.float32
+    buf2 = SequenceTrajectoryBuffer(4, 2, "continuous", p_dim, max_episodes=24, buffer_mode="stratified")
+    buf2.load_state_dict(buf.state_dict())
+    assert len(buf2) == len(buf) and buf2.total_transitions == buf.total_transitions
+
+    # 2. Cached policy readout scoring matches forward_state_v_lcb bit-for-bit + multi_probe tests many policies
+    p_kwargs = {"input_dim": 4, "hidden_dims": (8,), "action_dim": 2, "activation": "tanh"}
+    spec = PolicyGraphSpec.from_policy_model(PolicyModel(**p_kwargs))
+    ens = StrategyCriticEnsemble(
+        spec,
+        num_critics=1,
+        critic_arch="hier_gt",
+        d_model=12,
+        num_layers=1,
+        num_heads=2,
+        num_value_heads=4,
+        enable_state_critic=True,
+        state_obs_dim=4,
+        state_action_dim=2,
+        state_action_type="discrete",
+        state_hidden_dim=16,
+    )
+    ens.eval()
+    pool = torch.stack([PolicyModel(**p_kwargs).flatten_parameters().detach() for _ in range(16)], dim=0)
+    obs_test = torch.randn(1, 4)
+    with torch.no_grad():
+        vm1, vs1, vl1 = ens.forward_state_v_lcb(pool, obs_test, lcb_beta=0.5, target=True)
+        ro = ens.encode_policy_readouts(pool)
+        vm2, vs2, vl2 = ens.forward_state_v_lcb_from_readout(ro, pool, obs_test, lcb_beta=0.5, target=True)
+    assert torch.allclose(vm1, vm2, atol=1e-5) and torch.allclose(vs1, vs2, atol=1e-5) and torch.allclose(vl1, vl2, atol=1e-5)
+
+    # Real CartPole multi_probe random-timestep switching + lambda=0.85 ingestion
+    buf_cp = SequenceTrajectoryBuffer(4, 2, "discrete", spec.total_params, max_episodes=64, buffer_mode="stratified")
+    with RolloutManager(num_rollout_workers=1, env_id="CartPole-v1") as rm:
+        sw_trajs, sw_rets = rm.rollout_switched(
+            pool_params_cpu=pool,
+            layer_dims=spec.layer_dims,
+            activation=spec.activation,
+            num_episodes=6,
+            switch_mode="multi_probe",
+            switch_min_len=3,
+            switch_max_len=6,
+            switch_max_count=30,
+            carrier_count=4,
+            probe_prob=0.70,
+            critic=ens,
+            critic_device=torch.device("cpu"),
+            base_seed=515,
+            action_type="discrete",
+        )
+    assert len(sw_trajs) == 6 and len(sw_rets) == 6
+    distinct_pids = set()
+    for tr in sw_trajs:
+        distinct_pids.update(tr["step_policy_idx"].tolist())
+    assert len(distinct_pids) >= 5, f"Expected multi_probe to test many policies across episodes, got {len(distinct_pids)}"
+    added_sw = ingest_switched_trajectories(
+        buf_cp, sw_trajs, pool, ens, None, None, torch.device("cpu"), bootstrap_mode="blend", switch_lambda=0.85
+    )
+    assert added_sw > 0
+
+    # 2b. Verify exact constant-energy & variance-preserving VP-SDE subset mutation law
+    import math
+    from policy_diversity import generate_constant_energy_subset_mutations, subset_mutation_alpha
+
+    sigma0 = 0.20
+    c_target = 2.0 * (1.0 - math.sqrt(1.0 - sigma0 * sigma0))
+    for p_val in (0.05, 0.15, 0.40, 1.0):
+        k_c, a_c = subset_mutation_alpha(p_val, sigma0)
+        assert abs(k_c * k_c + a_c * a_c - 1.0) < 1e-6, "VP-SDE must preserve variance identically"
+        assert abs(p_val * 2.0 * (1.0 - k_c) - c_target) < 1e-6, "Expected squared change must be constant in p"
+    k_tiny, a_tiny = subset_mutation_alpha(0.002, sigma0)
+    assert k_tiny == 0.0 and abs(a_tiny - 1.0) < 1e-6, "Tiny subset must hit complete alpha=1.0 replacement"
+
+    muts = generate_constant_energy_subset_mutations(
+        parents=pool[:4],
+        num_mutations=24,
+        graph_spec=spec,
+        sigma0=0.15,
+    )
+    assert muts.shape == (24, spec.total_params) and torch.isfinite(muts).all()
+    unchanged_fracs = [float((muts[i] == pool[i % 4]).float().mean().item()) for i in range(24)]
+    assert max(unchanged_fracs) > 0.50, f"Expected sparse subset mutations keeping >50% params identical, got {unchanged_fracs}"
+
+    # 3. End-to-end --simple-pevf + multi_probe + stratified buffer + bit-for-bit checkpoint resume!
+    full_dir = tmp_path / "sp_full"
+    s1_dir = tmp_path / "sp_s1"
+    s2_dir = tmp_path / "sp_s2"
+    common = [
+        "--env-id", "Pendulum-v1",
+        "--hidden-dims", "8", "8",
+        "--critic-arch", "hier_gt",
+        "--critic-d-model", "16",
+        "--critic-num-layers", "2",
+        "--critic-num-heads", "4",
+        "--critic-value-heads", "2",
+        "--critic-batch-size", "8",
+        "--critic-updates-per-iter", "1",
+        "--num-pairs", "6",
+        "--simple-pevf",
+        "--rl-algo", "td3",
+        "--rl-pop-size", "3",
+        "--rl-updates-per-iter", "2",
+        "--switch-mode", "multi_probe",
+        "--switch-episodes", "3",
+        "--switch-min-len", "8",
+        "--switch-max-len", "20",
+        "--switch-max-count", "20",
+        "--switch-pool-size", "16",
+        "--switch-lambda", "0.85",
+        "--switch-bootstrap", "blend",
+        "--traj-max-episodes", "80",
+        "--traj-buffer-mode", "stratified",
+        "--traj-hidden-dim", "32",
+        "--traj-joint-updates", "1",
+        "--traj-head-updates", "4",
+        "--traj-max-steps-per-ep", "32",
+        "--episodes-per-policy", "1",
+        "--eval-every", "2",
+        "--eval-episodes", "2",
+        "--num-rollout-workers", "1",
+        "--seed", "109",
+    ]
+    train(common + ["--warmup-iters", "1", "--iters", "3", "--schedule-iters", "3", "--save-dir", str(full_dir)])
+    train(common + ["--warmup-iters", "1", "--iters", "1", "--schedule-iters", "3", "--save-dir", str(s1_dir)])
+    train(common + ["--resume-from", str(s1_dir / "latest_checkpoint.pt"), "--iters", "2", "--schedule-iters", "3", "--save-dir", str(s2_dir)])
+    c_full = torch.load(full_dir / "latest_checkpoint.pt", map_location="cpu", weights_only=False)
+    c_res = torch.load(s2_dir / "latest_checkpoint.pt", map_location="cpu", weights_only=False)
+    assert torch.allclose(c_full["theta"], c_res["theta"], atol=1e-6), "simple-pevf resume theta mismatch"
+    for p_f, p_r in zip(c_full["rl_pop_state"]["actor_params"], c_res["rl_pop_state"]["actor_params"]):
+        assert torch.allclose(p_f, p_r, atol=1e-6), "simple-pevf resume actor mismatch"
 
 
 
