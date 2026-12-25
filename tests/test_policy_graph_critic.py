@@ -1404,3 +1404,78 @@ def test_dual_pool_diversity_and_resume(tmp_path):
     c_res = torch.load(s2_dir / "latest_checkpoint.pt", map_location="cpu", weights_only=False)
     assert torch.allclose(c_full["theta"], c_res["theta"], atol=1e-6)
 
+
+def test_trajectory_critics_q_and_wm_q_and_resume(tmp_path):
+    """Verify Approach A (TwinQCritic) & Approach B (WorldModelQCritic) gradient flow, continuous/discrete handling, and bit-for-bit resume."""
+    import numpy as np
+    from trajectory_critic import TransitionReplayBuffer, TwinQCritic, WorldModelQCritic
+    from train import train
+
+    torch.manual_seed(17)
+    # 1. Synthetic continuous Box check for both TwinQCritic and WorldModelQCritic
+    buf = TransitionReplayBuffer(obs_dim=4, action_dim=2, action_type="continuous", capacity=512)
+    fake_trajs = [
+        {
+            "obs": np.random.randn(40, 4).astype(np.float32),
+            "next_obs": np.random.randn(40, 4).astype(np.float32),
+            "action": np.random.uniform(-1.0, 1.0, size=(40, 2)).astype(np.float32),
+            "reward": np.random.randn(40).astype(np.float32),
+            "terminated": (np.random.rand(40) < 0.05).astype(np.float32),
+        }
+        for _ in range(4)
+    ]
+    assert buf.add_trajectories(fake_trajs) == 160
+    p_kwargs = {"input_dim": 4, "hidden_dims": (8,), "action_dim": 2, "activation": "tanh"}
+    theta0 = PolicyModel(**p_kwargs).flatten_parameters().detach().clone()
+    dev = torch.device("cpu")
+
+    q_crit = TwinQCritic(obs_dim=4, action_dim=2, action_type="continuous", hidden_dim=32)
+    ql = q_crit.train_steps(buf, theta0, p_kwargs, None, None, dev, num_updates=4, batch_size=32)
+    assert np.isfinite(ql)
+    theta_q = q_crit.optimize_policy_params(theta0, p_kwargs, buf, None, None, dev, num_steps=4, lr=1e-2, batch_size=32, max_rel_radius=0.2)
+    assert float((theta_q - theta0).norm().item()) > 1e-4
+
+    wm_crit = WorldModelQCritic(obs_dim=4, action_dim=2, action_type="continuous", hidden_dim=32, num_models=2, horizon=3)
+    ql2, wml = wm_crit.train_steps(buf, theta0, p_kwargs, None, None, dev, q_updates=4, wm_updates=4, batch_size=32)
+    assert np.isfinite(ql2) and np.isfinite(wml)
+    theta_wm = wm_crit.optimize_policy_params(theta0, p_kwargs, buf, None, None, dev, num_steps=4, lr=1e-2, batch_size=32, max_rel_radius=0.2)
+    assert float((theta_wm - theta0).norm().item()) > 1e-4
+
+    # 2. End-to-end bit-for-bit resume for BOTH --traj-critic-mode q and --traj-critic-mode wm_q
+    for mode, seed in (("q", 71), ("wm_q", 72)):
+        full_dir = tmp_path / f"tj_{mode}_full"
+        s1_dir = tmp_path / f"tj_{mode}_s1"
+        s2_dir = tmp_path / f"tj_{mode}_s2"
+        common = [
+            "--env-id", "CartPole-v1",
+            "--hidden-dims", "8", "8",
+            "--critic-arch", "hier_gt",
+            "--critic-d-model", "16",
+            "--critic-num-layers", "2",
+            "--critic-num-heads", "4",
+            "--critic-value-heads", "2",
+            "--critic-batch-size", "8",
+            "--critic-updates-per-iter", "1",
+            "--num-pairs", "8",
+            "--global-fresh-frac", "0.5",
+            "--diverse-dual-pool",
+            "--traj-critic-mode", mode,
+            "--traj-hidden-dim", "32",
+            "--traj-q-updates", "2",
+            "--traj-wm-updates", "2",
+            "--traj-wm-horizon", "3",
+            "--traj-max-steps-per-ep", "32",
+            "--episodes-per-policy", "1",
+            "--eval-every", "2",
+            "--eval-episodes", "2",
+            "--num-rollout-workers", "1",
+            "--seed", str(seed),
+        ]
+        train(common + ["--warmup-iters", "1", "--iters", "3", "--schedule-iters", "3", "--save-dir", str(full_dir)])
+        train(common + ["--warmup-iters", "1", "--iters", "1", "--schedule-iters", "3", "--save-dir", str(s1_dir)])
+        train(common + ["--resume-from", str(s1_dir / "latest_checkpoint.pt"), "--iters", "2", "--schedule-iters", "3", "--save-dir", str(s2_dir)])
+        c_full = torch.load(full_dir / "latest_checkpoint.pt", map_location="cpu", weights_only=False)
+        c_res = torch.load(s2_dir / "latest_checkpoint.pt", map_location="cpu", weights_only=False)
+        assert torch.allclose(c_full["theta"], c_res["theta"], atol=1e-6), f"Resume mismatch for mode={mode}"
+
+

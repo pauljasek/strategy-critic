@@ -377,13 +377,19 @@ def rollout_worker_fn(args):
         if track_b:
             bdescs.append(np.concatenate([o_min, o_max, o_last], axis=0).astype(np.float32))
         if collect_trajectories:
+            traj_cap = int(cfg.get("traj_max_steps_per_ep") or 0) if has_cfg else 0
+            if traj_cap > 0 and len(steps) > traj_cap:
+                sel = np.linspace(0, len(steps) - 1, num=traj_cap, dtype=np.int64)
+                steps_out = [steps[int(i)] for i in sel]
+            else:
+                steps_out = steps
             traj = {
-                "obs": np.array([d[0] for d in steps], dtype=np.float32),
-                "next_obs": np.array([d[1] for d in steps], dtype=np.float32),
-                "action": np.array([d[2] for d in steps], dtype=np.float32),
-                "reward": np.array([d[3] for d in steps], dtype=np.float32),
-                "terminated": np.array([d[4] for d in steps], dtype=np.float32),
-                "truncated": np.array([d[5] for d in steps], dtype=np.float32),
+                "obs": np.array([d[0] for d in steps_out], dtype=np.float32),
+                "next_obs": np.array([d[1] for d in steps_out], dtype=np.float32),
+                "action": np.array([d[2] for d in steps_out], dtype=np.float32),
+                "reward": np.array([d[3] for d in steps_out], dtype=np.float32),
+                "terminated": np.array([d[4] for d in steps_out], dtype=np.float32),
+                "truncated": np.array([d[5] for d in steps_out], dtype=np.float32),
             }
             trajectories.append(traj)
 
@@ -435,6 +441,7 @@ class RolloutManager:
         obs_std: np.ndarray | None = None,
         collect_behavior_desc: bool = False,
         collect_obs_stats: bool = False,
+        traj_max_steps_per_ep: int | None = None,
     ) -> tuple[list[dict], list[float], list[list[float]]]:
         """Fast FD-leak-free rollout of canonical flat PolicyModel or CNNPolicyModel parameters."""
         arr = np.asarray(
@@ -454,6 +461,7 @@ class RolloutManager:
             "obs_std": obs_std,
             "collect_behavior_desc": bool(collect_behavior_desc),
             "collect_obs_stats": bool(collect_obs_stats),
+            "traj_max_steps_per_ep": traj_max_steps_per_ep,
         }
         target_env_id = self.env_id if env_id is None else env_id
 

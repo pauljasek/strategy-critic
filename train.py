@@ -24,6 +24,7 @@ from replay_buffer import PolicyReplayBuffer
 from rollout_manager import RolloutManager, inspect_env
 from strategy_critic_model import StrategyCriticEnsemble
 from world_model import WorldModel
+from trajectory_critic import TransitionReplayBuffer, TwinQCritic, WorldModelQCritic
 
 
 # Standard RL benchmark policy architectures & solve thresholds (universal algorithm hyperparameters everywhere)
@@ -595,6 +596,16 @@ def parse_args(argv=None):
     parser.add_argument("--ars-line-search", action="store_true", help="4-way parallel CRN backtracking line search + elite check on ARS updates to prevent cliff crashes")
     parser.add_argument("--ars-line-search-eps", type=int, default=5, help="CRN verification episodes per candidate for --ars-line-search")
 
+    # Trajectory-informed state-conditioned Q critic (Approach A) and Ensemble World-Model + Q critic (Approach B)
+    parser.add_argument("--traj-critic-mode", type=str, default="none", choices=["none", "q", "wm_q"], help="Trajectory critic mode: none, q (Twin-Q actor gradients), or wm_q (3-member World Model + Twin-Q H-step imagined rollouts)")
+    parser.add_argument("--traj-buffer-size", type=int, default=65536, help="Transition replay buffer capacity for trajectory critic")
+    parser.add_argument("--traj-hidden-dim", type=int, default=256, help="Hidden width of Twin-Q and dynamics world-model MLPs")
+    parser.add_argument("--traj-q-updates", type=int, default=32, help="Twin-Q gradient updates per iteration")
+    parser.add_argument("--traj-wm-updates", type=int, default=24, help="Ensemble World-Model gradient updates per iteration")
+    parser.add_argument("--traj-wm-horizon", type=int, default=5, help="Imagined rollout horizon H for wm_q mode")
+    parser.add_argument("--traj-actor-lr", type=float, default=3e-4, help="Actor gradient ascent step size through Q / World-Model+Q")
+    parser.add_argument("--traj-max-steps-per-ep", type=int, default=128, help="Max strided transitions serialized per episode when collecting trajectories")
+
     # Evaluation & checkpointing
     parser.add_argument("--eval-every", type=int, default=20)
     parser.add_argument("--eval-episodes", type=int, default=20)
@@ -807,6 +818,35 @@ def train(argv=None):
     guided_subspace = GuidedESSubspace(max_k=args.guided_es_k)
     emitter_pool = MultiNicheEmitterPool(num_emitters=args.num_emitters, stall_limit=12)
 
+    traj_buffer: TransitionReplayBuffer | None = None
+    traj_critic: TwinQCritic | WorldModelQCritic | None = None
+    if args.traj_critic_mode != "none" and (not is_cnn) and world_model is None:
+        traj_buffer = TransitionReplayBuffer(
+            obs_dim=obs_dim,
+            action_dim=action_dim,
+            action_type=env_info["action_type"],
+            capacity=args.traj_buffer_size,
+        )
+        if args.traj_critic_mode == "q":
+            traj_critic = TwinQCritic(
+                obs_dim=obs_dim,
+                action_dim=action_dim,
+                action_type=env_info["action_type"],
+                hidden_dim=args.traj_hidden_dim,
+                action_low=env_info["action_low"],
+                action_high=env_info["action_high"],
+            ).to(device)
+        else:
+            traj_critic = WorldModelQCritic(
+                obs_dim=obs_dim,
+                action_dim=action_dim,
+                action_type=env_info["action_type"],
+                hidden_dim=args.traj_hidden_dim,
+                horizon=args.traj_wm_horizon,
+                action_low=env_info["action_low"],
+                action_high=env_info["action_high"],
+            ).to(device)
+
     # Persistent policy vector theta (exploiter) + bandit-allocated multi-niche pure-return explorers.
     theta = template_policy.flatten_parameters().detach().clone()
     param_scale = (
@@ -829,6 +869,7 @@ def train(argv=None):
     best_eval_params: torch.Tensor | None = None
     ema_oos_r = 0.0
     gt_wins = 0
+    traj_wins = 0
     solved = False
     resumed_obs_mean = None
     resumed_obs_std = None
@@ -873,6 +914,7 @@ def train(argv=None):
             best_eval_return = float(ckpt["best_eval_return"])
         ema_oos_r = float(ckpt.get("ema_oos_r", 0.0))
         gt_wins = int(ckpt.get("gt_wins", 0))
+        traj_wins = int(ckpt.get("traj_wins", 0))
         solved = bool(ckpt.get("solved", False))
 
         if ckpt.get("critic_state_dict") is not None:
@@ -900,6 +942,10 @@ def train(argv=None):
             map_archive.load_state_dict(ckpt["map_archive_state"])
         if ckpt.get("guided_subspace_state") is not None:
             guided_subspace.load_state_dict(ckpt["guided_subspace_state"])
+        if traj_buffer is not None and ckpt.get("traj_buffer_state") is not None:
+            traj_buffer.load_state_dict(ckpt["traj_buffer_state"])
+        if traj_critic is not None and ckpt.get("traj_critic_state") is not None:
+            traj_critic.load_extra_state_dict(ckpt["traj_critic_state"])
         if ckpt.get("emitter_pool_state") is not None:
             emitter_pool.load_state_dict(ckpt["emitter_pool_state"])
         else:
@@ -1044,6 +1090,7 @@ def train(argv=None):
                 "best_return": best_return,
                 "ema_oos_r": ema_oos_r,
                 "gt_wins": gt_wins,
+                "traj_wins": traj_wins,
                 "solved": solved,
                 "critic_state_dict": critic.state_dict(),
                 "critic_optimizer_states": [opt.state_dict() for opt in critic_optimizers],
@@ -1055,6 +1102,8 @@ def train(argv=None):
                 "map_archive_state": map_archive.state_dict(),
                 "guided_subspace_state": guided_subspace.state_dict(),
                 "emitter_pool_state": emitter_pool.state_dict(),
+                "traj_buffer_state": None if traj_buffer is None else traj_buffer.state_dict(),
+                "traj_critic_state": None if traj_critic is None else traj_critic.extra_state_dict(),
                 "next_iter_num": int(next_iter_num),
                 "orig_warmup_iters": int(warmup_iters),
                 "schedule_iters": int(schedule_iters),
@@ -1094,6 +1143,7 @@ def train(argv=None):
             exp_slice = (0, 0)
             gt_slice = (0, 0)
             fresh_slice = (0, 0)
+            traj_slice = (0, 0)
             idx_anchor = -1
 
             if is_warmup:
@@ -1330,7 +1380,51 @@ def train(argv=None):
                     parts.append(gf_pols)
                     cursor += n_global_fresh
 
-                if do_gt or n_global_fresh > 0:
+                # (d) Trajectory-informed actor-gradient candidates (Approach A: Twin-Q / Approach B: World-Model + Q)
+                if traj_critic is not None and traj_buffer is not None and len(traj_buffer) >= 256:
+                    is_wm = isinstance(traj_critic, WorldModelQCritic)
+                    tr_specs = ((8, 0.04), (18, 0.10), (32, 0.20)) if is_wm else ((10, 0.04), (25, 0.10), (45, 0.20))
+                    tj_cands = []
+                    for n_st, rel_r in tr_specs:
+                        tj_cands.append(
+                            traj_critic.optimize_policy_params(
+                                init_theta=theta,
+                                policy_kwargs=policy_kwargs,
+                                buffer=traj_buffer,
+                                obs_mean=obs_mean,
+                                obs_std=obs_std,
+                                device=device,
+                                num_steps=n_st,
+                                lr=args.traj_actor_lr,
+                                max_rel_radius=rel_r,
+                            )
+                        )
+                    ss_init = None
+                    if (not args.no_map_elites) and len(map_archive) >= 2:
+                        ss_pick = map_archive.sample_stepping_stone()
+                        if ss_pick is not None:
+                            ss_init = ss_pick[1]
+                    if ss_init is None:
+                        ss_init = make_random_policy_params(1, policy_kwargs, policy_cls=policy_cls)[0]
+                    tj_cands.append(
+                        traj_critic.optimize_policy_params(
+                            init_theta=ss_init,
+                            policy_kwargs=policy_kwargs,
+                            buffer=traj_buffer,
+                            obs_mean=obs_mean,
+                            obs_std=obs_std,
+                            device=device,
+                            num_steps=20 if is_wm else 25,
+                            lr=args.traj_actor_lr,
+                            max_rel_radius=0.25,
+                        )
+                    )
+                    traj_pols = torch.stack(tj_cands, dim=0)
+                    traj_slice = (cursor, cursor + traj_pols.shape[0])
+                    parts.append(traj_pols)
+                    cursor += traj_pols.shape[0]
+
+                if do_gt or n_global_fresh > 0 or (traj_slice[1] > traj_slice[0]):
                     # Anchor current theta on identical CRN seeds for strict head-to-head leap acceptance.
                     idx_anchor = cursor
                     parts.append(theta.unsqueeze(0))
@@ -1352,6 +1446,7 @@ def train(argv=None):
                 encoder_cpu.eval()
 
             collect_trajs = world_model is not None and not encoder_frozen
+            collect_traj_transitions = (traj_critic is not None) and (encoder_cpu is None)
             collect_bdesc = use_qd_explorer and (not is_cnn) and (world_model is None)
             if encoder_cpu is None:
                 trajectories, mean_returns, _ = rollout_manager.rollout_flat(
@@ -1361,7 +1456,7 @@ def train(argv=None):
                     deterministic=deterministic,
                     episodes_per_policy=args.episodes_per_policy,
                     base_seed=args.seed * 10000 + iter_num * 1000,
-                    collect_trajectories=False,
+                    collect_trajectories=collect_traj_transitions,
                     shared_env_seeds=not args.no_shared_eval_seeds,
                     action_type=env_info["action_type"],
                     action_low=env_info["action_low"],
@@ -1373,6 +1468,7 @@ def train(argv=None):
                     obs_std=obs_std,
                     collect_behavior_desc=collect_bdesc,
                     collect_obs_stats=use_online_obs_norm,
+                    traj_max_steps_per_ep=args.traj_max_steps_per_ep if collect_traj_transitions else None,
                 )
             else:
                 policies = build_policies_from_flat(
@@ -1424,6 +1520,51 @@ def train(argv=None):
                     ema_oos_r = oos_r if post_iter == 1 else (0.75 * ema_oos_r + 0.25 * oos_r)
 
             # 4. Update replay buffer & MAP-Elites stepping-stone archive.
+            tj_r = float("nan")
+            if (
+                traj_critic is not None
+                and traj_buffer is not None
+                and (not is_warmup)
+                and len(traj_buffer) >= 256
+                and (post_iter <= 5 or post_iter % 5 == 0)
+            ):
+                tj_eval_n = min(24, 2 * n_pairs, candidate_params.shape[0])
+                eval_s = traj_buffer.sample_states(min(64, len(traj_buffer)), device=device, init_frac=0.5)
+                tj_scores = traj_critic.score_policies(
+                    flat_params_batch=candidate_params[:tj_eval_n],
+                    policy_kwargs=policy_kwargs,
+                    eval_states_raw=eval_s,
+                    obs_mean=obs_mean,
+                    obs_std=obs_std,
+                    device=device,
+                )
+                tj_r = pearson_corr(tj_scores, returns_tensor[:tj_eval_n])
+
+            if collect_traj_transitions and traj_buffer is not None and trajectories:
+                traj_buffer.add_trajectories(trajectories)
+                if traj_critic is not None and len(traj_buffer) >= 128:
+                    if isinstance(traj_critic, WorldModelQCritic):
+                        traj_critic.train_steps(
+                            buffer=traj_buffer,
+                            anchor_theta=theta,
+                            policy_kwargs=policy_kwargs,
+                            obs_mean=obs_mean,
+                            obs_std=obs_std,
+                            device=device,
+                            q_updates=args.traj_q_updates,
+                            wm_updates=args.traj_wm_updates,
+                        )
+                    else:
+                        traj_critic.train_steps(
+                            buffer=traj_buffer,
+                            anchor_theta=theta,
+                            policy_kwargs=policy_kwargs,
+                            obs_mean=obs_mean,
+                            obs_std=obs_std,
+                            device=device,
+                            num_updates=args.traj_q_updates,
+                        )
+
             replay_buffer.add_batch(candidate_params, returns_tensor)
             if (not args.no_map_elites) and ep_lengths is not None:
                 map_archive.add_batch(
@@ -1514,19 +1655,21 @@ def train(argv=None):
                         theta_exp = emitter_pool.slots[0]["theta"].clone()
                         v_mom_exp = emitter_pool.slots[0]["v_mom"].clone()
             else:
-                # Check if any direct Graph Transformer ascent candidate strictly beat anchor on CRN seeds.
+                # Check if any direct Graph Transformer or Trajectory Critic candidate strictly beat anchor on CRN seeds.
                 if idx_anchor >= 0:
                     anc_ret = float(returns_tensor[idx_anchor].item())
-                    gt_start = gt_slice[0] if gt_slice[1] > gt_slice[0] else fresh_slice[0]
+                    non_empty_starts = [sl[0] for sl in (gt_slice, fresh_slice, traj_slice) if sl[1] > sl[0]]
+                    gt_start = min(non_empty_starts) if non_empty_starts else idx_anchor
                     gt_end = idx_anchor
                     if gt_end > gt_start:
                         gt_block = returns_tensor[gt_start:gt_end]
                         best_gt_rel = int(torch.argmax(gt_block).item())
                         best_gt_ret = float(gt_block[best_gt_rel].item())
                         pair_mean_r = float(returns_tensor[: 2 * n_main_pairs].mean().item())
-                        margin = max(0.05, 0.015 * abs(anc_ret))
+                        margin = max(0.15, 0.02 * abs(anc_ret))
                         if best_gt_ret > max(anc_ret, pair_mean_r) + margin:
-                            cand_theta = candidate_params[gt_start + best_gt_rel].clone()
+                            win_abs_idx = gt_start + best_gt_rel
+                            cand_theta = candidate_params[win_abs_idx].clone()
                             confirmed = True
                             if args.episodes_per_policy < 5 and encoder_cpu is None:
                                 _, ver_rets, _ = rollout_manager.rollout_flat(
@@ -1551,7 +1694,10 @@ def train(argv=None):
                             if confirmed:
                                 theta = cand_theta
                                 v_mom.mul_(0.5)
-                                gt_wins += 1
+                                if traj_slice[0] <= win_abs_idx < traj_slice[1]:
+                                    traj_wins += 1
+                                else:
+                                    gt_wins += 1
                                 gt_leaped = True
 
                 if (not gt_leaped) and eps_main is not None:
@@ -1815,11 +1961,16 @@ def train(argv=None):
                     if use_qd_explorer
                     else f" map={len(map_archive)}"
                 )
+                tj_tag = (
+                    f" tj_r={tj_r:+.2f} tj_wins={traj_wins:2d}"
+                    if traj_critic is not None
+                    else ""
+                )
                 print(
                     f"[iter {iter_num:03d}] mean={float(returns_tensor.mean()):7.1f} "
                     f"elite={elite_m:7.1f} local={pair_m:7.1f} fresh={fresh_m:7.1f} rand={rand_m:7.1f} "
                     f"best_opt={best_return:7.1f} | c_loss={critic_loss_avg:.3f} "
-                    f"oos_r={oos_r:+.3f} ema_r={ema_oos_r:+.2f} gt_wins={gt_wins:2d} "
+                    f"oos_r={oos_r:+.3f} ema_r={ema_oos_r:+.2f} gt_wins={gt_wins:2d}{tj_tag} "
                     f"arch={len(diversity_archive):3d}{qd_tag} | buf={len(replay_buffer)}",
                     flush=True,
                 )
