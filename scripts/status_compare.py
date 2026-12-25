@@ -112,8 +112,8 @@ def get_active_runs() -> tuple[list[str], int]:
             m_dir = re.search(r"--save-dir\s+(\S+)", line)
             if m_env and m_dir:
                 active.append(f"{m_dir.group(1).replace('checkpoints/', '')}")
-        elif "while kill -0" in line and "run_pevf_suite.py" in line:
-            queued += line.count("run_pevf_suite.py")
+        elif "run_pevf_suite.py" in line and ("while kill -0" in line or ";" in line):
+            queued += max(0, line.count("run_pevf_suite.py") - (1 if "bash -c --" in line else 0))
     return sorted(set(active)), queued
 
 
@@ -141,7 +141,7 @@ def fmt_delta(v: float | None, base: float | None, env: str) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--prefixes", nargs="*", default=["r20_", "r21_v2_", "r21_v3_", "r21_v4_"])
+    parser.add_argument("--prefixes", nargs="*", default=["r20_", "r21_v2_", "r21_v3_", "r21_v4_", "r21_v5_"])
     parser.add_argument("--out-json", type=str, default="checkpoints/r21_comparison_summary.json")
     args = parser.parse_args()
 
