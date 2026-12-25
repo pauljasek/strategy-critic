@@ -107,19 +107,34 @@ class SequenceTrajectoryBuffer:
             if p_idx < 0 or p_idx >= candidate_params.shape[0]:
                 continue
             act_cols = 1 if self.action_type == "discrete" else self.action_dim
+            act_t = torch.as_tensor(traj["action"], dtype=torch.float32).reshape(n, act_cols).cpu().clone()
+            rtg_t = torch.as_tensor(traj["rtg"], dtype=torch.float32).reshape(n).cpu().clone()
+            init_act = (
+                torch.as_tensor(traj["init_action"], dtype=torch.float32).reshape(act_cols).cpu().clone()
+                if "init_action" in traj
+                else act_t[0].clone()
+            )
+            init_rtg = (
+                torch.as_tensor(traj["init_rtg"], dtype=torch.float32).reshape(()).cpu().clone()
+                if "init_rtg" in traj
+                else rtg_t[0].clone()
+            )
             entry = {
                 "obs": o.cpu().clone(),
                 "next_obs": torch.as_tensor(traj["next_obs"], dtype=torch.float32).reshape(n, self.obs_dim).cpu().clone(),
-                "action": torch.as_tensor(traj["action"], dtype=torch.float32).reshape(n, act_cols).cpu().clone(),
+                "action": act_t,
                 "reward": torch.as_tensor(traj["reward"], dtype=torch.float32).reshape(n).cpu().clone(),
                 "terminated": torch.as_tensor(traj["terminated"], dtype=torch.float32).reshape(n).cpu().clone(),
-                "rtg": torch.as_tensor(traj["rtg"], dtype=torch.float32).reshape(n).cpu().clone(),
+                "rtg": rtg_t,
                 "mc_mask": (
                     torch.as_tensor(traj["mc_mask"], dtype=torch.float32).reshape(n).cpu().clone()
                     if "mc_mask" in traj
                     else torch.ones(n, dtype=torch.float32)
                 ),
                 "init_obs": torch.as_tensor(traj.get("init_obs", o[0]), dtype=torch.float32).reshape(self.obs_dim).cpu().clone(),
+                "init_action": init_act,
+                "init_rtg": init_rtg,
+                "is_switched_seg": torch.tensor(int(traj.get("is_switched_seg", 0)), dtype=torch.int64),
                 "params": candidate_params[p_idx].detach().cpu().float().clone(),
             }
             if len(self.episodes) < self.max_episodes:
@@ -133,6 +148,41 @@ class SequenceTrajectoryBuffer:
             added += n
         return added
 
+    def sample_init_obs(self, batch_size: int, device: torch.device) -> torch.Tensor:
+        """Sample true episode initial states s_0 ~ rho_0 [batch_size, obs_dim] (preferring un-switched episodes)."""
+        n_eps = len(self.episodes)
+        if n_eps == 0:
+            return torch.zeros((0, self.obs_dim), dtype=torch.float32, device=device)
+        unswitched = [i for i, ep in enumerate(self.episodes) if int(ep.get("is_switched_seg", 0)) == 0]
+        src = unswitched if unswitched else list(range(n_eps))
+        picks = [src[int(torch.randint(0, len(src), (1,)).item())] for _ in range(batch_size)]
+        return torch.stack([self.episodes[i]["init_obs"] for i in picks], dim=0).to(device)
+
+    def sample_rtgs(self, max_samples: int = 2048) -> torch.Tensor:
+        """Collect discounted RTG samples across buffer episodes to fit the single consistent state-Q normalizer."""
+        n_eps = len(self.episodes)
+        if n_eps == 0:
+            return torch.zeros((1,), dtype=torch.float32)
+        per_ep = max(4, max_samples // n_eps)
+        chunks = []
+        for ep in self.episodes:
+            rtg = ep["rtg"]
+            ep_mask = ep.get("mc_mask")
+            if ep_mask is not None:
+                valid = rtg[ep_mask > 0.5]
+            else:
+                valid = rtg
+            if valid.numel() == 0:
+                continue
+            if valid.numel() <= per_ep:
+                chunks.append(valid)
+            else:
+                idx = torch.linspace(0, valid.numel() - 1, steps=per_ep).long()
+                chunks.append(valid[idx])
+        if not chunks:
+            return torch.zeros((1,), dtype=torch.float32)
+        return torch.cat(chunks, dim=0)
+
     def sample_states(self, batch_size: int, device: torch.device, init_frac: float = 0.25) -> torch.Tensor:
         """Sample a mix of episode-initial states and visited trajectory states [batch_size, obs_dim]."""
         n_eps = len(self.episodes)
@@ -142,8 +192,7 @@ class SequenceTrajectoryBuffer:
         n_buf = batch_size - n_init
         out = []
         if n_init > 0:
-            ep_ids = torch.randint(0, n_eps, (n_init,)).tolist()
-            out.append(torch.stack([self.episodes[i]["init_obs"] for i in ep_ids], dim=0))
+            out.append(self.sample_init_obs(n_init, device=torch.device("cpu")))
         if n_buf > 0:
             ep_ids = torch.randint(0, n_eps, (n_buf,)).tolist()
             picks = []
@@ -165,18 +214,22 @@ class SequenceTrajectoryBuffer:
         action_high: np.ndarray | None,
         device: torch.device,
     ) -> dict[str, torch.Tensor]:
-        """Sample B policies with M on-policy MC transitions + M_td cross-policy off-policy TD transitions each."""
+        """Sample B policies with initial-state (s0, a0, G0) + M interior MC transitions + M_td cross-policy TD transitions."""
         n_eps = len(self.episodes)
         b_size = min(num_policies, n_eps)
         ep_ids = torch.randint(0, n_eps, (b_size,)).tolist()
 
         params_list = []
+        init_obs_l, init_act_l, init_rtg_l = [], [], []
         mc_obs_l, mc_act_l, mc_rtg_l, mc_mask_l = [], [], [], []
         td_obs_l, td_act_l, td_rew_l, td_nobs_l, td_term_l = [], [], [], [], []
 
         for eid in ep_ids:
             ep = self.episodes[eid]
             params_list.append(ep["params"])
+            init_obs_l.append(ep["init_obs"])
+            init_act_l.append(ep.get("init_action", ep["action"][0]))
+            init_rtg_l.append(ep.get("init_rtg", ep["rtg"][0]))
             n_t = ep["obs"].shape[0]
             mc_idx = torch.randint(0, n_t, (mc_states_per_pol,))
             mc_obs_l.append(ep["obs"][mc_idx])
@@ -203,6 +256,10 @@ class SequenceTrajectoryBuffer:
             td_term_l.append(torch.stack(t_b, dim=0))
 
         flat_params = torch.stack(params_list, dim=0).to(device)
+        init_obs = normalize_obs_tensor(torch.stack(init_obs_l, dim=0).to(device), obs_mean, obs_std)
+        init_act = normalize_action_tensor(torch.stack(init_act_l, dim=0).to(device), self.action_type, self.action_dim, action_low, action_high)
+        init_rtg = torch.stack(init_rtg_l, dim=0).to(device)
+
         mc_obs = normalize_obs_tensor(torch.stack(mc_obs_l, dim=0).to(device), obs_mean, obs_std)
         mc_act = normalize_action_tensor(torch.stack(mc_act_l, dim=0).to(device), self.action_type, self.action_dim, action_low, action_high)
         mc_rtg = torch.stack(mc_rtg_l, dim=0).to(device)
@@ -216,6 +273,9 @@ class SequenceTrajectoryBuffer:
 
         return {
             "flat_params": flat_params,
+            "init_obs": init_obs,
+            "init_act": init_act,
+            "init_rtg": init_rtg,
             "mc_obs": mc_obs,
             "mc_act": mc_act,
             "mc_rtg": mc_rtg,
@@ -741,10 +801,11 @@ def train_unified_state_critic_steps(
     gamma: float = 0.99,
     lcb_beta: float = 0.5,
     grad_clip: float = 2.0,
+    rank_loss_weight: float = 0.5,
 ) -> dict[str, float]:
-    """High-UTD training for the unified state-conditioned StrategyCriticEnsemble.
+    """High-UTD training for the unified single-head state-conditioned StrategyCriticEnsemble.
 
-    Phase 1: Joint Graph Transformer + state-Q updates (so GT readout learns trajectory-aware features).
+    Phase 1: Joint Graph Transformer + state-Q updates (Initial-state RankNet+Huber + MC RTG + cross-policy TD).
     Phase 2: Fast state-head-only updates over cached policy embeddings (achieving ~50k transition updates/iter on CPU).
     """
     if len(buffer) < 4 or not critic.has_state_critic:
@@ -782,6 +843,10 @@ def train_unified_state_critic_steps(
                 gamma=gamma,
                 td_lcb_beta=lcb_beta,
                 mc_mask=batch.get("mc_mask"),
+                init_norm_obs=batch.get("init_obs"),
+                init_act_norm=batch.get("init_act"),
+                init_raw_rtg=batch.get("init_rtg"),
+                rank_loss_weight=rank_loss_weight,
             )
             loss.backward()
             if grad_clip > 0.0:
@@ -807,10 +872,14 @@ def train_unified_state_critic_steps(
             sub_eids = [cache_eids[int(k)] for k in sub_idx.tolist()]
             flat_p = cache_params[sub_idx]
 
+            init_obs_l, init_act_l, init_rtg_l = [], [], []
             mc_obs_l, mc_act_l, mc_rtg_l, mc_mask_l = [], [], [], []
             td_obs_l, td_act_l, td_rew_l, td_nobs_l, td_term_l = [], [], [], [], []
             for eid in sub_eids:
                 ep = buffer.episodes[eid]
+                init_obs_l.append(ep["init_obs"])
+                init_act_l.append(ep.get("init_action", ep["action"][0]))
+                init_rtg_l.append(ep.get("init_rtg", ep["rtg"][0]))
                 n_t = ep["obs"].shape[0]
                 mi = torch.randint(0, n_t, (mc_states_per_pol,))
                 mc_obs_l.append(ep["obs"][mi])
@@ -835,6 +904,11 @@ def train_unified_state_critic_steps(
                 td_nobs_l.append(torch.stack(no_b, dim=0))
                 td_term_l.append(torch.stack(t_b, dim=0))
 
+            init_obs = normalize_obs_tensor(torch.stack(init_obs_l, dim=0).to(device), obs_mean, obs_std)
+            init_act = normalize_action_tensor(
+                torch.stack(init_act_l, dim=0).to(device), buffer.action_type, buffer.action_dim, action_low, action_high
+            )
+            init_rtg = torch.stack(init_rtg_l, dim=0).to(device)
             mc_obs = normalize_obs_tensor(torch.stack(mc_obs_l, dim=0).to(device), obs_mean, obs_std)
             mc_act = normalize_action_tensor(
                 torch.stack(mc_act_l, dim=0).to(device), buffer.action_type, buffer.action_dim, action_low, action_high
@@ -865,6 +939,10 @@ def train_unified_state_critic_steps(
                     gamma=gamma,
                     td_lcb_beta=lcb_beta,
                     mc_mask=mc_mask,
+                    init_norm_obs=init_obs,
+                    init_act_norm=init_act,
+                    init_raw_rtg=init_rtg,
+                    rank_loss_weight=rank_loss_weight,
                 )
                 loss.backward()
                 if grad_clip > 0.0 and member.state_q_head is not None:
@@ -895,8 +973,9 @@ def score_policies_unified(
     rssm: DreamerRSSM | None = None,
     horizon: int = 6,
     lcb_beta: float = 0.0,
+    gamma: float = 0.99,
 ) -> torch.Tensor:
-    """Out-of-sample evaluation of candidate policies using unified V_psi(s, theta) or Dreamer RSSM + live V_psi(s_H, theta)."""
+    """Out-of-sample evaluation of candidate policies using unified V_psi(s_0, theta) or Dreamer RSSM + live V_psi(s_H, theta)."""
     critic.eval()
     if rssm is not None:
         rssm.eval()
@@ -911,9 +990,10 @@ def score_policies_unified(
                 z0=z0,
                 s0_obs=s0_obs,
                 horizon=horizon,
+                gamma=gamma,
                 lcb_beta=lcb_beta,
             ).cpu()
-    raw_s = buffer.sample_states(48, device=device, init_frac=0.5)
+    raw_s = buffer.sample_init_obs(24, device=device)
     norm_s = normalize_obs_tensor(raw_s, obs_mean, obs_std)
     v_mean, _, v_lcb = critic.forward_state_v_lcb(flat_params_batch.to(device), norm_s, lcb_beta=lcb_beta, target=False)
     return (v_lcb if lcb_beta > 0.0 else v_mean).mean(dim=-1).cpu()

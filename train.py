@@ -611,6 +611,7 @@ def parse_args(argv=None):
 
     # Unified parameter-and-state-conditioned Strategy Critic (Path A: pavf) + Dreamer-v3 RSSM World Model (Path B: rssm)
     parser.add_argument("--traj-critic-mode", type=str, default="none", choices=["none", "pavf", "rssm"], help="Unified trajectory mode: none, pavf (single state-conditioned Q_psi(s,a,theta) + node probes), or rssm (unified Q_psi + Dreamer-v3 RSSM live-bootstrapped imagination)")
+    parser.add_argument("--gamma", type=float, default=0.99, help="Consistent discount factor used across unified state-conditioned critic, RTGs, GAE, RSSM, and switch bootstrapping")
     parser.add_argument("--use-node-probes", action="store_true", help="Attach differentiable trajectory probe activation moments to hidden graph nodes (auto-enabled for pavf/rssm)")
     parser.add_argument("--traj-max-episodes", type=int, default=400, help="Ring buffer capacity in contiguous trajectory episodes")
     parser.add_argument("--traj-hidden-dim", type=int, default=128, help="Hidden width of unified state-action head and RSSM")
@@ -1119,7 +1120,10 @@ def train(argv=None):
 
         if use_node_probes and (not args.resume_from) and ref_obs.shape[0] > 0:
             probe_n = min(16, int(ref_obs.shape[0]))
-            critic.set_probe_obs(normalize_obs_tensor(ref_obs[:probe_n].to(device), obs_mean, obs_std))
+            norm_ref = normalize_obs_tensor(ref_obs[:probe_n].to(device), obs_mean, obs_std)
+            critic.set_probe_obs(norm_ref)
+            if use_traj_state:
+                critic.set_init_obs(norm_ref)
 
         # Seed archive immediately only when resuming from a legacy checkpoint without an archive snapshot.
         if args.resume_from and (not resumed_archive) and start_iter >= warmup_iters and ref_obs.shape[0] > 0 and world_model is None:
@@ -1504,6 +1508,7 @@ def train(argv=None):
                             num_steps=20,
                             lr=args.traj_actor_lr,
                             horizon=args.traj_wm_horizon,
+                            gamma=args.gamma,
                             lcb_beta=args.lcb_beta,
                             max_step_radii=tj_radii,
                             param_scale=param_scale,
@@ -1616,6 +1621,7 @@ def train(argv=None):
                     traj_max_steps_per_ep=args.traj_max_steps_per_ep if collect_traj_transitions else None,
                     action_noise_stds=per_pol_noise,
                     deterministics=per_pol_det,
+                    traj_gamma=args.gamma,
                 )
             else:
                 policies = build_policies_from_flat(
@@ -1643,6 +1649,22 @@ def train(argv=None):
             )
             returns_tensor = torch.tensor(mean_returns, dtype=torch.float32)
 
+            # Compute per-policy discounted initial returns G_0 (consistent with args.gamma!) for state-critic OOS eval
+            disc_returns_tensor = returns_tensor
+            if use_traj_state and trajectories:
+                d_sums = torch.zeros_like(returns_tensor)
+                d_cnts = torch.zeros_like(returns_tensor)
+                for tr in trajectories:
+                    p_i = int(torch.as_tensor(tr.get("policy_idx", -1)).item())
+                    if 0 <= p_i < d_sums.shape[0]:
+                        g0 = float(torch.as_tensor(tr.get("init_rtg", tr["rtg"][0])).item())
+                        d_sums[p_i] += g0
+                        d_cnts[p_i] += 1.0
+                valid_d = d_cnts > 0
+                if valid_d.any():
+                    disc_returns_tensor = returns_tensor.clone()
+                    disc_returns_tensor[valid_d] = d_sums[valid_d] / d_cnts[valid_d]
+
             iter_best_idx = int(torch.argmax(returns_tensor).item())
             iter_best_ret = float(returns_tensor[iter_best_idx].item())
             if iter_best_ret > best_return:
@@ -1661,7 +1683,8 @@ def train(argv=None):
                         )
                         m_list.append(pm.cpu())
                     oos_mean = torch.cat(m_list, dim=0)
-                    oos_r = pearson_corr(oos_mean, critic.transform_return(returns_tensor[:eval_n]))
+                    oos_target = disc_returns_tensor[:eval_n] if use_traj_state else returns_tensor[:eval_n]
+                    oos_r = pearson_corr(oos_mean, critic.transform_return(oos_target))
                 critic.train()
                 if math.isfinite(oos_r):
                     ema_oos_r = oos_r if post_iter == 1 else (0.75 * ema_oos_r + 0.25 * oos_r)
@@ -1687,11 +1710,16 @@ def train(argv=None):
                     device=device,
                     rssm=rssm_wm,
                     horizon=args.traj_wm_horizon,
+                    gamma=args.gamma,
                 )
-                tj_r = pearson_corr(tj_scores, critic.transform_return(returns_tensor[:tj_eval_n]))
+                tj_r = pearson_corr(tj_scores, critic.transform_return(disc_returns_tensor[:tj_eval_n]))
 
             if collect_traj_transitions and traj_buffer is not None and trajectories:
                 traj_buffer.add_trajectories(trajectories, candidate_params)
+                if len(traj_buffer) >= 4:
+                    init_raw = traj_buffer.sample_init_obs(16, device=device)
+                    if init_raw.shape[0] > 0:
+                        critic.set_init_obs(normalize_obs_tensor(init_raw, obs_mean, obs_std))
                 if (
                     use_node_probes
                     and len(traj_buffer) >= 4
@@ -1736,6 +1764,7 @@ def train(argv=None):
                     action_noise_std=args.action_noise_std,
                     obs_mean=obs_mean,
                     obs_std=obs_std,
+                    traj_gamma=args.gamma,
                 )
                 if sw_rets:
                     last_switch_eval = float(np.mean(sw_rets))
@@ -1749,6 +1778,7 @@ def train(argv=None):
                         obs_std=obs_std,
                         device=device,
                         bootstrap_mode=args.switch_bootstrap,
+                        gamma=args.gamma,
                     )
                     if args.switch_distill:
                         ref_bar = float(returns_tensor[idx_anchor].item()) if idx_anchor >= 0 else float(returns_tensor.mean().item())
@@ -1777,10 +1807,46 @@ def train(argv=None):
                     state_descs=bdescs,
                 )
 
-            # 5. Compute-balanced critic training (thorough during warmup, fast periodic RankNet+Huber post-warmup).
+            # 5. Unified Critic Training:
+            #    - When state-conditioned critic is active (use_traj_state): ONE single head (StateActionQHead) with ONE consistent gamma & normalizer!
+            #    - Legacy / CNN episode-only mode (not use_traj_state): uses readout_heads on episode returns.
             do_critic_train = is_warmup or (post_iter <= 6) or (post_iter % args.critic_update_every == 0)
             critic_loss_avg = float("nan")
-            if do_critic_train and len(replay_buffer) >= min(args.critic_batch_size, 8):
+            if use_traj_state:
+                if traj_buffer is not None and len(traj_buffer) >= 4:
+                    rtg_stats = traj_buffer.sample_rtgs(2048)
+                    if rtg_stats.numel() >= 4:
+                        critic.set_return_stats_from_raw(rtg_stats)
+                    n_joint = (args.traj_joint_updates * 2) if is_warmup else args.traj_joint_updates
+                    sc_metrics = train_unified_state_critic_steps(
+                        critic=critic,
+                        critic_optimizers=critic_optimizers,
+                        state_head_optimizers=state_head_optimizers,
+                        buffer=traj_buffer,
+                        obs_mean=obs_mean,
+                        obs_std=obs_std,
+                        action_low=env_info["action_low"],
+                        action_high=env_info["action_high"],
+                        device=device,
+                        joint_updates=n_joint,
+                        head_updates=args.traj_head_updates,
+                        gamma=args.gamma,
+                        lcb_beta=args.lcb_beta,
+                        grad_clip=args.critic_grad_clip,
+                        rank_loss_weight=args.rank_loss_weight,
+                    )
+                    critic_loss_avg = float(sc_metrics["state_q_loss"])
+                    if rssm_wm is not None:
+                        rssm_wm.train_steps(
+                            buffer=traj_buffer,
+                            obs_mean=obs_mean,
+                            obs_std=obs_std,
+                            action_low=env_info["action_low"],
+                            action_high=env_info["action_high"],
+                            device=device,
+                            num_updates=args.traj_wm_updates,
+                        )
+            elif do_critic_train and len(replay_buffer) >= min(args.critic_batch_size, 8):
                 critic.set_return_stats_from_raw(replay_buffer.returns[: len(replay_buffer)])
                 critic.train()
                 n_updates = (args.critic_updates_per_iter * 3) if is_warmup else args.critic_updates_per_iter
@@ -1807,35 +1873,6 @@ def train(argv=None):
                         c_losses.append(metrics["total_loss"])
                 critic_loss_avg = sum(c_losses) / max(1, len(c_losses))
 
-            if use_traj_state and traj_buffer is not None and len(traj_buffer) >= 4:
-                if (not do_critic_train) and len(replay_buffer) >= 8:
-                    critic.set_return_stats_from_raw(replay_buffer.returns[: len(replay_buffer)])
-                train_unified_state_critic_steps(
-                    critic=critic,
-                    critic_optimizers=critic_optimizers,
-                    state_head_optimizers=state_head_optimizers,
-                    buffer=traj_buffer,
-                    obs_mean=obs_mean,
-                    obs_std=obs_std,
-                    action_low=env_info["action_low"],
-                    action_high=env_info["action_high"],
-                    device=device,
-                    joint_updates=args.traj_joint_updates,
-                    head_updates=args.traj_head_updates,
-                    lcb_beta=args.lcb_beta,
-                    grad_clip=args.critic_grad_clip,
-                )
-                if rssm_wm is not None:
-                    rssm_wm.train_steps(
-                        buffer=traj_buffer,
-                        obs_mean=obs_mean,
-                        obs_std=obs_std,
-                        action_low=env_info["action_low"],
-                        action_high=env_info["action_high"],
-                        device=device,
-                        num_updates=args.traj_wm_updates,
-                    )
-
             # R20: Update diverse persistent PeVFA-SAC / TD3 / PPO actors using unified Graph-Transformer Q_psi(s, a, theta)
             if rl_pop is not None and (not is_warmup) and traj_buffer is not None and len(traj_buffer) >= 4:
                 if args.rl_algo == "ppo":
@@ -1853,6 +1890,7 @@ def train(argv=None):
                         obs_std=obs_std,
                         action_low=env_info["action_low"],
                         action_high=env_info["action_high"],
+                        gamma=args.gamma,
                         param_scale=param_scale,
                     )
                 else:

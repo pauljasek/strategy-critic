@@ -410,6 +410,8 @@ def rollout_worker_fn(args):
                 "truncated": np.array([d[5] for d in steps_out], dtype=np.float32),
                 "rtg": rtgs_out.astype(np.float32),
                 "init_obs": np.asarray(steps[0][0], dtype=np.float32),
+                "init_action": np.asarray(steps[0][2], dtype=np.float32),
+                "init_rtg": np.array(rtgs[0], dtype=np.float32),
                 "policy_idx": np.array(int(cfg.get("policy_idx", -1)) if has_cfg else -1, dtype=np.int64),
             }
             trajectories.append(traj)
@@ -465,6 +467,7 @@ class RolloutManager:
         traj_max_steps_per_ep: int | None = None,
         action_noise_stds: Sequence[float] | None = None,
         deterministics: Sequence[bool] | None = None,
+        traj_gamma: float = 0.99,
     ) -> tuple[list[dict], list[float], list[list[float]]]:
         """Fast FD-leak-free rollout of canonical flat PolicyModel or CNNPolicyModel parameters."""
         arr = np.asarray(
@@ -485,6 +488,7 @@ class RolloutManager:
             "collect_behavior_desc": bool(collect_behavior_desc),
             "collect_obs_stats": bool(collect_obs_stats),
             "traj_max_steps_per_ep": traj_max_steps_per_ep,
+            "traj_gamma": float(traj_gamma),
         }
         target_env_id = self.env_id if env_id is None else env_id
 

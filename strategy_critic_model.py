@@ -1012,36 +1012,11 @@ class StrategyCriticModel(nn.Module):
         )
         self.readout_dim = readout_dim
         head_hidden = max(64, d_model * 3)
-        self.readout_heads = nn.ModuleList(
-            [
-                nn.Sequential(
-                    nn.Linear(readout_dim, head_hidden),
-                    nn.GELU(),
-                    nn.Dropout(head_dropout),
-                    nn.Linear(head_hidden, head_hidden // 2),
-                    nn.GELU(),
-                    nn.Linear(head_hidden // 2, 1),
-                )
-                for _ in range(self.num_value_heads)
-            ]
-        )
-        if self.num_value_heads > 1 and self.prior_scale > 0.0:
-            self.prior_heads = nn.ModuleList(
-                [
-                    nn.Sequential(
-                        nn.Linear(readout_dim, head_hidden // 2),
-                        nn.GELU(),
-                        nn.Linear(head_hidden // 2, 1),
-                    )
-                    for _ in range(self.num_value_heads)
-                ]
-            )
-            for p in self.prior_heads.parameters():
-                p.requires_grad_(False)
-        else:
+        use_state_head = bool(self.enable_state_critic and self.state_obs_dim > 0 and self.state_action_dim > 0)
+        if use_state_head:
+            # Single unified state+parameter-conditioned head ONLY — no redundant non-state-conditioned head!
+            self.readout_heads = None
             self.prior_heads = None
-
-        if self.enable_state_critic and self.state_obs_dim > 0 and self.state_action_dim > 0:
             self.state_q_head = StateActionQHead(
                 readout_dim=readout_dim,
                 obs_dim=self.state_obs_dim,
@@ -1054,9 +1029,43 @@ class StrategyCriticModel(nn.Module):
             self.state_q_target = copy.deepcopy(self.state_q_head)
             for p in self.state_q_target.parameters():
                 p.requires_grad_(False)
+            self.num_anchor_init_states = 16
+            self.register_buffer("anchor_init_obs", torch.zeros(self.num_anchor_init_states, self.state_obs_dim, dtype=torch.float32))
+            self.register_buffer("anchor_init_obs_valid", torch.tensor(0, dtype=torch.int64))
         else:
+            self.readout_heads = nn.ModuleList(
+                [
+                    nn.Sequential(
+                        nn.Linear(readout_dim, head_hidden),
+                        nn.GELU(),
+                        nn.Dropout(head_dropout),
+                        nn.Linear(head_hidden, head_hidden // 2),
+                        nn.GELU(),
+                        nn.Linear(head_hidden // 2, 1),
+                    )
+                    for _ in range(self.num_value_heads)
+                ]
+            )
+            if self.num_value_heads > 1 and self.prior_scale > 0.0:
+                self.prior_heads = nn.ModuleList(
+                    [
+                        nn.Sequential(
+                            nn.Linear(readout_dim, head_hidden // 2),
+                            nn.GELU(),
+                            nn.Linear(head_hidden // 2, 1),
+                        )
+                        for _ in range(self.num_value_heads)
+                    ]
+                )
+                for p in self.prior_heads.parameters():
+                    p.requires_grad_(False)
+            else:
+                self.prior_heads = None
             self.state_q_head = None
             self.state_q_target = None
+            self.num_anchor_init_states = 0
+            self.register_buffer("anchor_init_obs", torch.zeros(0, dtype=torch.float32))
+            self.register_buffer("anchor_init_obs_valid", torch.tensor(0, dtype=torch.int64))
 
         self.register_buffer("return_mean", torch.tensor(float(return_mean), dtype=torch.float32))
         self.register_buffer("return_std", torch.tensor(max(float(return_std), 1e-4), dtype=torch.float32))
@@ -1110,6 +1119,24 @@ class StrategyCriticModel(nn.Module):
             picked = src.repeat(reps, 1)[:m]
         self.probe_obs.copy_(picked)
         self.probe_obs_valid.fill_(1)
+
+    def set_init_obs(self, norm_init_obs: torch.Tensor) -> None:
+        """Update fixed-shape initial-state batch S_0 [M0, D_obs] used to evaluate E_{s0}[V_psi(s0, theta)]."""
+        if self.state_q_head is None or norm_init_obs is None or norm_init_obs.numel() == 0:
+            return
+        src = norm_init_obs.detach().to(device=self.anchor_init_obs.device, dtype=torch.float32)
+        if src.ndim == 1:
+            src = src.unsqueeze(0)
+        n = src.shape[0]
+        m = self.num_anchor_init_states
+        if n >= m:
+            idx = torch.linspace(0, n - 1, steps=m, device=src.device).long()
+            picked = src[idx]
+        else:
+            reps = (m + n - 1) // n
+            picked = src.repeat(reps, 1)[:m]
+        self.anchor_init_obs.copy_(picked)
+        self.anchor_init_obs_valid.fill_(1)
 
     @torch.no_grad()
     def soft_update_state_target(self, tau: float = 0.01) -> None:
@@ -1177,8 +1204,9 @@ class StrategyCriticModel(nn.Module):
         return torch.cat(pool_parts, dim=-1)
 
     def forward_heads_from_readout(self, readout: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Compute global episode return heads [B, K] and unit embedding [B, D] from cached readout."""
+        """Compute legacy non-state-conditioned episode heads [B, K] and unit embedding [B, D]."""
         z_hat = F.normalize(readout, p=2, dim=-1, eps=1e-6)
+        assert self.readout_heads is not None, "Non-state-conditioned readout_heads disabled when state_q_head is active."
         head_outs = []
         for idx, head in enumerate(self.readout_heads):
             raw_k = head(readout).squeeze(-1)
@@ -1189,8 +1217,19 @@ class StrategyCriticModel(nn.Module):
         return preds, z_hat
 
     def forward_heads(self, flat_params: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return (all value head predictions [B, K], unit-hypersphere embedding [B, D])."""
+        """Return (all value head predictions [B, K], unit-hypersphere embedding [B, D]).
+
+        When state-conditioned critic is enabled (the unified single-head design), evaluates
+        E_{s0 in anchor_init_obs}[Q_psi(s0, pi_theta(s0), theta)] directly through StateActionQHead
+        with exact 2-term gradients w.r.t. flat_params!
+        """
         readout = self.encode_policy(flat_params)
+        if self.state_q_head is not None:
+            z_hat = F.normalize(readout, p=2, dim=-1, eps=1e-6)
+            obs_3d = self.anchor_init_obs.unsqueeze(0).expand(flat_params.shape[0], -1, -1)
+            act_dist = batched_policy_action_dist(flat_params, self.graph_spec, obs_3d, self.state_action_type)
+            q_k = self.forward_state_q_from_readout(readout, obs_3d, act_dist, target=False)  # [B, M0, K]
+            return q_k.mean(dim=1), z_hat
         return self.forward_heads_from_readout(readout)
 
     def forward_state_q_from_readout(
@@ -1256,11 +1295,18 @@ class StrategyCriticModel(nn.Module):
         td_weight: float = 0.5,
         td_lcb_beta: float = 0.5,
         mc_mask: torch.Tensor | None = None,
+        init_norm_obs: torch.Tensor | None = None,
+        init_act_norm: torch.Tensor | None = None,
+        init_raw_rtg: torch.Tensor | None = None,
+        init_weight: float = 0.5,
+        rank_loss_weight: float = 0.5,
+        rank_margin_eps: float = 0.05,
     ) -> tuple[torch.Tensor, dict[str, float]]:
-        """Blended exact MC return-to-go loss (on-policy) + cross-policy off-policy Bellman stitching loss."""
+        """Unified single-head loss: Initial-state RankNet+Huber + Interior MC RTG + Cross-Policy Off-Policy Bellman TD."""
         device = readout.device
         mc_loss = torch.tensor(0.0, device=device)
         td_loss = torch.tensor(0.0, device=device)
+        init_loss = torch.tensor(0.0, device=device)
 
         # 1. Exact unbiased MC return-to-go supervision on generating policy's own transitions
         if mc_weight > 0.0 and raw_rtg is not None and norm_obs.numel() > 0:
@@ -1273,7 +1319,38 @@ class StrategyCriticModel(nn.Module):
             else:
                 mc_loss = F.huber_loss(q_mc, t_mc, delta=2.0)
 
-        # 2. Cross-policy off-policy Bellman stitching: Q(s, a, theta) <- r + gamma*(1-d)*Q_targ_LCB(s', pi_theta(s'), theta)
+        # 2. Initial-state Huber + RankNet pairwise policy ranking directly on Q_psi(s_0, a_0, theta) -> G_0!
+        if (
+            init_weight > 0.0
+            and init_norm_obs is not None
+            and init_act_norm is not None
+            and init_raw_rtg is not None
+            and init_raw_rtg.numel() >= 2
+        ):
+            q_init_k = self.forward_state_q_from_readout(
+                readout, init_norm_obs.unsqueeze(1), init_act_norm.unsqueeze(1), target=False
+            )[:, 0, :]  # [B, K]
+            t_init = self.normalize_return(init_raw_rtg)  # [B]
+            b_size, k_heads = q_init_k.shape
+            use_boot = (self.bootstrap_prob < 1.0) and (b_size >= 6) and (k_heads > 1)
+            p_losses, r_losses = [], []
+            for k in range(k_heads):
+                pk = q_init_k[:, k]
+                if use_boot:
+                    bmask = torch.rand(b_size, device=device) < self.bootstrap_prob
+                    if int(bmask.sum().item()) < 4:
+                        bmask = torch.ones(b_size, dtype=torch.bool, device=device)
+                    pk_m, tg_m = pk[bmask], t_init[bmask]
+                else:
+                    pk_m, tg_m = pk, t_init
+                p_losses.append(F.huber_loss(pk_m, tg_m, delta=2.0))
+                if rank_loss_weight > 0.0:
+                    r_losses.append(pairwise_ranking_loss(pk_m, tg_m, margin_eps=rank_margin_eps))
+            init_huber = torch.stack(p_losses).mean()
+            init_rank = torch.stack(r_losses).mean() if r_losses else torch.tensor(0.0, device=device)
+            init_loss = init_huber + rank_loss_weight * init_rank
+
+        # 3. Cross-policy off-policy Bellman stitching: Q(s, a, theta) <- r + gamma*(1-d)*Q_targ_LCB(s', pi_theta(s'), theta)
         if td_weight > 0.0 and td_norm_obs is not None and td_next_norm_obs is not None and td_norm_obs.numel() > 0:
             q_td = self.forward_state_q_from_readout(readout, td_norm_obs, td_act_norm, target=False)  # [B, M_td, K]
             with torch.no_grad():
@@ -1294,10 +1371,11 @@ class StrategyCriticModel(nn.Module):
                 t_td = self.normalize_return(y_raw).unsqueeze(-1).expand_as(q_td)
             td_loss = F.huber_loss(q_td, t_td, delta=2.0)
 
-        total = mc_weight * mc_loss + td_weight * td_loss
+        total = mc_weight * mc_loss + td_weight * td_loss + init_weight * init_loss
         return total, {
             "mc_loss": float(mc_loss.detach().item()),
             "td_loss": float(td_loss.detach().item()),
+            "init_loss": float(init_loss.detach().item()),
             "state_q_loss": float(total.detach().item()),
         }
 
@@ -1401,6 +1479,10 @@ class StrategyCriticEnsemble(nn.Module):
     def set_probe_obs(self, norm_obs: torch.Tensor) -> None:
         for c in self.critics:
             c.set_probe_obs(norm_obs)
+
+    def set_init_obs(self, norm_init_obs: torch.Tensor) -> None:
+        for c in self.critics:
+            c.set_init_obs(norm_init_obs)
 
     def soft_update_state_target(self, tau: float = 0.01) -> None:
         for c in self.critics:

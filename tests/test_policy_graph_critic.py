@@ -1442,7 +1442,9 @@ def test_unified_state_critic_node_probes_rssm_and_resume(tmp_path):
         state_action_type="continuous",
         state_hidden_dim=32,
     )
+    assert all(c.readout_heads is None and c.prior_heads is None for c in ens.critics)
     ens.set_probe_obs(torch.randn(16, 4))
+    ens.set_init_obs(torch.randn(16, 4))
     ens.eval()
 
     perm0 = torch.randperm(6)
@@ -1451,7 +1453,7 @@ def test_unified_state_critic_node_probes_rssm_and_resume(tmp_path):
     p1 = model.flatten_parameters().detach().unsqueeze(0)
     p2 = permuted.flatten_parameters().detach().unsqueeze(0)
 
-    # Global episode-return heads must be exactly invariant to hidden-neuron permutations even with node probes!
+    # Single state-conditioned head evaluated over anchor_init_obs must be exactly invariant to hidden-neuron permutations!
     m1, s1 = ens.forward_mean_std(p1)
     m2, s2 = ens.forward_mean_std(p2)
     assert torch.allclose(m1, m2, atol=1e-5)

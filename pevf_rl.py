@@ -722,6 +722,9 @@ def ingest_switched_trajectories(
                     "rtg": targets[s_start:s_end],
                     "mc_mask": mc_mask[s_start:s_end],
                     "init_obs": obs[s_start],
+                    "init_action": action[s_start],
+                    "init_rtg": targets[s_start],
+                    "is_switched_seg": 1,
                     "policy_idx": torch.tensor(pid, dtype=torch.long),
                 }
             )
