@@ -639,6 +639,8 @@ def parse_args(argv=None):
     parser.add_argument("--subset-sigma-max", type=float, default=None, help="Upper bound of stratified log-uniform energy continuum [sigma_min, sigma_max] (e.g. 0.95)")
     parser.add_argument("--simple-random-frac", type=float, default=0.50, help="Fraction of pure random (sigma=1.0) policies in --simple-pevf fresh batch and multi_probe pool (lower e.g. 0.10 when using energy continuum)")
     parser.add_argument("--ppo-pbvf-weight", type=float, default=0.05, help="Auxiliary exact 2-term PBVF gradient weight inside PeVFA-PPO updates")
+    parser.add_argument("--rl-trust-reg", type=float, default=0.05, help="Per-iteration quadratic trust-region anchor weight for PeVFA-TD3/SAC actor updates")
+    parser.add_argument("--rl-max-delta-rms", type=float, default=0.06, help="Max per-iteration scale-normalized RMS parameter step for PeVFA-RL actors (0 disables)")
 
     # R21: Mid-episode policy switching + telescoping return bootstrap + single-policy GPI distillation
     parser.add_argument("--switch-mode", type=str, default="none", choices=["none", "explore", "gpi", "multi_probe"], help="Mid-episode policy switching mode: none, explore, gpi, or multi_probe (high-frequency random-timestep off-policy probing across a large policy pool)")
@@ -931,6 +933,8 @@ def train(argv=None):
             action_type=env_info["action_type"],
             actor_lr=args.rl_actor_lr,
             ppo_pbvf_weight=args.ppo_pbvf_weight,
+            actor_trust_reg=args.rl_trust_reg,
+            max_iter_delta_rms=args.rl_max_delta_rms,
             use_param_grad=not args.rl_no_param_grad,
             device=device,
         )
@@ -2142,10 +2146,16 @@ def train(argv=None):
                                 v_mom.mul_(0.5)
                                 if distill_slice[0] <= win_abs_idx < distill_slice[1]:
                                     distill_wins += 1
+                                    if rl_pop is not None:
+                                        rl_pop.reset_actor(0, theta)
                                 elif rl_det_slice[0] <= win_abs_idx < rl_det_slice[1]:
                                     rl_wins += 1
+                                    if rl_pop is not None and (win_abs_idx - rl_det_slice[0]) != 0:
+                                        rl_pop.reset_actor(0, theta)
                                 elif traj_slice[0] <= win_abs_idx < traj_slice[1]:
                                     traj_wins += 1
+                                    if rl_pop is not None:
+                                        rl_pop.reset_actor(0, theta)
                                 else:
                                     gt_wins += 1
                                     if rl_pop is not None:

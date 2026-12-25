@@ -1228,7 +1228,7 @@ class StrategyCriticModel(nn.Module):
             z_hat = F.normalize(readout, p=2, dim=-1, eps=1e-6)
             obs_3d = self.anchor_init_obs.unsqueeze(0).expand(flat_params.shape[0], -1, -1)
             act_dist = batched_policy_action_dist(flat_params, self.graph_spec, obs_3d, self.state_action_type)
-            q_k = self.forward_state_q_from_readout(readout, obs_3d, act_dist, target=False)  # [B, M0, K]
+            q_k = self.forward_state_v_heads_from_readout(readout, obs_3d, act_dist, target=False)  # [B, M0, K]
             return q_k.mean(dim=1), z_hat
         return self.forward_heads_from_readout(readout)
 
@@ -1244,6 +1244,29 @@ class StrategyCriticModel(nn.Module):
         if head is None:
             raise RuntimeError("State-conditioned critic head is not enabled on this StrategyCriticModel.")
         return head(readout, norm_obs, act_dist)
+
+    def forward_state_v_heads_from_readout(
+        self,
+        readout: torch.Tensor,
+        norm_obs: torch.Tensor,
+        act_dist: torch.Tensor,
+        target: bool = False,
+    ) -> torch.Tensor:
+        """Compute K-head state value V_psi(s, theta) [B, M, K] from policy readout and action/prob distribution.
+
+        - Continuous: evaluates Q_psi(s, a, theta) directly at continuous action a in [-1, 1]^A.
+        - Discrete:   evaluates exact expected Q over all A one-hot action vertices:
+                      sum_{a=0}^{A-1} pi(a | s) * Q_psi(s, e_a, theta)
+                      so StateActionQHead is never queried on out-of-distribution interior probability vectors!
+        """
+        if self.state_action_type != "discrete":
+            return self.forward_state_q_from_readout(readout, norm_obs, act_dist, target=target)
+        bsz, n_m, n_act = act_dist.shape
+        eye = torch.eye(n_act, device=norm_obs.device, dtype=norm_obs.dtype)
+        obs_exp = norm_obs.unsqueeze(2).expand(bsz, n_m, n_act, norm_obs.shape[-1]).reshape(bsz, n_m * n_act, -1)
+        act_exp = eye.view(1, 1, n_act, n_act).expand(bsz, n_m, n_act, n_act).reshape(bsz, n_m * n_act, n_act)
+        q_all = self.forward_state_q_from_readout(readout, obs_exp, act_exp, target=target).view(bsz, n_m, n_act, -1)
+        return (act_dist.unsqueeze(-1) * q_all).sum(dim=2)
 
     def forward_state_q(
         self,
@@ -1263,7 +1286,7 @@ class StrategyCriticModel(nn.Module):
         target: bool = False,
         readout: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Compute live V_psi(s, theta) = Q_psi(s, pi_theta(s), theta) -> (mean [B, M], std [B, M], lcb [B, M]).
+        """Compute live V_psi(s, theta) = E_{a~pi_theta}[Q_psi(s, a, theta)] -> (mean [B, M], std [B, M], lcb [B, M]).
 
         Fully differentiable w.r.t. BOTH flat_params (unified 2-term gradient: local action credit + global GT foresight)
         AND norm_obs (for Dreamer RSSM backpropagation through imagined terminal states).
@@ -1272,7 +1295,7 @@ class StrategyCriticModel(nn.Module):
             readout = self.encode_policy(flat_params)
         obs_3d = norm_obs.unsqueeze(0).expand(flat_params.shape[0], -1, -1) if norm_obs.ndim == 2 else norm_obs
         act_dist = batched_policy_action_dist(flat_params, self.graph_spec, obs_3d, self.state_action_type)
-        q_k = self.forward_state_q_from_readout(readout, obs_3d, act_dist, target=target)  # [B, M, K]
+        q_k = self.forward_state_v_heads_from_readout(readout, obs_3d, act_dist, target=target)  # [B, M, K]
         q_mean = q_k.mean(dim=-1)
         q_std = torch.zeros_like(q_mean) if q_k.shape[-1] <= 1 else torch.sqrt(q_k.var(dim=-1, unbiased=False) + 1e-6)
         q_lcb = q_mean - lcb_beta * q_std if (lcb_beta > 0.0 and q_k.shape[-1] > 1) else q_mean
@@ -1350,7 +1373,7 @@ class StrategyCriticModel(nn.Module):
             init_rank = torch.stack(r_losses).mean() if r_losses else torch.tensor(0.0, device=device)
             init_loss = init_huber + rank_loss_weight * init_rank
 
-        # 3. Cross-policy off-policy Bellman stitching: Q(s, a, theta) <- r + gamma*(1-d)*Q_targ_LCB(s', pi_theta(s'), theta)
+        # 3. Cross-policy off-policy Bellman stitching: Q(s, a, theta) <- r + gamma*(1-d)*V_targ_LCB(s', theta)
         if td_weight > 0.0 and td_norm_obs is not None and td_next_norm_obs is not None and td_norm_obs.numel() > 0:
             q_td = self.forward_state_q_from_readout(readout, td_norm_obs, td_act_norm, target=False)  # [B, M_td, K]
             with torch.no_grad():
@@ -1358,7 +1381,7 @@ class StrategyCriticModel(nn.Module):
                 if self.state_action_type == "continuous":
                     noise = (0.10 * torch.randn_like(next_a)).clamp(-0.25, 0.25)
                     next_a = (next_a + noise).clamp(-1.0, 1.0)
-                q_next_k = self.forward_state_q_from_readout(readout.detach(), td_next_norm_obs, next_a, target=True)
+                q_next_k = self.forward_state_v_heads_from_readout(readout.detach(), td_next_norm_obs, next_a, target=True)
                 qn_mean = q_next_k.mean(dim=-1)
                 qn_std = (
                     torch.zeros_like(qn_mean)
@@ -1537,7 +1560,7 @@ class StrategyCriticEnsemble(nn.Module):
         obs_3d = norm_obs.unsqueeze(0).expand(flat_params.shape[0], -1, -1) if norm_obs.ndim == 2 else norm_obs
         act_dist = batched_policy_action_dist(flat_params, self.graph_spec, obs_3d, self.critics[0].state_action_type)
         q_blocks = [
-            c.forward_state_q_from_readout(ro, obs_3d, act_dist, target=target)
+            c.forward_state_v_heads_from_readout(ro, obs_3d, act_dist, target=target)
             for c, ro in zip(self.critics, readouts)
         ]
         q_all = torch.cat(q_blocks, dim=-1)  # [B, M, M_ens * K]

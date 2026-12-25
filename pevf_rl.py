@@ -71,7 +71,7 @@ def _forward_state_q_with_grad_control(
     q_blocks = []
     for member in critic.critics:
         readout = member.encode_policy(params_for_enc)
-        q_blocks.append(member.forward_state_q_from_readout(readout, norm_obs_3d, act_dist_3d, target=False))
+        q_blocks.append(member.forward_state_v_heads_from_readout(readout, norm_obs_3d, act_dist_3d, target=False))
     q_all = torch.cat(q_blocks, dim=-1)  # [B, M, K_tot]
     q_mean = q_all.mean(dim=-1)
     q_std = torch.zeros_like(q_mean) if q_all.shape[-1] <= 1 else torch.sqrt(q_all.var(dim=-1, unbiased=False) + 1e-6)
@@ -133,6 +133,8 @@ class PeVFActorPopulation:
         ppo_epochs: int = 4,
         ppo_entropy_coef: float = 0.01,
         ppo_pbvf_weight: float = 0.05,
+        actor_trust_reg: float = 0.05,
+        max_iter_delta_rms: float = 0.06,
         use_param_grad: bool = True,
         device: torch.device | None = None,
     ):
@@ -148,6 +150,8 @@ class PeVFActorPopulation:
         self.ppo_epochs = max(1, int(ppo_epochs))
         self.ppo_entropy_coef = float(ppo_entropy_coef)
         self.ppo_pbvf_weight = float(ppo_pbvf_weight)
+        self.actor_trust_reg = max(0.0, float(actor_trust_reg))
+        self.max_iter_delta_rms = max(0.0, float(max_iter_delta_rms))
         self.use_param_grad = bool(use_param_grad)
         self.device = device if device is not None else torch.device("cpu")
 
@@ -237,6 +241,9 @@ class PeVFActorPopulation:
             p.requires_grad_(False)
 
         scale_dev = None if param_scale is None else param_scale.detach().to(device=self.device, dtype=torch.float32)
+        safe_scale = None if scale_dev is None else scale_dev.clamp(min=1e-3)
+        rel_scale = None if safe_scale is None else (safe_scale / safe_scale.mean().clamp(min=1e-6))
+        start_params = [p.detach().clone() for p in self.actor_params]
         losses, entropies = [], []
         try:
             for step_idx in range(num_steps):
@@ -297,7 +304,7 @@ class PeVFActorPopulation:
                             actor_loss = (-q_obj - alpha * ent).mean()
                             ent_val = ent.detach().mean()
                     else:
-                        # PeVFA-TD3: deterministic continuous action tanh(logits) or discrete expected-Q softmax
+                        # PeVFA-TD3: deterministic continuous action tanh(logits) or discrete exact expected-Q over one-hot vertices
                         act_3d = torch.tanh(logits) if self.action_type == "continuous" else F.softmax(logits, dim=-1)
                         q_m, q_s, q_obj = _forward_state_q_with_grad_control(
                             critic=critic,
@@ -313,16 +320,26 @@ class PeVFActorPopulation:
                         actor_loss = -q_obj.mean()
                         ent_val = torch.tensor(0.0, device=self.device)
 
+                    # Per-iteration trust-region anchor prevents over-optimizing into critic blind spots
+                    if self.actor_trust_reg > 0.0:
+                        diff = p_var - start_params[i]
+                        if safe_scale is not None:
+                            diff = diff / safe_scale
+                        actor_loss = actor_loss + self.actor_trust_reg * diff.pow(2).mean()
+
                     opt.zero_grad()
                     actor_loss.backward()
-                    if scale_dev is not None and p_var.grad is not None:
-                        p_var.grad.mul_(scale_dev)
                     if grad_clip > 0.0:
                         torch.nn.utils.clip_grad_norm_(
                             [p_var, ls_var] if (self.action_type == "continuous" and self.algo == "sac") else [p_var],
                             grad_clip,
                         )
+                    prev_p = p_var.detach().clone()
                     opt.step()
+                    # Apply layerwise fan-in scaling AFTER Adam so Adam's RMS denominator does not cancel it
+                    if rel_scale is not None:
+                        with torch.no_grad():
+                            p_var.copy_(prev_p + (p_var - prev_p) * rel_scale)
                     losses.append(float(actor_loss.detach().item()))
                     if self.algo == "sac":
                         entropies.append(float(ent_val.item()))
@@ -338,6 +355,16 @@ class PeVFActorPopulation:
                         self.log_alpha.clamp_(-7.0, 0.7)
 
                 self.update_steps += 1
+
+            # Soft trust-ball projection per iteration in scale-normalized coordinates
+            if self.max_iter_delta_rms > 0.0:
+                with torch.no_grad():
+                    for i, p_var in enumerate(self.actor_params):
+                        delta = p_var - start_params[i]
+                        scaled_delta = delta if safe_scale is None else (delta / safe_scale)
+                        rms = float(scaled_delta.pow(2).mean().sqrt().item())
+                        if rms > self.max_iter_delta_rms:
+                            p_var.copy_(start_params[i] + delta * (self.max_iter_delta_rms / rms))
         finally:
             for p, req in zip(critic.parameters(), prev_req):
                 p.requires_grad_(req)
@@ -373,6 +400,8 @@ class PeVFActorPopulation:
             p.requires_grad_(False)
 
         scale_dev = None if param_scale is None else param_scale.detach().to(device=self.device, dtype=torch.float32)
+        safe_scale = None if scale_dev is None else scale_dev.clamp(min=1e-3)
+        rel_scale = None if safe_scale is None else (safe_scale / safe_scale.mean().clamp(min=1e-6))
         ppo_losses, approx_kls = [], []
 
         try:
@@ -383,7 +412,8 @@ class PeVFActorPopulation:
                 p_var = self.actor_params[i]
                 ls_var = self.actor_log_stds[i]
                 opt = self.actor_optimizers[i]
-                flat_old = p_var.detach().unsqueeze(0)  # [1, P]
+                p_start = p_var.detach().clone()
+                flat_old = p_start.unsqueeze(0)  # [1, P]
 
                 obs_chunks, act_chunks, adv_chunks, old_logp_chunks = [], [], [], []
                 with torch.no_grad():
@@ -473,7 +503,7 @@ class PeVFActorPopulation:
                         surr2 = ratio.clamp(1.0 - self.ppo_clip, 1.0 + self.ppo_clip) * adv_mb
                         loss = -torch.min(surr1, surr2).mean() - self.ppo_entropy_coef * ent
 
-                        # Optional small PBVF direct weight-space auxiliary gradient (exact 2nd term)
+                        # Auxiliary off-policy PBVF direct Q_psi(s, pi_theta(s), theta) gradient (exact discrete expected-Q!)
                         if self.use_param_grad and self.ppo_pbvf_weight > 0.0:
                             pb_obs = o_mb[: min(16, o_mb.shape[0])].unsqueeze(0)
                             pb_act = batched_policy_action_dist(flat_cur, critic.graph_spec, pb_obs, self.action_type)
@@ -484,16 +514,25 @@ class PeVFActorPopulation:
 
                         opt.zero_grad()
                         loss.backward()
-                        if scale_dev is not None and p_var.grad is not None:
-                            p_var.grad.mul_(scale_dev)
                         if grad_clip > 0.0:
                             torch.nn.utils.clip_grad_norm_(
                                 [p_var, ls_var] if self.action_type == "continuous" else [p_var],
                                 grad_clip,
                             )
+                        prev_p = p_var.detach().clone()
                         opt.step()
+                        if rel_scale is not None:
+                            with torch.no_grad():
+                                p_var.copy_(prev_p + (p_var - prev_p) * rel_scale)
                         ppo_losses.append(float(loss.detach().item()))
                         approx_kls.append(float(((ratio - 1.0) - log_ratio).mean().detach().item()))
+                if self.max_iter_delta_rms > 0.0:
+                    with torch.no_grad():
+                        delta = p_var - p_start
+                        scaled_delta = delta if safe_scale is None else (delta / safe_scale)
+                        rms = float(scaled_delta.pow(2).mean().sqrt().item())
+                        if rms > self.max_iter_delta_rms:
+                            p_var.copy_(p_start + delta * (self.max_iter_delta_rms / rms))
                 self.update_steps += 1
         finally:
             for p, req in zip(critic.parameters(), prev_req):
