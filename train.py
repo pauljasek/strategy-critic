@@ -635,6 +635,9 @@ def parse_args(argv=None):
     parser.add_argument("--subset-mutation-sigma", type=float, default=0.15, help="Single constant-energy VP-SDE mutation parameter sigma0 governing random subset mutations across all subset sizes p in [p_min, 1.0]")
     parser.add_argument("--use-subset-mutations", action="store_true", help="Enable single-parameter constant-energy VP-SDE subset mutations in standard dual80/non-simple runs (isolates mutation rule on baseline)")
     parser.add_argument("--no-subset-mutations", action="store_true", help="Disable sparse subset masking (fixes p=1.0 dense VP-SDE at identical sigma0) to isolate subset vs. dense mutations")
+    parser.add_argument("--subset-sigma-min", type=float, default=None, help="Lower bound of stratified log-uniform energy continuum [sigma_min, sigma_max] (e.g. 0.02)")
+    parser.add_argument("--subset-sigma-max", type=float, default=None, help="Upper bound of stratified log-uniform energy continuum [sigma_min, sigma_max] (e.g. 0.95)")
+    parser.add_argument("--simple-random-frac", type=float, default=0.50, help="Fraction of pure random (sigma=1.0) policies in --simple-pevf fresh batch and multi_probe pool (lower e.g. 0.10 when using energy continuum)")
     parser.add_argument("--ppo-pbvf-weight", type=float, default=0.05, help="Auxiliary exact 2-term PBVF gradient weight inside PeVFA-PPO updates")
 
     # R21: Mid-episode policy switching + telescoping return bootstrap + single-policy GPI distillation
@@ -1438,18 +1441,23 @@ def train(argv=None):
                 # (c) Per-iteration diverse fresh policy batch (plain random + carrier perturbations in --simple-pevf; multi-depth ascent ladder otherwise)
                 if n_global_fresh > 0:
                     if args.simple_pevf:
-                        n_rand_s = max(2, n_global_fresh // 2)
+                        r_frac = float(np.clip(args.simple_random_frac, 0.0, 1.0))
+                        n_rand_s = int(round(n_global_fresh * r_frac))
+                        if r_frac > 0.0:
+                            n_rand_s = max(1, min(n_global_fresh, n_rand_s))
                         n_pert_s = max(0, n_global_fresh - n_rand_s)
-                        s_parts = [
-                            make_random_policy_params(
-                                n_rand_s,
-                                policy_kwargs,
-                                gains=(0.8, 1.0, math.sqrt(2.0)),
-                                output_gains=(0.05, 0.1, 0.25),
-                                output_bias_stds=(0.0, 0.05, 0.25, 0.5),
-                                policy_cls=policy_cls,
+                        s_parts = []
+                        if n_rand_s > 0:
+                            s_parts.append(
+                                make_random_policy_params(
+                                    n_rand_s,
+                                    policy_kwargs,
+                                    gains=(0.8, 1.0, math.sqrt(2.0)),
+                                    output_gains=(0.05, 0.1, 0.25),
+                                    output_bias_stds=(0.0, 0.05, 0.25, 0.5),
+                                    policy_cls=policy_cls,
+                                )
                             )
-                        ]
                         if n_pert_s > 0:
                             anchors_p = [theta]
                             if rl_pop is not None and rl_pop.initialized:
@@ -1462,6 +1470,8 @@ def train(argv=None):
                                 sigma0=args.subset_mutation_sigma,
                                 param_scale=param_scale,
                                 p_min=1.0 if args.no_subset_mutations else None,
+                                sigma_min=args.subset_sigma_min,
+                                sigma_max=args.subset_sigma_max,
                             )
                             s_parts.append(mut_pols)
                         gf_pols = torch.cat(s_parts, dim=0)
@@ -1512,6 +1522,8 @@ def train(argv=None):
                                     graph_spec=graph_spec,
                                     sigma0=args.subset_mutation_sigma,
                                     param_scale=param_scale,
+                                    sigma_min=args.subset_sigma_min,
+                                    sigma_max=args.subset_sigma_max,
                                 )
                                 for k_sm, gi in enumerate(sub_idx):
                                     gf_inits[gi] = sub_muts[k_sm]
@@ -1829,18 +1841,22 @@ def train(argv=None):
                 # multi-scale perturbed off-policy policies tested cheaply via random-timestep partial episodes!
                 if args.switch_mode == "multi_probe" and args.switch_pool_size > carrier_count:
                     n_extra = int(args.switch_pool_size) - carrier_count
-                    n_extra_rand = max(1, n_extra // 3)
+                    sw_r_frac = min(1.0 / 3.0, float(np.clip(args.simple_random_frac, 0.0, 1.0)))
+                    n_extra_rand = int(round(n_extra * sw_r_frac))
+                    if sw_r_frac > 0.0:
+                        n_extra_rand = max(1, min(n_extra, n_extra_rand))
                     n_extra_mut = max(0, n_extra - n_extra_rand)
-                    extra_r = make_random_policy_params(
-                        n_extra_rand,
-                        policy_kwargs,
-                        gains=(0.8, 1.0, math.sqrt(2.0)),
-                        output_gains=(0.05, 0.1, 0.25),
-                        output_bias_stds=(0.0, 0.05, 0.25, 0.5),
-                        policy_cls=policy_cls,
-                    )
-                    for ei in range(extra_r.shape[0]):
-                        sw_pool_list.append(extra_r[ei])
+                    if n_extra_rand > 0:
+                        extra_r = make_random_policy_params(
+                            n_extra_rand,
+                            policy_kwargs,
+                            gains=(0.8, 1.0, math.sqrt(2.0)),
+                            output_gains=(0.05, 0.1, 0.25),
+                            output_bias_stds=(0.0, 0.05, 0.25, 0.5),
+                            policy_cls=policy_cls,
+                        )
+                        for ei in range(extra_r.shape[0]):
+                            sw_pool_list.append(extra_r[ei])
                     if n_extra_mut > 0:
                         carrier_mat = torch.stack(sw_pool_list[:carrier_count], dim=0)
                         mut_sw = generate_constant_energy_subset_mutations(
@@ -1850,6 +1866,8 @@ def train(argv=None):
                             sigma0=args.subset_mutation_sigma,
                             param_scale=param_scale,
                             p_min=1.0 if args.no_subset_mutations else None,
+                            sigma_min=args.subset_sigma_min,
+                            sigma_max=args.subset_sigma_max,
                         )
                         for mi_e in range(mut_sw.shape[0]):
                             sw_pool_list.append(mut_sw[mi_e])

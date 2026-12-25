@@ -829,16 +829,20 @@ def generate_constant_energy_subset_mutations(
     fresh_targets: torch.Tensor | None = None,
     p_min: float | None = None,
     crossover_prob: float = 0.20,
+    sigma_min: float | None = None,
+    sigma_max: float | None = None,
 ) -> torch.Tensor:
-    """Generate diverse multi-scale subset mutations governed by a SINGLE constant-energy parameter sigma0.
+    """Generate diverse multi-scale subset mutations governed by a constant-energy parameter sigma0
+    (or a stratified log-uniform energy continuum [sigma_min, sigma_max] spanning micro-refinements to near-random).
 
     For each candidate:
-      1. Draws a random subset fraction p log-uniformly across [p_min, 1.0] (ranging from tiny surgical subsets
-         where alpha(p) = 1.0 complete replacement up to full-network small deltas where alpha(1) = sigma0).
-      2. Picks a structured mask granularity ('neurons' 45%, 'layer_head' 25%, 'weights' 30%).
-      3. Computes exact active fraction p_actual = mask.float().mean() and derives exact variance-preserving
-         mixing coefficients (keep, alpha) = subset_mutation_alpha(p_actual, sigma0).
-      4. Replaces the masked subset via theta'_m = keep * theta_m + alpha * target_m, where target is either
+      1. Draws target energy sigma0_i (fixed sigma0, or stratified log-uniform in [sigma_min, sigma_max]).
+      2. Draws a random subset fraction p log-uniformly across [p_min_i, 1.0] (ranging from tiny surgical subsets
+         where alpha(p) = 1.0 complete replacement up to full-network deltas where alpha(1) = sigma0_i).
+      3. Picks a structured mask granularity ('neurons' 45%, 'layer_head' 25%, 'weights' 30%).
+      4. Computes exact active fraction p_actual = mask.float().mean() and derives exact variance-preserving
+         mixing coefficients (keep, alpha) = subset_mutation_alpha(p_actual, sigma0_i).
+      5. Replaces the masked subset via theta'_m = keep * theta_m + alpha * target_m, where target is either
          a scale-matched fresh random draw or (with crossover_prob when >=2 parents) another diverse parent actor.
     """
     if num_mutations <= 0:
@@ -847,16 +851,28 @@ def generate_constant_energy_subset_mutations(
     parents_cpu = parents_2d.detach().cpu().float()
     n_parents, d_tot = int(parents_cpu.shape[0]), int(parents_cpu.shape[1])
 
-    s0 = float(np.clip(sigma0, 1e-3, 0.99))
-    p_sat = 1.0 - math.sqrt(max(0.0, 1.0 - s0 * s0))
-    lo_p = float(np.clip(p_min if p_min is not None else max(0.005, 0.5 * p_sat), 1.0 / max(1, d_tot), 1.0))
-    log_lo = math.log(lo_p)
+    use_continuum = (sigma_min is not None) and (sigma_max is not None) and (float(sigma_max) > float(sigma_min))
+    if use_continuum:
+        lo_s = float(np.clip(sigma_min, 1e-3, 0.995))
+        hi_s = float(np.clip(sigma_max, lo_s + 1e-4, 0.999))
+        log_s_lo, log_s_hi = math.log(lo_s), math.log(hi_s)
+        # Stratified log-uniform across the batch (shuffled so every parent sees the full energy continuum)
+        strata = (torch.arange(num_mutations, dtype=torch.float32) + torch.rand(num_mutations)) / float(num_mutations)
+        perm_s = torch.randperm(num_mutations)
+        sigmas_i = [math.exp(log_s_lo + float(strata[int(perm_s[k])].item()) * (log_s_hi - log_s_lo)) for k in range(num_mutations)]
+    else:
+        sigmas_i = [float(np.clip(sigma0, 1e-3, 0.999))] * num_mutations
+
     slices = list(getattr(graph_spec, "param_slices", []))
 
     out = []
     for i in range(num_mutations):
         base_idx = i % n_parents
         base = parents_cpu[base_idx]
+        s0 = sigmas_i[i]
+        p_sat = 1.0 - math.sqrt(max(0.0, 1.0 - s0 * s0))
+        lo_p = float(np.clip(p_min if p_min is not None else max(0.005, 0.5 * p_sat), 1.0 / max(1, d_tot), 1.0))
+        log_lo = math.log(lo_p)
 
         p_target = math.exp(log_lo + float(torch.rand(1).item()) * (0.0 - log_lo))
         r_mode = float(torch.rand(1).item())
