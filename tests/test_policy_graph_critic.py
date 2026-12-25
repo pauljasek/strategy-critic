@@ -1405,44 +1405,160 @@ def test_dual_pool_diversity_and_resume(tmp_path):
     assert torch.allclose(c_full["theta"], c_res["theta"], atol=1e-6)
 
 
-def test_trajectory_critics_q_and_wm_q_and_resume(tmp_path):
-    """Verify Approach A (TwinQCritic) & Approach B (WorldModelQCritic) gradient flow, continuous/discrete handling, and bit-for-bit resume."""
+def test_unified_state_critic_node_probes_rssm_and_resume(tmp_path):
+    """Verify permutation-equivariant node probes, unified PAVF state-critic, Dreamer-v3 RSSM, and bit-for-bit resume."""
     import numpy as np
-    from trajectory_critic import TransitionReplayBuffer, TwinQCritic, WorldModelQCritic
+    from rssm_world_model import (
+        DreamerRSSM,
+        SequenceTrajectoryBuffer,
+        optimize_policies_via_rssm,
+        optimize_policies_via_state_critic,
+        score_policies_unified,
+        train_unified_state_critic_steps,
+    )
     from train import train
 
     torch.manual_seed(17)
-    # 1. Synthetic continuous Box check for both TwinQCritic and WorldModelQCritic
-    buf = TransitionReplayBuffer(obs_dim=4, action_dim=2, action_type="continuous", capacity=512)
-    fake_trajs = [
-        {
-            "obs": np.random.randn(40, 4).astype(np.float32),
-            "next_obs": np.random.randn(40, 4).astype(np.float32),
-            "action": np.random.uniform(-1.0, 1.0, size=(40, 2)).astype(np.float32),
-            "reward": np.random.randn(40).astype(np.float32),
-            "terminated": (np.random.rand(40) < 0.05).astype(np.float32),
-        }
-        for _ in range(4)
-    ]
-    assert buf.add_trajectories(fake_trajs) == 160
-    p_kwargs = {"input_dim": 4, "hidden_dims": (8,), "action_dim": 2, "activation": "tanh"}
-    theta0 = PolicyModel(**p_kwargs).flatten_parameters().detach().clone()
     dev = torch.device("cpu")
 
-    q_crit = TwinQCritic(obs_dim=4, action_dim=2, action_type="continuous", hidden_dim=32)
-    ql = q_crit.train_steps(buf, theta0, p_kwargs, None, None, dev, num_updates=4, batch_size=32)
-    assert np.isfinite(ql)
-    theta_q = q_crit.optimize_policy_params(theta0, p_kwargs, buf, None, None, dev, num_steps=4, lr=1e-2, batch_size=32, max_rel_radius=0.2)
-    assert float((theta_q - theta0).norm().item()) > 1e-4
+    # 1. Exact hidden-neuron permutation invariance WITH use_node_probes=True AND enable_state_critic=True.
+    p_kwargs = {"input_dim": 4, "hidden_dims": (6, 5), "action_dim": 2, "activation": "tanh"}
+    model = PolicyModel(**p_kwargs)
+    spec = PolicyGraphSpec.from_policy_model(model)
+    ens = StrategyCriticEnsemble(
+        spec,
+        num_critics=1,
+        critic_arch="hier_gt",
+        d_model=16,
+        num_layers=2,
+        num_heads=4,
+        num_value_heads=4,
+        prior_scale=0.3,
+        head_dropout=0.0,
+        use_node_probes=True,
+        enable_state_critic=True,
+        state_obs_dim=4,
+        state_action_dim=2,
+        state_action_type="continuous",
+        state_hidden_dim=32,
+    )
+    ens.set_probe_obs(torch.randn(16, 4))
+    ens.eval()
 
-    wm_crit = WorldModelQCritic(obs_dim=4, action_dim=2, action_type="continuous", hidden_dim=32, num_models=2, horizon=3)
-    ql2, wml = wm_crit.train_steps(buf, theta0, p_kwargs, None, None, dev, q_updates=4, wm_updates=4, batch_size=32)
-    assert np.isfinite(ql2) and np.isfinite(wml)
-    theta_wm = wm_crit.optimize_policy_params(theta0, p_kwargs, buf, None, None, dev, num_steps=4, lr=1e-2, batch_size=32, max_rel_radius=0.2)
-    assert float((theta_wm - theta0).norm().item()) > 1e-4
+    perm0 = torch.randperm(6)
+    perm1 = torch.randperm(5)
+    permuted = permute_hidden_layer(permute_hidden_layer(model, 0, perm0), 1, perm1)
+    p1 = model.flatten_parameters().detach().unsqueeze(0)
+    p2 = permuted.flatten_parameters().detach().unsqueeze(0)
 
-    # 2. End-to-end bit-for-bit resume for BOTH --traj-critic-mode q and --traj-critic-mode wm_q
-    for mode, seed in (("q", 71), ("wm_q", 72)):
+    # Global episode-return heads must be exactly invariant to hidden-neuron permutations even with node probes!
+    m1, s1 = ens.forward_mean_std(p1)
+    m2, s2 = ens.forward_mean_std(p2)
+    assert torch.allclose(m1, m2, atol=1e-5)
+    assert torch.allclose(s1, s2, atol=1e-5)
+
+    # Unified state-conditioned V_psi(s, theta) = Q_psi(s, pi_theta(s), theta) must ALSO be exactly invariant!
+    test_states = torch.randn(8, 4)
+    vm1, vs1, vl1 = ens.forward_state_v_lcb(p1, test_states, lcb_beta=0.5)
+    vm2, vs2, vl2 = ens.forward_state_v_lcb(p2, test_states, lcb_beta=0.5)
+    assert torch.allclose(vm1, vm2, atol=1e-5)
+    assert torch.allclose(vs1, vs2, atol=1e-5)
+    assert torch.allclose(vl1, vl2, atol=1e-5)
+
+    # 2. Synthetic continuous Box training & gradient flow for both PAVF and Dreamer-v3 RSSM.
+    buf = SequenceTrajectoryBuffer(
+        obs_dim=4,
+        action_dim=2,
+        action_type="continuous",
+        param_dim=spec.total_params,
+        max_episodes=64,
+    )
+    cand_params = torch.stack([PolicyModel(**p_kwargs).flatten_parameters().detach() for _ in range(6)], dim=0)
+    fake_trajs = []
+    for pid in range(6):
+        t_len = 24
+        rew = np.random.randn(t_len).astype(np.float32)
+        term = (np.random.rand(t_len) < 0.05).astype(np.float32)
+        rtg = np.zeros(t_len, dtype=np.float32)
+        acc = 0.0
+        for t in range(t_len - 1, -1, -1):
+            acc = float(rew[t]) + 0.99 * (1.0 - float(term[t])) * acc
+            rtg[t] = acc
+        fake_trajs.append(
+            {
+                "policy_idx": pid,
+                "obs": np.random.randn(t_len, 4).astype(np.float32),
+                "next_obs": np.random.randn(t_len, 4).astype(np.float32),
+                "action": np.random.uniform(-1.0, 1.0, size=(t_len, 2)).astype(np.float32),
+                "reward": rew,
+                "rtg": rtg,
+                "terminated": term,
+                "init_obs": np.random.randn(4).astype(np.float32),
+            }
+        )
+    assert buf.add_trajectories(fake_trajs, cand_params) == 144
+    assert len(buf) == 6
+    ens.set_return_stats_from_raw(torch.tensor([-2.0, 0.0, 2.0, 5.0]))
+    c_opts = [torch.optim.AdamW([p for p in c.parameters() if p.requires_grad], lr=1e-3) for c in ens.critics]
+    sh_opts = [torch.optim.AdamW([p for p in c.state_q_head.parameters() if p.requires_grad], lr=1e-3) for c in ens.critics]
+    sc_metrics = train_unified_state_critic_steps(
+        critic=ens,
+        critic_optimizers=c_opts,
+        state_head_optimizers=sh_opts,
+        buffer=buf,
+        obs_mean=None,
+        obs_std=None,
+        action_low=None,
+        action_high=None,
+        device=dev,
+        joint_updates=2,
+        head_updates=4,
+        num_policies_per_batch=4,
+        mc_states_per_pol=4,
+        td_states_per_pol=4,
+    )
+    assert np.isfinite(sc_metrics["state_q_loss"])
+
+    theta_pavf = optimize_policies_via_state_critic(
+        critic=ens,
+        init_params=cand_params[:2],
+        buffer=buf,
+        obs_mean=None,
+        obs_std=None,
+        device=dev,
+        num_steps=4,
+        lr=1e-2,
+        batch_states=16,
+    )
+    assert float((theta_pavf - cand_params[:2]).norm().item()) > 1e-4
+
+    rssm = DreamerRSSM(obs_dim=4, action_dim=2, action_type="continuous", deter_dim=32, hidden_dim=32)
+    wm_metrics = rssm.train_steps(buf, None, None, None, None, dev, num_updates=4, batch_size=4, seq_len=8)
+    assert np.isfinite(wm_metrics["wm_loss"]) and np.isfinite(wm_metrics["kl_loss"])
+    theta_rssm = optimize_policies_via_rssm(
+        rssm=rssm,
+        critic=ens,
+        init_params=cand_params[:2],
+        buffer=buf,
+        obs_mean=None,
+        obs_std=None,
+        action_low=None,
+        action_high=None,
+        device=dev,
+        num_steps=4,
+        lr=1e-2,
+        horizon=3,
+        batch_contexts=4,
+        ctx_len=4,
+    )
+    assert float((theta_rssm - cand_params[:2]).norm().item()) > 1e-4
+    scores_pavf = score_policies_unified(ens, cand_params[:3], buf, None, None, None, None, dev, rssm=None)
+    scores_rssm = score_policies_unified(ens, cand_params[:3], buf, None, None, None, None, dev, rssm=rssm, horizon=3)
+    assert scores_pavf.shape == (3,) and torch.isfinite(scores_pavf).all()
+    assert scores_rssm.shape == (3,) and torch.isfinite(scores_rssm).all()
+
+    # 3. End-to-end bit-for-bit resume for BOTH --traj-critic-mode pavf and --traj-critic-mode rssm
+    for mode, seed in (("pavf", 71), ("rssm", 72)):
         full_dir = tmp_path / f"tj_{mode}_full"
         s1_dir = tmp_path / f"tj_{mode}_s1"
         s2_dir = tmp_path / f"tj_{mode}_s2"
@@ -1461,7 +1577,8 @@ def test_trajectory_critics_q_and_wm_q_and_resume(tmp_path):
             "--diverse-dual-pool",
             "--traj-critic-mode", mode,
             "--traj-hidden-dim", "32",
-            "--traj-q-updates", "2",
+            "--traj-joint-updates", "1",
+            "--traj-head-updates", "4",
             "--traj-wm-updates", "2",
             "--traj-wm-horizon", "3",
             "--traj-max-steps-per-ep", "32",
@@ -1477,5 +1594,9 @@ def test_trajectory_critics_q_and_wm_q_and_resume(tmp_path):
         c_full = torch.load(full_dir / "latest_checkpoint.pt", map_location="cpu", weights_only=False)
         c_res = torch.load(s2_dir / "latest_checkpoint.pt", map_location="cpu", weights_only=False)
         assert torch.allclose(c_full["theta"], c_res["theta"], atol=1e-6), f"Resume mismatch for mode={mode}"
+        assert c_full["traj_buffer_state"] is not None and len(c_full["traj_buffer_state"]["episodes"]) > 0
+        if mode == "rssm":
+            assert c_full["rssm_state"] is not None
+
 
 

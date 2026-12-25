@@ -377,12 +377,30 @@ def rollout_worker_fn(args):
         if track_b:
             bdescs.append(np.concatenate([o_min, o_max, o_last], axis=0).astype(np.float32))
         if collect_trajectories:
+            # Compute exact discounted return-to-go over the FULL un-truncated episode before windowing.
+            gamma_rtg = float(cfg.get("traj_gamma", 0.99)) if has_cfg else 0.99
+            n_full = len(steps)
+            rtgs = np.zeros(n_full, dtype=np.float32)
+            running_g = 0.0
+            for t_idx in range(n_full - 1, -1, -1):
+                r_t = float(steps[t_idx][3])
+                term_t = bool(steps[t_idx][4])
+                running_g = r_t + (0.0 if term_t else gamma_rtg * running_g)
+                rtgs[t_idx] = running_g
+
+            # Keep a CONTIGUOUS window (never strided) so Dreamer RSSM trains on unbroken temporal sequences.
             traj_cap = int(cfg.get("traj_max_steps_per_ep") or 0) if has_cfg else 0
-            if traj_cap > 0 and len(steps) > traj_cap:
-                sel = np.linspace(0, len(steps) - 1, num=traj_cap, dtype=np.int64)
-                steps_out = [steps[int(i)] for i in sel]
+            if traj_cap > 0 and n_full > traj_cap:
+                if has_cfg and "rng" in locals():
+                    start_w = int(rng.integers(0, n_full - traj_cap + 1))
+                else:
+                    start_w = 0
+                end_w = start_w + traj_cap
+                steps_out = steps[start_w:end_w]
+                rtgs_out = rtgs[start_w:end_w]
             else:
                 steps_out = steps
+                rtgs_out = rtgs
             traj = {
                 "obs": np.array([d[0] for d in steps_out], dtype=np.float32),
                 "next_obs": np.array([d[1] for d in steps_out], dtype=np.float32),
@@ -390,6 +408,9 @@ def rollout_worker_fn(args):
                 "reward": np.array([d[3] for d in steps_out], dtype=np.float32),
                 "terminated": np.array([d[4] for d in steps_out], dtype=np.float32),
                 "truncated": np.array([d[5] for d in steps_out], dtype=np.float32),
+                "rtg": rtgs_out.astype(np.float32),
+                "init_obs": np.asarray(steps[0][0], dtype=np.float32),
+                "policy_idx": np.array(int(cfg.get("policy_idx", -1)) if has_cfg else -1, dtype=np.int64),
             }
             trajectories.append(traj)
 
@@ -496,8 +517,10 @@ class RolloutManager:
         total_obs_count = 0
         total_obs_sum: np.ndarray | None = None
         total_obs_sq: np.ndarray | None = None
-        for trajs, mean_ret, ep_rets, bdesc, mean_len, obs_stats in outputs:
+        for p_idx, (trajs, mean_ret, ep_rets, bdesc, mean_len, obs_stats) in enumerate(outputs):
             if collect_trajectories:
+                for t in trajs:
+                    t["policy_idx"] = np.array(p_idx, dtype=np.int64)
                 all_trajectories.extend(self._convert_trajs(trajs))
             mean_returns.append(mean_ret)
             per_policy_returns.append(ep_rets)

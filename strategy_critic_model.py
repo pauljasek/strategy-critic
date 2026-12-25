@@ -1,3 +1,4 @@
+import copy
 import math
 import torch
 import torch.nn as nn
@@ -15,6 +16,83 @@ def symexp(y: torch.Tensor) -> torch.Tensor:
     """Exact inverse of symlog, clamped safely for numerical stability."""
     y_c = torch.clamp(y, min=-12.0, max=12.0)
     return torch.sign(y_c) * torch.expm1(torch.abs(y_c))
+
+
+def _apply_policy_activation(x: torch.Tensor, name: str) -> torch.Tensor:
+    if name == "tanh":
+        return torch.tanh(x)
+    if name == "relu":
+        return F.relu(x)
+    if name == "gelu":
+        return F.gelu(x)
+    if name == "silu":
+        return F.silu(x)
+    raise ValueError(f"Unsupported policy activation '{name}'.")
+
+
+def batched_policy_action_dist(
+    flat_params: torch.Tensor,
+    spec: PolicyGraphSpec,
+    norm_obs: torch.Tensor,
+    action_type: str,
+    temperature: float = 1.0,
+) -> torch.Tensor:
+    """Vectorized differentiable policy forward for B MLP policies over M states each.
+
+    Args:
+        flat_params: [B, P] flat policy parameters.
+        spec: PolicyGraphSpec (MLP where spatial_size == 1 for all layers).
+        norm_obs: [B, M, D_in] or [M, D_in] normalized observations.
+        action_type: 'continuous' (returns tanh(raw) in [-1, 1]) or 'discrete' (returns softmax(raw/T)).
+    Returns:
+        [B, M, A] differentiable w.r.t. both flat_params and norm_obs.
+    """
+    node_biases, spatial_blocks = spec.unpack_to_spatial_graph(flat_params)
+    b_size = flat_params.shape[0]
+    if norm_obs.ndim == 2:
+        h = norm_obs.unsqueeze(0).expand(b_size, -1, -1)
+    else:
+        h = norm_obs
+    num_w = len(spatial_blocks)
+    for l_idx, w4 in enumerate(spatial_blocks):
+        w = w4.squeeze(-1)  # [B, out, in]
+        ls, le = spec.layer_offsets[l_idx + 1]
+        bias = node_biases[:, ls:le].unsqueeze(1)  # [B, 1, out]
+        h = torch.einsum("boi,bmi->bmo", w, h) + bias
+        if l_idx < num_w - 1:
+            h = _apply_policy_activation(h, spec.activation)
+    if action_type == "continuous":
+        return torch.tanh(h)
+    return F.softmax(h / max(float(temperature), 0.1), dim=-1)
+
+
+def compute_node_probe_features(
+    node_biases: torch.Tensor,
+    spatial_weight_blocks: list[torch.Tensor],
+    spec: PolicyGraphSpec,
+    probe_obs: torch.Tensor,
+) -> list[torch.Tensor] | None:
+    """Compute strictly permutation-equivariant per-neuron activation moments [B, n_l, 3] on real trajectory probe states."""
+    if probe_obs is None or probe_obs.numel() == 0:
+        return None
+    if any(sl.spatial_size != 1 for sl in spec.param_slices):
+        return None
+    b_size = node_biases.shape[0]
+    h = probe_obs.to(device=node_biases.device, dtype=node_biases.dtype).unsqueeze(0).expand(b_size, -1, -1)
+    num_w = len(spatial_weight_blocks)
+    feats: list[torch.Tensor] = []
+    for l_idx, w4 in enumerate(spatial_weight_blocks):
+        w = w4.squeeze(-1)  # [B, out, in]
+        ls, le = spec.layer_offsets[l_idx + 1]
+        bias = node_biases[:, ls:le].unsqueeze(1)
+        pre = torch.einsum("boi,bmi->bmo", w, h) + bias
+        act = _apply_policy_activation(pre, spec.activation) if l_idx < num_w - 1 else pre
+        m_act = act.mean(dim=1)
+        s_act = torch.sqrt(act.var(dim=1, unbiased=False) + 1e-5)
+        sat = torch.tanh(pre.abs() / 2.5).mean(dim=1)
+        feats.append(torch.stack([m_act, s_act, sat], dim=-1))  # [B, n_l, 3]
+        h = act
+    return feats
 
 
 def pairwise_ranking_loss(
@@ -67,16 +145,17 @@ def _init_spatial_basis(spatial_h: int, spatial_w: int, num_bases: int) -> torch
 
 
 class NodeEncoder(nn.Module):
-    """Encodes neuron/channel biases and canonical IO identities without constant hidden offsets.
+    """Encodes neuron/channel biases, optional permutation-equivariant trajectory probe activations, and IO identities.
 
     Hidden conv channels and hidden MLP neurons carry NO index embedding and NO constant layer offset,
     preserving exact channel/neuron permutation invariance and preventing W @ const row-sum noise.
     """
 
-    def __init__(self, spec: PolicyGraphSpec, d_model: int):
+    def __init__(self, spec: PolicyGraphSpec, d_model: int, use_node_probes: bool = False):
         super().__init__()
         self.spec = spec
         self.d_model = d_model
+        self.use_node_probes = bool(use_node_probes)
 
         self.input_id_emb = nn.Embedding(spec.layer_dims[0], d_model)
         self.output_id_emb = nn.Embedding(spec.layer_dims[-1], d_model)
@@ -87,10 +166,21 @@ class NodeEncoder(nn.Module):
         self.bias_lin_vec = nn.Parameter(torch.randn(num_non_input, 1, d_model) * 0.5)
         self.bias_asinh_vec = nn.Parameter(torch.randn(num_non_input, 1, d_model) * 0.25)
 
+        if self.use_node_probes:
+            self.probe_projs = nn.ModuleList([nn.Linear(3, d_model, bias=False) for _ in range(num_non_input)])
+            for p in self.probe_projs:
+                nn.init.normal_(p.weight, std=0.05)
+        else:
+            self.probe_projs = None
+
         self.cls_token = nn.Parameter(torch.zeros(1, 1, d_model))
         nn.init.normal_(self.cls_token, std=0.05)
 
-    def forward(self, node_biases: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        node_biases: torch.Tensor,
+        probe_feats: list[torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         batch_size = node_biases.shape[0]
         in_s, in_e = self.spec.layer_offsets[0]
         out_s, out_e = self.spec.layer_offsets[-1]
@@ -103,6 +193,8 @@ class NodeEncoder(nn.Module):
             ls, le = self.spec.layer_offsets[layer_idx]
             b = node_biases[:, ls:le].unsqueeze(-1)
             b_enc = b * self.bias_lin_vec[layer_idx - 1] + torch.asinh(b) * self.bias_asinh_vec[layer_idx - 1]
+            if self.probe_projs is not None and probe_feats is not None:
+                b_enc = b_enc + self.probe_projs[layer_idx - 1](probe_feats[layer_idx - 1])
             if layer_idx == self.spec.num_layers - 1:
                 out_emb = self.output_id_emb(self.spec.node_output_ids[out_s:out_e]).unsqueeze(0)
                 parts.append(out_emb + b_enc)
@@ -695,6 +787,100 @@ class HierarchicalGraphTransformerBlock(nn.Module):
         return h_layers, cls_token, updated_layer_tokens
 
 
+class StateActionQHead(nn.Module):
+    """Unified multi-head state-action readout Q_psi(s, a, theta) conditioned on StrategyCriticModel's policy readout.
+
+    Uses K epistemic heads + fixed randomized priors on top of the shared Graph Transformer embedding (NO separate Twin-Q),
+    supporting both continuous Box actions (concat [s, a]) and discrete actions (all-action heads dotted with pi(a|s)).
+    """
+
+    def __init__(
+        self,
+        readout_dim: int,
+        obs_dim: int,
+        action_dim: int,
+        action_type: str,
+        hidden_dim: int = 128,
+        num_value_heads: int = 8,
+        prior_scale: float = 0.25,
+    ):
+        super().__init__()
+        self.obs_dim = int(obs_dim)
+        self.action_dim = int(action_dim)
+        self.action_type = str(action_type)
+        self.hidden_dim = int(hidden_dim)
+        self.num_value_heads = max(1, int(num_value_heads))
+        self.prior_scale = float(prior_scale)
+
+        self.policy_proj = nn.Sequential(
+            nn.Linear(readout_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.SiLU(),
+        )
+        in_sa = (self.obs_dim + self.action_dim) if self.action_type == "continuous" else self.obs_dim
+        self.sa_proj = nn.Sequential(
+            nn.Linear(in_sa, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.SiLU(),
+        )
+        self.fusion = nn.Sequential(
+            nn.Linear(3 * hidden_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.SiLU(),
+        )
+        out_dim = 1 if self.action_type == "continuous" else self.action_dim
+        self.heads = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.Linear(hidden_dim, hidden_dim // 2),
+                    nn.SiLU(),
+                    nn.Linear(hidden_dim // 2, out_dim),
+                )
+                for _ in range(self.num_value_heads)
+            ]
+        )
+        if self.num_value_heads > 1 and self.prior_scale > 0.0:
+            self.prior_heads = nn.ModuleList(
+                [
+                    nn.Sequential(
+                        nn.Linear(hidden_dim, hidden_dim // 2),
+                        nn.SiLU(),
+                        nn.Linear(hidden_dim // 2, out_dim),
+                    )
+                    for _ in range(self.num_value_heads)
+                ]
+            )
+            for p in self.prior_heads.parameters():
+                p.requires_grad_(False)
+        else:
+            self.prior_heads = None
+
+    def forward(
+        self,
+        readout: torch.Tensor,
+        norm_obs: torch.Tensor,
+        act_dist: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute K epistemic Q predictions [B, M, K] for B policies over M (s, a) pairs each."""
+        b_size, m_states, _ = norm_obs.shape
+        z_pol = self.policy_proj(readout).unsqueeze(1).expand(b_size, m_states, -1)
+        sa_in = torch.cat([norm_obs, act_dist], dim=-1) if self.action_type == "continuous" else norm_obs
+        z_sa = self.sa_proj(sa_in)
+        h = self.fusion(torch.cat([z_pol, z_sa, z_pol * z_sa], dim=-1))  # [B, M, H]
+
+        outs = []
+        for idx, head in enumerate(self.heads):
+            raw_k = head(h)
+            if self.prior_heads is not None:
+                raw_k = raw_k + self.prior_scale * self.prior_heads[idx](h)
+            if self.action_type == "continuous":
+                q_k = raw_k.squeeze(-1)
+            else:
+                q_k = (raw_k * act_dist).sum(dim=-1)
+            outs.append(12.0 * torch.tanh(q_k / 12.0))
+        return torch.stack(outs, dim=-1)  # [B, M, K]
+
+
 class StrategyCriticModel(nn.Module):
     """Unified Block-Sparse Graph Transformer strategy critic for both MLP and CNN+MLP policies.
 
@@ -705,6 +891,8 @@ class StrategyCriticModel(nn.Module):
     - Strictly invariant to hidden conv-channel permutations AND hidden MLP-neuron permutations.
     - Signed `symlog` return transform + Huber + pairwise RankNet loss adapts automatically to any
       environment return scale.
+    - Optional differentiable trajectory probe activations on hidden nodes (`use_node_probes`) and
+      unified parameter-and-state-conditioned Q_psi(s, a, theta) readout (`enable_state_critic`).
     - Fully differentiable w.r.t. every weight and bias for direct policy gradient ascent.
     """
 
@@ -728,6 +916,13 @@ class StrategyCriticModel(nn.Module):
         bootstrap_prob: float = 0.75,
         critic_arch: str = "flat_gt",
         num_layer_tokens: int = 2,
+        use_node_probes: bool = False,
+        num_probe_states: int = 16,
+        enable_state_critic: bool = False,
+        state_obs_dim: int = 0,
+        state_action_dim: int = 0,
+        state_action_type: str = "continuous",
+        state_hidden_dim: int = 128,
     ):
         super().__init__()
         if return_transform not in ("raw", "symlog", "log1p"):
@@ -748,8 +943,17 @@ class StrategyCriticModel(nn.Module):
         self.num_value_heads = max(1, int(num_value_heads))
         self.prior_scale = float(prior_scale)
         self.bootstrap_prob = float(bootstrap_prob)
+        self.use_node_probes = bool(use_node_probes)
+        self.num_probe_states = max(1, int(num_probe_states))
+        self.enable_state_critic = bool(enable_state_critic)
+        self.state_obs_dim = int(state_obs_dim)
+        self.state_action_dim = int(state_action_dim)
+        self.state_action_type = str(state_action_type)
 
-        self.node_encoder = NodeEncoder(graph_spec, d_model=d_model)
+        self.node_encoder = NodeEncoder(graph_spec, d_model=d_model, use_node_probes=self.use_node_probes)
+        if self.use_node_probes:
+            self.register_buffer("probe_obs", torch.zeros(self.num_probe_states, graph_spec.layer_dims[0], dtype=torch.float32))
+            self.register_buffer("probe_obs_valid", torch.tensor(0, dtype=torch.long))
         self.is_hierarchical = critic_arch in ("hier_gt", "bipartite_gt")
 
         if self.is_hierarchical:
@@ -806,6 +1010,7 @@ class StrategyCriticModel(nn.Module):
             + graph_spec.layer_dims[-1] * self.d_io
             + 2 * num_hidden_layers * d_model
         )
+        self.readout_dim = readout_dim
         head_hidden = max(64, d_model * 3)
         self.readout_heads = nn.ModuleList(
             [
@@ -835,6 +1040,23 @@ class StrategyCriticModel(nn.Module):
                 p.requires_grad_(False)
         else:
             self.prior_heads = None
+
+        if self.enable_state_critic and self.state_obs_dim > 0 and self.state_action_dim > 0:
+            self.state_q_head = StateActionQHead(
+                readout_dim=readout_dim,
+                obs_dim=self.state_obs_dim,
+                action_dim=self.state_action_dim,
+                action_type=self.state_action_type,
+                hidden_dim=state_hidden_dim,
+                num_value_heads=self.num_value_heads,
+                prior_scale=self.prior_scale,
+            )
+            self.state_q_target = copy.deepcopy(self.state_q_head)
+            for p in self.state_q_target.parameters():
+                p.requires_grad_(False)
+        else:
+            self.state_q_head = None
+            self.state_q_target = None
 
         self.register_buffer("return_mean", torch.tensor(float(return_mean), dtype=torch.float32))
         self.register_buffer("return_std", torch.tensor(max(float(return_std), 1e-4), dtype=torch.float32))
@@ -871,10 +1093,38 @@ class StrategyCriticModel(nn.Module):
         t = norm_returns * self.return_std + self.return_mean
         return self.inverse_transform_return(t)
 
+    def set_probe_obs(self, norm_obs: torch.Tensor) -> None:
+        """Update fixed-shape anchor probe observations [M, D_in] for differentiable node activation features."""
+        if not self.use_node_probes or norm_obs is None or norm_obs.numel() == 0:
+            return
+        src = norm_obs.detach().to(device=self.probe_obs.device, dtype=torch.float32)
+        if src.ndim == 1:
+            src = src.unsqueeze(0)
+        n = src.shape[0]
+        m = self.num_probe_states
+        if n >= m:
+            idx = torch.linspace(0, n - 1, steps=m, device=src.device).long()
+            picked = src[idx]
+        else:
+            reps = (m + n - 1) // n
+            picked = src.repeat(reps, 1)[:m]
+        self.probe_obs.copy_(picked)
+        self.probe_obs_valid.fill_(1)
+
+    @torch.no_grad()
+    def soft_update_state_target(self, tau: float = 0.01) -> None:
+        if self.state_q_head is None or self.state_q_target is None:
+            return
+        for p, pt in zip(self.state_q_head.parameters(), self.state_q_target.parameters()):
+            pt.data.mul_(1.0 - tau).add_(p.data, alpha=tau)
+
     def encode_policy(self, flat_params: torch.Tensor) -> torch.Tensor:
         """Compute the permutation-invariant Graph Transformer readout embedding [B, D_readout]."""
         node_biases, spatial_weight_blocks = self.graph_spec.unpack_to_spatial_graph(flat_params)
-        x = self.node_encoder(node_biases)
+        probe_feats = None
+        if self.use_node_probes and int(self.probe_obs_valid.item()) > 0:
+            probe_feats = compute_node_probe_features(node_biases, spatial_weight_blocks, self.graph_spec, self.probe_obs)
+        x = self.node_encoder(node_biases, probe_feats=probe_feats)
         batch_size = x.shape[0]
 
         if self.is_hierarchical:
@@ -926,9 +1176,8 @@ class StrategyCriticModel(nn.Module):
 
         return torch.cat(pool_parts, dim=-1)
 
-    def forward_heads(self, flat_params: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return (all value head predictions [B, K], unit-hypersphere embedding [B, D])."""
-        readout = self.encode_policy(flat_params)
+    def forward_heads_from_readout(self, readout: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute global episode return heads [B, K] and unit embedding [B, D] from cached readout."""
         z_hat = F.normalize(readout, p=2, dim=-1, eps=1e-6)
         head_outs = []
         for idx, head in enumerate(self.readout_heads):
@@ -938,6 +1187,113 @@ class StrategyCriticModel(nn.Module):
             head_outs.append(12.0 * torch.tanh(raw_k / 12.0))
         preds = torch.stack(head_outs, dim=-1)  # [B, K]
         return preds, z_hat
+
+    def forward_heads(self, flat_params: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return (all value head predictions [B, K], unit-hypersphere embedding [B, D])."""
+        readout = self.encode_policy(flat_params)
+        return self.forward_heads_from_readout(readout)
+
+    def forward_state_q_from_readout(
+        self,
+        readout: torch.Tensor,
+        norm_obs: torch.Tensor,
+        act_dist: torch.Tensor,
+        target: bool = False,
+    ) -> torch.Tensor:
+        """Compute unified K-head state-action values Q_psi(s, a, theta) [B, M, K] from policy readout."""
+        head = self.state_q_target if target else self.state_q_head
+        if head is None:
+            raise RuntimeError("State-conditioned critic head is not enabled on this StrategyCriticModel.")
+        return head(readout, norm_obs, act_dist)
+
+    def forward_state_q(
+        self,
+        flat_params: torch.Tensor,
+        norm_obs: torch.Tensor,
+        act_dist: torch.Tensor,
+        target: bool = False,
+    ) -> torch.Tensor:
+        readout = self.encode_policy(flat_params)
+        return self.forward_state_q_from_readout(readout, norm_obs, act_dist, target=target)
+
+    def forward_state_v_lcb(
+        self,
+        flat_params: torch.Tensor,
+        norm_obs: torch.Tensor,
+        lcb_beta: float = 0.5,
+        target: bool = False,
+        readout: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute live V_psi(s, theta) = Q_psi(s, pi_theta(s), theta) -> (mean [B, M], std [B, M], lcb [B, M]).
+
+        Fully differentiable w.r.t. BOTH flat_params (unified 2-term gradient: local action credit + global GT foresight)
+        AND norm_obs (for Dreamer RSSM backpropagation through imagined terminal states).
+        """
+        if readout is None:
+            readout = self.encode_policy(flat_params)
+        obs_3d = norm_obs.unsqueeze(0).expand(flat_params.shape[0], -1, -1) if norm_obs.ndim == 2 else norm_obs
+        act_dist = batched_policy_action_dist(flat_params, self.graph_spec, obs_3d, self.state_action_type)
+        q_k = self.forward_state_q_from_readout(readout, obs_3d, act_dist, target=target)  # [B, M, K]
+        q_mean = q_k.mean(dim=-1)
+        q_std = torch.zeros_like(q_mean) if q_k.shape[-1] <= 1 else torch.sqrt(q_k.var(dim=-1, unbiased=False) + 1e-6)
+        q_lcb = q_mean - lcb_beta * q_std if (lcb_beta > 0.0 and q_k.shape[-1] > 1) else q_mean
+        return q_mean, q_std, q_lcb
+
+    def compute_state_q_loss_from_readout(
+        self,
+        readout: torch.Tensor,
+        flat_params: torch.Tensor,
+        norm_obs: torch.Tensor,
+        act_norm: torch.Tensor,
+        raw_rtg: torch.Tensor | None = None,
+        td_norm_obs: torch.Tensor | None = None,
+        td_act_norm: torch.Tensor | None = None,
+        td_raw_rew: torch.Tensor | None = None,
+        td_next_norm_obs: torch.Tensor | None = None,
+        td_terminated: torch.Tensor | None = None,
+        gamma: float = 0.99,
+        mc_weight: float = 0.5,
+        td_weight: float = 0.5,
+        td_lcb_beta: float = 0.5,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        """Blended exact MC return-to-go loss (on-policy) + cross-policy off-policy Bellman stitching loss."""
+        device = readout.device
+        mc_loss = torch.tensor(0.0, device=device)
+        td_loss = torch.tensor(0.0, device=device)
+
+        # 1. Exact unbiased MC return-to-go supervision on generating policy's own transitions
+        if mc_weight > 0.0 and raw_rtg is not None and norm_obs.numel() > 0:
+            q_mc = self.forward_state_q_from_readout(readout, norm_obs, act_norm, target=False)  # [B, M, K]
+            t_mc = self.normalize_return(raw_rtg).unsqueeze(-1).expand_as(q_mc)
+            mc_loss = F.huber_loss(q_mc, t_mc, delta=2.0)
+
+        # 2. Cross-policy off-policy Bellman stitching: Q(s, a, theta) <- r + gamma*(1-d)*Q_targ_LCB(s', pi_theta(s'), theta)
+        if td_weight > 0.0 and td_norm_obs is not None and td_next_norm_obs is not None and td_norm_obs.numel() > 0:
+            q_td = self.forward_state_q_from_readout(readout, td_norm_obs, td_act_norm, target=False)  # [B, M_td, K]
+            with torch.no_grad():
+                next_a = batched_policy_action_dist(flat_params, self.graph_spec, td_next_norm_obs, self.state_action_type)
+                if self.state_action_type == "continuous":
+                    noise = (0.10 * torch.randn_like(next_a)).clamp(-0.25, 0.25)
+                    next_a = (next_a + noise).clamp(-1.0, 1.0)
+                q_next_k = self.forward_state_q_from_readout(readout.detach(), td_next_norm_obs, next_a, target=True)
+                qn_mean = q_next_k.mean(dim=-1)
+                qn_std = (
+                    torch.zeros_like(qn_mean)
+                    if q_next_k.shape[-1] <= 1
+                    else torch.sqrt(q_next_k.var(dim=-1, unbiased=False) + 1e-6)
+                )
+                qn_lcb_norm = qn_mean - td_lcb_beta * qn_std if (td_lcb_beta > 0.0 and q_next_k.shape[-1] > 1) else qn_mean
+                qn_raw = self.denormalize_return(qn_lcb_norm)
+                y_raw = td_raw_rew + gamma * (1.0 - td_terminated) * qn_raw
+                t_td = self.normalize_return(y_raw).unsqueeze(-1).expand_as(q_td)
+            td_loss = F.huber_loss(q_td, t_td, delta=2.0)
+
+        total = mc_weight * mc_loss + td_weight * td_loss
+        return total, {
+            "mc_loss": float(mc_loss.detach().item()),
+            "td_loss": float(td_loss.detach().item()),
+            "state_q_loss": float(total.detach().item()),
+        }
 
     def forward_with_embedding(self, flat_params: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Return (mean normalized return prediction [B], unit-hypersphere permutation-invariant embedding [B, D])."""
@@ -1001,7 +1357,7 @@ class StrategyCriticModel(nn.Module):
 
 
 class StrategyCriticEnsemble(nn.Module):
-    """Ensemble of Graph Transformer critics with multi-head epistemic disagreement (LCB/UCB) and hypersphere diversity."""
+    """Ensemble of Graph Transformer critics with multi-head epistemic disagreement (LCB/UCB), node probes, and unified state-Q readout."""
 
     def __init__(self, graph_spec: PolicyGraphSpec, num_critics: int = 1, **critic_kwargs):
         super().__init__()
@@ -1016,11 +1372,18 @@ class StrategyCriticEnsemble(nn.Module):
         return sum(c.num_value_heads for c in self.critics)
 
     @property
+    def has_state_critic(self) -> bool:
+        return self.critics[0].state_q_head is not None
+
+    @property
     def return_transform(self) -> str:
         return self.critics[0].return_transform
 
     def transform_return(self, returns: torch.Tensor) -> torch.Tensor:
         return self.critics[0].transform_return(returns)
+
+    def normalize_return(self, raw_returns: torch.Tensor) -> torch.Tensor:
+        return self.critics[0].normalize_return(raw_returns)
 
     def denormalize_return(self, values: torch.Tensor) -> torch.Tensor:
         return self.critics[0].denormalize_return(values)
@@ -1028,6 +1391,14 @@ class StrategyCriticEnsemble(nn.Module):
     def set_return_stats_from_raw(self, raw_returns: torch.Tensor) -> None:
         for c in self.critics:
             c.set_return_stats_from_raw(raw_returns)
+
+    def set_probe_obs(self, norm_obs: torch.Tensor) -> None:
+        for c in self.critics:
+            c.set_probe_obs(norm_obs)
+
+    def soft_update_state_target(self, tau: float = 0.01) -> None:
+        for c in self.critics:
+            c.soft_update_state_target(tau=tau)
 
     def forward_all(self, flat_params: torch.Tensor) -> torch.Tensor:
         """Return predictions across all ensemble members and value heads [M * K, B]."""
@@ -1061,6 +1432,23 @@ class StrategyCriticEnsemble(nn.Module):
         mean = preds.mean(dim=0)
         std = torch.zeros_like(mean) if preds.shape[0] <= 1 else torch.sqrt(preds.var(dim=0, unbiased=False) + 1e-6)
         return mean, std, z_cat
+
+    def forward_state_v_lcb(
+        self,
+        flat_params: torch.Tensor,
+        norm_obs: torch.Tensor,
+        lcb_beta: float = 0.5,
+        target: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Unified live V_psi(s, theta) = Q_psi(s, pi_theta(s), theta) across all ensemble members & heads."""
+        obs_3d = norm_obs.unsqueeze(0).expand(flat_params.shape[0], -1, -1) if norm_obs.ndim == 2 else norm_obs
+        act_dist = batched_policy_action_dist(flat_params, self.graph_spec, obs_3d, self.critics[0].state_action_type)
+        q_blocks = [c.forward_state_q(flat_params, obs_3d, act_dist, target=target) for c in self.critics]
+        q_all = torch.cat(q_blocks, dim=-1)  # [B, M, M_ens * K]
+        q_mean = q_all.mean(dim=-1)
+        q_std = torch.zeros_like(q_mean) if q_all.shape[-1] <= 1 else torch.sqrt(q_all.var(dim=-1, unbiased=False) + 1e-6)
+        q_lcb = q_mean - lcb_beta * q_std if (lcb_beta > 0.0 and q_all.shape[-1] > 1) else q_mean
+        return q_mean, q_std, q_lcb
 
     def forward(self, flat_params: torch.Tensor, lcb_beta: float = 0.0) -> torch.Tensor:
         mean, std = self.forward_mean_std(flat_params)

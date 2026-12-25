@@ -24,7 +24,15 @@ from replay_buffer import PolicyReplayBuffer
 from rollout_manager import RolloutManager, inspect_env
 from strategy_critic_model import StrategyCriticEnsemble
 from world_model import WorldModel
-from trajectory_critic import TransitionReplayBuffer, TwinQCritic, WorldModelQCritic
+from rssm_world_model import (
+    DreamerRSSM,
+    SequenceTrajectoryBuffer,
+    normalize_obs_tensor,
+    optimize_policies_via_rssm,
+    optimize_policies_via_state_critic,
+    score_policies_unified,
+    train_unified_state_critic_steps,
+)
 
 
 # Standard RL benchmark policy architectures & solve thresholds (universal algorithm hyperparameters everywhere)
@@ -596,15 +604,17 @@ def parse_args(argv=None):
     parser.add_argument("--ars-line-search", action="store_true", help="4-way parallel CRN backtracking line search + elite check on ARS updates to prevent cliff crashes")
     parser.add_argument("--ars-line-search-eps", type=int, default=5, help="CRN verification episodes per candidate for --ars-line-search")
 
-    # Trajectory-informed state-conditioned Q critic (Approach A) and Ensemble World-Model + Q critic (Approach B)
-    parser.add_argument("--traj-critic-mode", type=str, default="none", choices=["none", "q", "wm_q"], help="Trajectory critic mode: none, q (Twin-Q actor gradients), or wm_q (3-member World Model + Twin-Q H-step imagined rollouts)")
-    parser.add_argument("--traj-buffer-size", type=int, default=65536, help="Transition replay buffer capacity for trajectory critic")
-    parser.add_argument("--traj-hidden-dim", type=int, default=256, help="Hidden width of Twin-Q and dynamics world-model MLPs")
-    parser.add_argument("--traj-q-updates", type=int, default=32, help="Twin-Q gradient updates per iteration")
-    parser.add_argument("--traj-wm-updates", type=int, default=24, help="Ensemble World-Model gradient updates per iteration")
-    parser.add_argument("--traj-wm-horizon", type=int, default=5, help="Imagined rollout horizon H for wm_q mode")
-    parser.add_argument("--traj-actor-lr", type=float, default=3e-4, help="Actor gradient ascent step size through Q / World-Model+Q")
-    parser.add_argument("--traj-max-steps-per-ep", type=int, default=128, help="Max strided transitions serialized per episode when collecting trajectories")
+    # Unified parameter-and-state-conditioned Strategy Critic (Path A: pavf) + Dreamer-v3 RSSM World Model (Path B: rssm)
+    parser.add_argument("--traj-critic-mode", type=str, default="none", choices=["none", "pavf", "rssm"], help="Unified trajectory mode: none, pavf (single state-conditioned Q_psi(s,a,theta) + node probes), or rssm (unified Q_psi + Dreamer-v3 RSSM live-bootstrapped imagination)")
+    parser.add_argument("--use-node-probes", action="store_true", help="Attach differentiable trajectory probe activation moments to hidden graph nodes (auto-enabled for pavf/rssm)")
+    parser.add_argument("--traj-max-episodes", type=int, default=400, help="Ring buffer capacity in contiguous trajectory episodes")
+    parser.add_argument("--traj-hidden-dim", type=int, default=128, help="Hidden width of unified state-action head and RSSM")
+    parser.add_argument("--traj-joint-updates", type=int, default=6, help="Joint GT+state-Q gradient updates per iteration")
+    parser.add_argument("--traj-head-updates", type=int, default=96, help="High-UTD cached-readout state-Q head updates per iteration")
+    parser.add_argument("--traj-wm-updates", type=int, default=48, help="Dreamer-v3 RSSM contiguous sequence updates per iteration")
+    parser.add_argument("--traj-wm-horizon", type=int, default=6, help="Differentiable RSSM imagination horizon H")
+    parser.add_argument("--traj-actor-lr", type=float, default=1e-3, help="Actor gradient ascent lr for unified PAVF/RSSM optimization")
+    parser.add_argument("--traj-max-steps-per-ep", type=int, default=256, help="Max contiguous steps kept per episode (after full-episode RTG calculation)")
 
     # Evaluation & checkpointing
     parser.add_argument("--eval-every", type=int, default=20)
@@ -775,6 +785,9 @@ def train(argv=None):
         flush=True,
     )
 
+    use_traj_state = (args.traj_critic_mode != "none") and (not is_cnn) and (world_model is None)
+    use_node_probes = (bool(args.use_node_probes) or use_traj_state) and (not is_cnn) and (world_model is None)
+
     critic_kwargs = dict(
         critic_arch=args.critic_arch,
         d_model=args.critic_d_model,
@@ -789,6 +802,12 @@ def train(argv=None):
         update_edges=args.update_edges,
         use_signed_mp=not args.no_signed_mp,
         return_transform=args.return_transform,
+        use_node_probes=use_node_probes,
+        enable_state_critic=use_traj_state,
+        state_obs_dim=obs_dim if use_traj_state else 0,
+        state_action_dim=action_dim if use_traj_state else 0,
+        state_action_type=env_info["action_type"],
+        state_hidden_dim=args.traj_hidden_dim,
     )
     critic = StrategyCriticEnsemble(
         graph_spec=graph_spec,
@@ -800,7 +819,7 @@ def train(argv=None):
         f"GraphTransformerEnsemble arch={args.critic_arch} M={args.num_critics} K_val={args.critic_value_heads} "
         f"d_model={args.critic_d_model} d_edge={args.critic_d_edge} L={args.critic_num_layers} H={args.critic_num_heads} "
         f"update_edges={args.update_edges} transform={args.return_transform} "
-        f"trainable_params={critic_params_count}",
+        f"probes={use_node_probes} state_critic={args.traj_critic_mode} trainable_params={critic_params_count}",
         flush=True,
     )
 
@@ -812,39 +831,38 @@ def train(argv=None):
         )
         for member in critic.critics
     ]
+    state_head_optimizers = [
+        torch.optim.AdamW(
+            [p for p in member.state_q_head.parameters() if p.requires_grad],
+            lr=args.critic_lr,
+            weight_decay=args.critic_weight_decay,
+        )
+        for member in critic.critics
+        if member.state_q_head is not None
+    ]
     replay_buffer = PolicyReplayBuffer(capacity=args.buffer_size, param_dim=graph_spec.total_params)
     diversity_archive = PolicyDiversityArchive(max_size=128, min_action_dist=0.03)
     map_archive = MAPElitesArchive()
     guided_subspace = GuidedESSubspace(max_k=args.guided_es_k)
     emitter_pool = MultiNicheEmitterPool(num_emitters=args.num_emitters, stall_limit=12)
 
-    traj_buffer: TransitionReplayBuffer | None = None
-    traj_critic: TwinQCritic | WorldModelQCritic | None = None
-    if args.traj_critic_mode != "none" and (not is_cnn) and world_model is None:
-        traj_buffer = TransitionReplayBuffer(
+    traj_buffer: SequenceTrajectoryBuffer | None = None
+    rssm_wm: DreamerRSSM | None = None
+    if use_traj_state:
+        traj_buffer = SequenceTrajectoryBuffer(
             obs_dim=obs_dim,
             action_dim=action_dim,
             action_type=env_info["action_type"],
-            capacity=args.traj_buffer_size,
+            param_dim=graph_spec.total_params,
+            max_episodes=args.traj_max_episodes,
         )
-        if args.traj_critic_mode == "q":
-            traj_critic = TwinQCritic(
+        if args.traj_critic_mode == "rssm":
+            rssm_wm = DreamerRSSM(
                 obs_dim=obs_dim,
                 action_dim=action_dim,
                 action_type=env_info["action_type"],
-                hidden_dim=args.traj_hidden_dim,
-                action_low=env_info["action_low"],
-                action_high=env_info["action_high"],
-            ).to(device)
-        else:
-            traj_critic = WorldModelQCritic(
-                obs_dim=obs_dim,
-                action_dim=action_dim,
-                action_type=env_info["action_type"],
-                hidden_dim=args.traj_hidden_dim,
-                horizon=args.traj_wm_horizon,
-                action_low=env_info["action_low"],
-                action_high=env_info["action_high"],
+                deter_dim=max(64, args.traj_hidden_dim),
+                hidden_dim=max(128, args.traj_hidden_dim),
             ).to(device)
 
     # Persistent policy vector theta (exploiter) + bandit-allocated multi-niche pure-return explorers.
@@ -928,6 +946,10 @@ def train(argv=None):
         if opt_states is not None and len(opt_states) == len(critic_optimizers):
             for opt, st in zip(critic_optimizers, opt_states):
                 opt.load_state_dict(st)
+        sh_opt_states = ckpt.get("state_head_optimizer_states")
+        if sh_opt_states is not None and len(sh_opt_states) == len(state_head_optimizers):
+            for opt, st in zip(state_head_optimizers, sh_opt_states):
+                opt.load_state_dict(st)
         if world_model is not None and ckpt.get("world_model_state_dict") is not None:
             world_model.load_state_dict(ckpt["world_model_state_dict"])
             if world_model_optimizer is not None and ckpt.get("world_model_optimizer_state") is not None:
@@ -944,8 +966,8 @@ def train(argv=None):
             guided_subspace.load_state_dict(ckpt["guided_subspace_state"])
         if traj_buffer is not None and ckpt.get("traj_buffer_state") is not None:
             traj_buffer.load_state_dict(ckpt["traj_buffer_state"])
-        if traj_critic is not None and ckpt.get("traj_critic_state") is not None:
-            traj_critic.load_extra_state_dict(ckpt["traj_critic_state"])
+        if rssm_wm is not None and ckpt.get("rssm_state") is not None:
+            rssm_wm.load_extra_state_dict(ckpt["rssm_state"])
         if ckpt.get("emitter_pool_state") is not None:
             emitter_pool.load_state_dict(ckpt["emitter_pool_state"])
         else:
@@ -1046,6 +1068,10 @@ def train(argv=None):
             obs_stat_sum = m64 * prior_n
             obs_stat_sq = (s64 * s64 + m64 * m64) * prior_n
 
+        if use_node_probes and (not args.resume_from) and ref_obs.shape[0] > 0:
+            probe_n = min(16, int(ref_obs.shape[0]))
+            critic.set_probe_obs(normalize_obs_tensor(ref_obs[:probe_n].to(device), obs_mean, obs_std))
+
         # Seed archive immediately only when resuming from a legacy checkpoint without an archive snapshot.
         if args.resume_from and (not resumed_archive) and start_iter >= warmup_iters and ref_obs.shape[0] > 0 and world_model is None:
             theta_sig = compute_action_signatures(
@@ -1094,6 +1120,7 @@ def train(argv=None):
                 "solved": solved,
                 "critic_state_dict": critic.state_dict(),
                 "critic_optimizer_states": [opt.state_dict() for opt in critic_optimizers],
+                "state_head_optimizer_states": [opt.state_dict() for opt in state_head_optimizers],
                 "world_model_state_dict": None if world_model is None else world_model.state_dict(),
                 "world_model_optimizer_state": None if world_model_optimizer is None else world_model_optimizer.state_dict(),
                 "encoder_frozen": encoder_frozen,
@@ -1103,7 +1130,7 @@ def train(argv=None):
                 "guided_subspace_state": guided_subspace.state_dict(),
                 "emitter_pool_state": emitter_pool.state_dict(),
                 "traj_buffer_state": None if traj_buffer is None else traj_buffer.state_dict(),
-                "traj_critic_state": None if traj_critic is None else traj_critic.extra_state_dict(),
+                "rssm_state": None if rssm_wm is None else rssm_wm.extra_state_dict(),
                 "next_iter_num": int(next_iter_num),
                 "orig_warmup_iters": int(warmup_iters),
                 "schedule_iters": int(schedule_iters),
@@ -1380,46 +1407,56 @@ def train(argv=None):
                     parts.append(gf_pols)
                     cursor += n_global_fresh
 
-                # (d) Trajectory-informed actor-gradient candidates (Approach A: Twin-Q / Approach B: World-Model + Q)
-                if traj_critic is not None and traj_buffer is not None and len(traj_buffer) >= 256:
-                    is_wm = isinstance(traj_critic, WorldModelQCritic)
-                    tr_specs = ((8, 0.04), (18, 0.10), (32, 0.20)) if is_wm else ((10, 0.04), (25, 0.10), (45, 0.20))
-                    tj_cands = []
-                    for n_st, rel_r in tr_specs:
-                        tj_cands.append(
-                            traj_critic.optimize_policy_params(
-                                init_theta=theta,
-                                policy_kwargs=policy_kwargs,
-                                buffer=traj_buffer,
-                                obs_mean=obs_mean,
-                                obs_std=obs_std,
-                                device=device,
-                                num_steps=n_st,
-                                lr=args.traj_actor_lr,
-                                max_rel_radius=rel_r,
-                            )
+                # (d) Trajectory-informed candidate generation (unified PAVF state-critic or Dreamer-v3 RSSM + live V_psi)
+                if use_traj_state and traj_buffer is not None and len(traj_buffer) >= 4:
+                    base_r = max(float(theta.norm().item()), 1.0)
+                    tj_inits_list = [theta.clone(), theta.clone(), theta.clone(), theta.clone()]
+                    tj_radii_list = [0.03 * base_r, 0.08 * base_r, 0.18 * base_r, 0.35 * base_r]
+                    for _ in range(2):
+                        ss_init = None
+                        if (not args.no_map_elites) and len(map_archive) >= 2:
+                            ss_pick = map_archive.sample_stepping_stone()
+                            if ss_pick is not None:
+                                ss_init = ss_pick[1]
+                        if ss_init is None:
+                            ss_init = make_random_policy_params(1, policy_kwargs, policy_cls=policy_cls)[0]
+                        tj_inits_list.append(ss_init.clone())
+                        tj_radii_list.append(0.25 * max(float(ss_init.norm().item()), 1.0))
+                    tj_inits = torch.stack(tj_inits_list, dim=0)
+                    tj_radii = torch.tensor(tj_radii_list, dtype=torch.float32)
+
+                    if rssm_wm is not None:
+                        traj_pols = optimize_policies_via_rssm(
+                            rssm=rssm_wm,
+                            critic=critic,
+                            init_params=tj_inits,
+                            buffer=traj_buffer,
+                            obs_mean=obs_mean,
+                            obs_std=obs_std,
+                            action_low=env_info["action_low"],
+                            action_high=env_info["action_high"],
+                            device=device,
+                            num_steps=20,
+                            lr=args.traj_actor_lr,
+                            horizon=args.traj_wm_horizon,
+                            lcb_beta=args.lcb_beta,
+                            max_step_radii=tj_radii,
+                            param_scale=param_scale,
                         )
-                    ss_init = None
-                    if (not args.no_map_elites) and len(map_archive) >= 2:
-                        ss_pick = map_archive.sample_stepping_stone()
-                        if ss_pick is not None:
-                            ss_init = ss_pick[1]
-                    if ss_init is None:
-                        ss_init = make_random_policy_params(1, policy_kwargs, policy_cls=policy_cls)[0]
-                    tj_cands.append(
-                        traj_critic.optimize_policy_params(
-                            init_theta=ss_init,
-                            policy_kwargs=policy_kwargs,
+                    else:
+                        traj_pols = optimize_policies_via_state_critic(
+                            critic=critic,
+                            init_params=tj_inits,
                             buffer=traj_buffer,
                             obs_mean=obs_mean,
                             obs_std=obs_std,
                             device=device,
-                            num_steps=20 if is_wm else 25,
+                            num_steps=24,
                             lr=args.traj_actor_lr,
-                            max_rel_radius=0.25,
+                            lcb_beta=args.lcb_beta,
+                            max_step_radii=tj_radii,
+                            param_scale=param_scale,
                         )
-                    )
-                    traj_pols = torch.stack(tj_cands, dim=0)
                     traj_slice = (cursor, cursor + traj_pols.shape[0])
                     parts.append(traj_pols)
                     cursor += traj_pols.shape[0]
@@ -1446,7 +1483,7 @@ def train(argv=None):
                 encoder_cpu.eval()
 
             collect_trajs = world_model is not None and not encoder_frozen
-            collect_traj_transitions = (traj_critic is not None) and (encoder_cpu is None)
+            collect_traj_transitions = use_traj_state and (encoder_cpu is None)
             collect_bdesc = use_qd_explorer and (not is_cnn) and (world_model is None)
             if encoder_cpu is None:
                 trajectories, mean_returns, _ = rollout_manager.rollout_flat(
@@ -1522,48 +1559,36 @@ def train(argv=None):
             # 4. Update replay buffer & MAP-Elites stepping-stone archive.
             tj_r = float("nan")
             if (
-                traj_critic is not None
+                use_traj_state
                 and traj_buffer is not None
                 and (not is_warmup)
-                and len(traj_buffer) >= 256
+                and len(traj_buffer) >= 4
                 and (post_iter <= 5 or post_iter % 5 == 0)
             ):
                 tj_eval_n = min(24, 2 * n_pairs, candidate_params.shape[0])
-                eval_s = traj_buffer.sample_states(min(64, len(traj_buffer)), device=device, init_frac=0.5)
-                tj_scores = traj_critic.score_policies(
+                tj_scores = score_policies_unified(
+                    critic=critic,
                     flat_params_batch=candidate_params[:tj_eval_n],
-                    policy_kwargs=policy_kwargs,
-                    eval_states_raw=eval_s,
+                    buffer=traj_buffer,
                     obs_mean=obs_mean,
                     obs_std=obs_std,
+                    action_low=env_info["action_low"],
+                    action_high=env_info["action_high"],
                     device=device,
+                    rssm=rssm_wm,
+                    horizon=args.traj_wm_horizon,
                 )
-                tj_r = pearson_corr(tj_scores, returns_tensor[:tj_eval_n])
+                tj_r = pearson_corr(tj_scores, critic.transform_return(returns_tensor[:tj_eval_n]))
 
             if collect_traj_transitions and traj_buffer is not None and trajectories:
-                traj_buffer.add_trajectories(trajectories)
-                if traj_critic is not None and len(traj_buffer) >= 128:
-                    if isinstance(traj_critic, WorldModelQCritic):
-                        traj_critic.train_steps(
-                            buffer=traj_buffer,
-                            anchor_theta=theta,
-                            policy_kwargs=policy_kwargs,
-                            obs_mean=obs_mean,
-                            obs_std=obs_std,
-                            device=device,
-                            q_updates=args.traj_q_updates,
-                            wm_updates=args.traj_wm_updates,
-                        )
-                    else:
-                        traj_critic.train_steps(
-                            buffer=traj_buffer,
-                            anchor_theta=theta,
-                            policy_kwargs=policy_kwargs,
-                            obs_mean=obs_mean,
-                            obs_std=obs_std,
-                            device=device,
-                            num_updates=args.traj_q_updates,
-                        )
+                traj_buffer.add_trajectories(trajectories, candidate_params)
+                if (
+                    use_node_probes
+                    and len(traj_buffer) >= 4
+                    and (iter_num == warmup_iters - 1 or ((not is_warmup) and post_iter % 10 == 0))
+                ):
+                    probe_raw = traj_buffer.sample_states(16, device=device, init_frac=0.25)
+                    critic.set_probe_obs(normalize_obs_tensor(probe_raw, obs_mean, obs_std))
 
             replay_buffer.add_batch(candidate_params, returns_tensor)
             if (not args.no_map_elites) and ep_lengths is not None:
@@ -1603,6 +1628,35 @@ def train(argv=None):
                         member_opt.step()
                         c_losses.append(metrics["total_loss"])
                 critic_loss_avg = sum(c_losses) / max(1, len(c_losses))
+
+            if use_traj_state and traj_buffer is not None and len(traj_buffer) >= 4:
+                if (not do_critic_train) and len(replay_buffer) >= 8:
+                    critic.set_return_stats_from_raw(replay_buffer.returns[: len(replay_buffer)])
+                train_unified_state_critic_steps(
+                    critic=critic,
+                    critic_optimizers=critic_optimizers,
+                    state_head_optimizers=state_head_optimizers,
+                    buffer=traj_buffer,
+                    obs_mean=obs_mean,
+                    obs_std=obs_std,
+                    action_low=env_info["action_low"],
+                    action_high=env_info["action_high"],
+                    device=device,
+                    joint_updates=args.traj_joint_updates,
+                    head_updates=args.traj_head_updates,
+                    lcb_beta=args.lcb_beta,
+                    grad_clip=args.critic_grad_clip,
+                )
+                if rssm_wm is not None:
+                    rssm_wm.train_steps(
+                        buffer=traj_buffer,
+                        obs_mean=obs_mean,
+                        obs_std=obs_std,
+                        action_low=env_info["action_low"],
+                        action_high=env_info["action_high"],
+                        device=device,
+                        num_updates=args.traj_wm_updates,
+                    )
 
             if args.guided_es and do_critic_train and len(replay_buffer) >= min(args.critic_batch_size, 8):
                 critic.eval()
@@ -1963,7 +2017,7 @@ def train(argv=None):
                 )
                 tj_tag = (
                     f" tj_r={tj_r:+.2f} tj_wins={traj_wins:2d}"
-                    if traj_critic is not None
+                    if use_traj_state
                     else ""
                 )
                 print(
