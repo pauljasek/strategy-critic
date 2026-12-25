@@ -2060,5 +2060,155 @@ def test_stratified_offpolicy_buffer_multi_probe_and_simple_pevf_resume(tmp_path
         assert torch.allclose(p_f, p_r, atol=1e-6), "simple-pevf resume actor mismatch"
 
 
+def test_dueling_head_fixed_sac_and_pevf_mpo_discrete_continuous(tmp_path):
+    """Verify Dueling Q=V+A head, dimensionless Fixed PeVFA-SAC, 100% off-policy PeVFA-MPO (discrete+continuous), closed-loop distill, and bit-for-bit resume."""
+    import math
+    import torch.nn.functional as F
+    from pevf_rl import PeVFActorPopulation
+    from rssm_world_model import SequenceTrajectoryBuffer
+    from train import train
+
+    torch.manual_seed(123)
+
+    # 1. Discrete + Continuous Dueling StateActionQHead exactness & gradients + Fixed SAC & PeVFA-MPO updates
+    for action_type, a_dim in (("discrete", 4), ("continuous", 3)):
+        p_kwargs = {"input_dim": 6, "hidden_dims": (8,), "action_dim": a_dim, "activation": "tanh"}
+        spec = PolicyGraphSpec.from_policy_model(PolicyModel(**p_kwargs))
+        ens = StrategyCriticEnsemble(
+            spec,
+            num_critics=1,
+            critic_arch="hier_gt",
+            d_model=12,
+            num_layers=1,
+            num_heads=2,
+            num_value_heads=4,
+            enable_state_critic=True,
+            state_obs_dim=6,
+            state_action_dim=a_dim,
+            state_action_type=action_type,
+            state_hidden_dim=16,
+        )
+        ens.eval()
+        pols = torch.stack([PolicyModel(**p_kwargs).flatten_parameters().detach() for _ in range(4)], dim=0)
+        obs = torch.randn(4, 5, 6)
+        ro = ens.critics[0].encode_policy(pols)
+        v_only = ens.critics[0].forward_state_v_only_from_readout(ro, obs)
+        assert v_only.shape == (4, 5, 4) and torch.isfinite(v_only).all()
+
+        if action_type == "discrete":
+            q_all = ens.critics[0].forward_discrete_all_q_from_readout(ro, obs)  # [4, 5, 4, 4]
+            assert q_all.shape == (4, 5, a_dim, 4)
+            probs = F.softmax(torch.randn(4, 5, a_dim), dim=-1)
+            q_exp_direct = ens.critics[0].forward_state_v_heads_from_readout(ro, obs, probs)
+            q_exp_manual = (probs.unsqueeze(-1) * q_all).sum(dim=2)
+            assert torch.allclose(q_exp_direct, q_exp_manual, atol=1e-6), "Dueling discrete expected-Q mismatch!"
+            eye_a = F.one_hot(torch.tensor([[0, 1, 2, 3, 1]] * 4), num_classes=a_dim).float()
+            q_oh = ens.critics[0].forward_state_q_from_readout(ro, obs, eye_a)
+            q_gather = (eye_a.unsqueeze(-1) * q_all).sum(dim=2)
+            assert torch.allclose(q_oh, q_gather, atol=1e-6), "Dueling discrete one-hot Q mismatch!"
+
+        # Populate off-policy buffer
+        buf = SequenceTrajectoryBuffer(obs_dim=6, action_dim=a_dim, action_type=action_type, param_dim=spec.total_params, max_episodes=32)
+        trajs = []
+        for pid in range(4):
+            act = (
+                torch.randint(0, a_dim, (8, 1), dtype=torch.float32)
+                if action_type == "discrete"
+                else torch.randn(8, a_dim).clamp(-1.0, 1.0)
+            )
+            trajs.append(
+                {
+                    "obs": torch.randn(8, 6),
+                    "next_obs": torch.randn(8, 6),
+                    "action": act,
+                    "reward": torch.randn(8),
+                    "terminated": torch.zeros(8),
+                    "rtg": torch.randn(8),
+                    "init_obs": torch.randn(6),
+                    "init_action": act[0],
+                    "init_rtg": torch.tensor(float(pid)),
+                    "policy_idx": pid,
+                }
+            )
+        buf.add_trajectories(trajs, pols)
+
+        # Verify both Fixed SAC and 100% off-policy MPO update cleanly on discrete AND continuous
+        for algo in ("sac", "mpo"):
+            pop = PeVFActorPopulation(
+                algo=algo,
+                pop_size=3,
+                param_dim=spec.total_params,
+                action_dim=a_dim,
+                action_type=action_type,
+                actor_lr=1e-3,
+            )
+            pop.init_from_policies(pols)
+            before = pop.get_params_cpu().clone()
+            stats = pop.update_offpolicy(ens, buf, None, None, num_steps=3, batch_states=12)
+            after = pop.get_params_cpu()
+            assert torch.isfinite(after).all(), f"{algo}/{action_type} non-finite actor params"
+            assert not torch.allclose(before, after), f"{algo}/{action_type} actors did not update"
+            assert math.isfinite(stats["actor_loss"]), f"{algo}/{action_type} non-finite actor loss"
+            if algo == "sac":
+                assert 1e-4 <= stats["alpha"] <= 0.25 + 1e-6, f"Fixed SAC alpha out of calibrated bounds: {stats['alpha']}"
+            if action_type == "continuous":
+                for ls in pop.actor_log_stds:
+                    assert float(ls.max().item()) <= -0.7 + 1e-6, f"{algo} continuous log_std exceeded -0.7 bound"
+
+    # 2. End-to-end bit-for-bit resume for --simple-pevf --rl-algo mpo --switch-distill --crn-lcb-z 1.0
+    full_dir = tmp_path / "r22_mpo_full"
+    s1_dir = tmp_path / "r22_mpo_s1"
+    s2_dir = tmp_path / "r22_mpo_s2"
+    common = [
+        "--env-id", "CartPole-v1",
+        "--hidden-dims", "8", "8",
+        "--critic-arch", "hier_gt",
+        "--critic-d-model", "16",
+        "--critic-num-layers", "2",
+        "--critic-num-heads", "4",
+        "--critic-value-heads", "2",
+        "--num-pairs", "6",
+        "--simple-pevf",
+        "--rl-algo", "mpo",
+        "--rl-pop-size", "3",
+        "--rl-updates-per-iter", "2",
+        "--mpo-num-samples", "8",
+        "--switch-mode", "multi_probe",
+        "--switch-episodes", "3",
+        "--switch-min-len", "8",
+        "--switch-max-len", "20",
+        "--switch-max-count", "20",
+        "--switch-pool-size", "16",
+        "--switch-lambda", "0.85",
+        "--switch-bootstrap", "blend",
+        "--switch-distill",
+        "--subset-sigma-min", "0.02",
+        "--subset-sigma-max", "0.95",
+        "--simple-random-frac", "0.10",
+        "--crn-verify-episodes", "4",
+        "--crn-lcb-z", "1.0",
+        "--traj-max-episodes", "80",
+        "--traj-buffer-mode", "stratified",
+        "--traj-hidden-dim", "32",
+        "--traj-joint-updates", "1",
+        "--traj-head-updates", "4",
+        "--traj-max-steps-per-ep", "32",
+        "--episodes-per-policy", "1",
+        "--eval-every", "2",
+        "--eval-episodes", "2",
+        "--num-rollout-workers", "1",
+        "--seed", "127",
+    ]
+    train(common + ["--warmup-iters", "1", "--iters", "3", "--schedule-iters", "3", "--save-dir", str(full_dir)])
+    train(common + ["--warmup-iters", "1", "--iters", "1", "--schedule-iters", "3", "--save-dir", str(s1_dir)])
+    train(common + ["--resume-from", str(s1_dir / "latest_checkpoint.pt"), "--iters", "2", "--schedule-iters", "3", "--save-dir", str(s2_dir)])
+    c_full = torch.load(full_dir / "latest_checkpoint.pt", map_location="cpu", weights_only=False)
+    c_res = torch.load(s2_dir / "latest_checkpoint.pt", map_location="cpu", weights_only=False)
+    assert torch.allclose(c_full["theta"], c_res["theta"], atol=1e-6), "R22 MPO resume theta mismatch"
+    for p_f, p_r in zip(c_full["rl_pop_state"]["actor_params"], c_res["rl_pop_state"]["actor_params"]):
+        assert torch.allclose(p_f, p_r, atol=1e-6), "R22 MPO resume actor mismatch"
+
+
+
 
 

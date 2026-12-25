@@ -45,6 +45,74 @@ def batched_policy_logits(
     return h
 
 
+def _reduce_q_heads(
+    q_all: torch.Tensor,
+    lcb_beta: float = 0.5,
+    head_indices: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Reduce epistemic head axis (last dim K_tot) to (mean, std, objective) using LCB or Thompson head pick."""
+    q_mean = q_all.mean(dim=-1)
+    q_std = torch.zeros_like(q_mean) if q_all.shape[-1] <= 1 else torch.sqrt(q_all.var(dim=-1, unbiased=False) + 1e-6)
+    if head_indices is not None and q_all.shape[-1] > 1:
+        b_idx = torch.arange(q_all.shape[0], device=q_all.device)
+        k_idx = head_indices.to(q_all.device).clamp(0, q_all.shape[-1] - 1)
+        if q_all.ndim == 3:
+            q_obj = q_all[b_idx, :, k_idx]
+        elif q_all.ndim == 4:
+            q_obj = q_all[b_idx, :, :, k_idx]
+        else:
+            q_obj = q_all.select(-1, int(k_idx[0].item()))
+    else:
+        q_obj = q_mean - lcb_beta * q_std if (lcb_beta > 0.0 and q_all.shape[-1] > 1) else q_mean
+    return q_mean, q_std, q_obj
+
+
+def _forward_state_q_from_readouts(
+    critic: StrategyCriticEnsemble,
+    readouts: list[torch.Tensor],
+    norm_obs_3d: torch.Tensor,
+    act_dist_3d: torch.Tensor,
+    lcb_beta: float = 0.5,
+    head_indices: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Evaluate unified Q_psi(s, a, theta) reusing precomputed Graph Transformer readouts (zero extra GNN passes)."""
+    q_blocks = [
+        member.forward_state_v_heads_from_readout(ro, norm_obs_3d, act_dist_3d, target=False)
+        for member, ro in zip(critic.critics, readouts)
+    ]
+    return _reduce_q_heads(torch.cat(q_blocks, dim=-1), lcb_beta=lcb_beta, head_indices=head_indices)
+
+
+def _forward_discrete_all_q_from_readouts(
+    critic: StrategyCriticEnsemble,
+    readouts: list[torch.Tensor],
+    norm_obs_3d: torch.Tensor,
+    lcb_beta: float = 0.5,
+    head_indices: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Evaluate exact Dueling Q_psi(s, e_a, theta) for all A discrete actions [B, M, A] from cached readouts."""
+    q_blocks = [
+        member.forward_discrete_all_q_from_readout(ro, norm_obs_3d, target=False)
+        for member, ro in zip(critic.critics, readouts)
+    ]
+    return _reduce_q_heads(torch.cat(q_blocks, dim=-1), lcb_beta=lcb_beta, head_indices=head_indices)
+
+
+def _forward_state_v_only_with_grad(
+    critic: StrategyCriticEnsemble,
+    flat_params: torch.Tensor,
+    norm_obs_3d: torch.Tensor,
+    lcb_beta: float = 0.5,
+    head_indices: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Evaluate pure Dueling state-policy value stream V_psi(s, theta) [B, M] (pure structural GT gradient, no dQ/da)."""
+    v_blocks = []
+    for member in critic.critics:
+        readout = member.encode_policy(flat_params)
+        v_blocks.append(member.forward_state_v_only_from_readout(readout, norm_obs_3d, target=False))
+    return _reduce_q_heads(torch.cat(v_blocks, dim=-1), lcb_beta=lcb_beta, head_indices=head_indices)
+
+
 def _forward_state_q_with_grad_control(
     critic: StrategyCriticEnsemble,
     flat_params: torch.Tensor,
@@ -68,20 +136,15 @@ def _forward_state_q_with_grad_control(
         (q_mean [B, M], q_std [B, M], q_obj [B, M])
     """
     params_for_enc = flat_params if use_param_grad else flat_params.detach()
-    q_blocks = []
-    for member in critic.critics:
-        readout = member.encode_policy(params_for_enc)
-        q_blocks.append(member.forward_state_v_heads_from_readout(readout, norm_obs_3d, act_dist_3d, target=False))
-    q_all = torch.cat(q_blocks, dim=-1)  # [B, M, K_tot]
-    q_mean = q_all.mean(dim=-1)
-    q_std = torch.zeros_like(q_mean) if q_all.shape[-1] <= 1 else torch.sqrt(q_all.var(dim=-1, unbiased=False) + 1e-6)
-    if head_indices is not None and q_all.shape[-1] > 1:
-        b_idx = torch.arange(q_all.shape[0], device=q_all.device)
-        k_idx = head_indices.to(q_all.device).clamp(0, q_all.shape[-1] - 1)
-        q_obj = q_all[b_idx, :, k_idx]
-    else:
-        q_obj = q_mean - lcb_beta * q_std if (lcb_beta > 0.0 and q_all.shape[-1] > 1) else q_mean
-    return q_mean, q_std, q_obj
+    readouts = [member.encode_policy(params_for_enc) for member in critic.critics]
+    return _forward_state_q_from_readouts(
+        critic=critic,
+        readouts=readouts,
+        norm_obs_3d=norm_obs_3d,
+        act_dist_3d=act_dist_3d,
+        lcb_beta=lcb_beta,
+        head_indices=head_indices,
+    )
 
 
 def _continuous_squashed_sample_and_logp(
@@ -89,7 +152,7 @@ def _continuous_squashed_sample_and_logp(
     log_std: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Reparameterized tanh-squashed Gaussian sample a in (-1, 1) and exact log pi(a|s) [B, M]."""
-    clamped_ls = log_std.clamp(-4.0, 0.5)
+    clamped_ls = log_std.clamp(-3.5, -0.7)
     std = clamped_ls.exp()
     eps = torch.randn_like(mean)
     z = mean + std * eps
@@ -114,7 +177,7 @@ def _continuous_gaussian_logp(
 
 
 class PeVFActorPopulation:
-    """Diverse persistent population of M RL actors trained via PeVFA-SAC, PeVFA-TD3, or PeVFA-PPO.
+    """Diverse persistent population of M RL actors trained via PeVFA-MPO, PeVFA-SAC, PeVFA-TD3, or PeVFA-PPO.
 
     Preserves exact PolicyModel weight format and supports exact bit-for-bit checkpoint save/load.
     """
@@ -126,19 +189,24 @@ class PeVFActorPopulation:
         param_dim: int,
         action_dim: int,
         action_type: str,
-        actor_lr: float = 3e-4,
-        alpha_lr: float = 3e-4,
-        init_alpha: float = 0.15,
+        actor_lr: float = 5e-4,
+        alpha_lr: float = 3e-3,
+        init_alpha: float = 0.03,
         ppo_clip: float = 0.2,
         ppo_epochs: int = 4,
         ppo_entropy_coef: float = 0.01,
         ppo_pbvf_weight: float = 0.05,
-        actor_trust_reg: float = 0.05,
-        max_iter_delta_rms: float = 0.06,
+        mpo_num_samples: int = 16,
+        mpo_temp: float = 1.0,
+        mpo_kl_mean: float = 0.5,
+        mpo_kl_std: float = 2.0,
+        mpo_pbvf_weight: float = 0.10,
+        actor_trust_reg: float = 0.005,
+        max_iter_delta_rms: float = 0.25,
         use_param_grad: bool = True,
         device: torch.device | None = None,
     ):
-        assert algo in ("sac", "td3", "ppo"), f"Unsupported RL algo: {algo}"
+        assert algo in ("sac", "td3", "ppo", "mpo"), f"Unsupported RL algo: {algo}"
         self.algo = str(algo)
         self.pop_size = max(1, int(pop_size))
         self.param_dim = int(param_dim)
@@ -150,6 +218,11 @@ class PeVFActorPopulation:
         self.ppo_epochs = max(1, int(ppo_epochs))
         self.ppo_entropy_coef = float(ppo_entropy_coef)
         self.ppo_pbvf_weight = float(ppo_pbvf_weight)
+        self.mpo_num_samples = max(4, int(mpo_num_samples))
+        self.mpo_temp = max(0.05, float(mpo_temp))
+        self.mpo_kl_mean = max(0.0, float(mpo_kl_mean))
+        self.mpo_kl_std = max(0.0, float(mpo_kl_std))
+        self.mpo_pbvf_weight = max(0.0, float(mpo_pbvf_weight))
         self.actor_trust_reg = max(0.0, float(actor_trust_reg))
         self.max_iter_delta_rms = max(0.0, float(max_iter_delta_rms))
         self.use_param_grad = bool(use_param_grad)
@@ -168,14 +241,15 @@ class PeVFActorPopulation:
         ]
         self.actor_optimizers: list[torch.optim.Adam] = []
         for p, ls in zip(self.actor_params, self.actor_log_stds):
-            opt_vars = [p, ls] if (self.action_type == "continuous" and self.algo in ("sac", "ppo")) else [p]
+            opt_vars = [p, ls] if (self.action_type == "continuous" and self.algo in ("sac", "ppo", "mpo")) else [p]
             self.actor_optimizers.append(torch.optim.Adam(opt_vars, lr=self.actor_lr))
 
-        # Auto-tuned SAC entropy temperature alpha
+        # Auto-tuned SAC entropy temperature alpha calibrated to standardized O(1) critic Q units
         self.log_alpha = nn.Parameter(torch.tensor(math.log(max(init_alpha, 1e-4)), dtype=torch.float32, device=self.device))
         self.alpha_optimizer = torch.optim.Adam([self.log_alpha], lr=self.alpha_lr)
         if self.action_type == "continuous":
-            self.target_entropy = -float(self.action_dim)
+            # Dimensionless per-action-dim target entropy so 1-D IDP, 3-D Hopper, and 17-D Humanoid share one O(1) scale
+            self.target_entropy = -1.0
         else:
             self.target_entropy = 0.45 * math.log(max(2, self.action_dim))
 
@@ -202,7 +276,7 @@ class PeVFActorPopulation:
             self.actor_params[idx].copy_(new_theta.detach().to(self.device, dtype=torch.float32))
         opt_vars = (
             [self.actor_params[idx], self.actor_log_stds[idx]]
-            if (self.action_type == "continuous" and self.algo in ("sac", "ppo"))
+            if (self.action_type == "continuous" and self.algo in ("sac", "ppo", "mpo"))
             else [self.actor_params[idx]]
         )
         self.actor_optimizers[idx] = torch.optim.Adam(opt_vars, lr=self.actor_lr)
@@ -217,7 +291,7 @@ class PeVFActorPopulation:
             return [0.0 for _ in range(self.pop_size)]
         if self.algo == "td3":
             return [float(s) for s in np.linspace(0.08, 0.25, self.pop_size)]
-        return [float(ls.detach().clamp(-3.5, 0.2).exp().mean().item()) for ls in self.actor_log_stds]
+        return [float(ls.detach().clamp(-3.5, -0.7).exp().mean().item()) for ls in self.actor_log_stds]
 
     def update_offpolicy(
         self,
@@ -230,7 +304,7 @@ class PeVFActorPopulation:
         param_scale: torch.Tensor | None = None,
         grad_clip: float = 2.0,
     ) -> dict[str, float]:
-        """Update all M persistent actors via PeVFA-SAC or PeVFA-TD3 using unified Q_psi(s, a, theta)."""
+        """Update all M persistent actors via 100% off-policy PeVFA-MPO, PeVFA-SAC, or PeVFA-TD3 using Q_psi(s, a, theta)."""
         if len(buffer) == 0 or num_steps <= 0 or not critic.has_state_critic:
             return {"actor_loss": float("nan"), "alpha": float(self.log_alpha.exp().item())}
 
@@ -244,14 +318,23 @@ class PeVFActorPopulation:
         safe_scale = None if scale_dev is None else scale_dev.clamp(min=1e-3)
         rel_scale = None if safe_scale is None else (safe_scale / safe_scale.mean().clamp(min=1e-6))
         start_params = [p.detach().clone() for p in self.actor_params]
-        losses, entropies = [], []
+        start_log_stds = [ls.detach().clone() for ls in self.actor_log_stds]
+
+        # Pre-encode snapshot actor readouts ONCE for fast vectorized MPO E-step queries (zero extra GNN passes!)
+        old_readouts_all = None
+        if self.algo == "mpo":
+            with torch.no_grad():
+                old_readouts_all = critic.encode_policy_readouts(torch.stack(start_params, dim=0))
+
+        losses, entropies, kls = [], [], []
         try:
             for step_idx in range(num_steps):
                 raw_s = buffer.sample_states(batch_states, device=self.device, init_frac=0.25)
                 if raw_s.shape[0] == 0:
                     break
                 norm_s = normalize_obs_tensor(raw_s, obs_mean, obs_std)  # [S, D_obs]
-                alpha = self.log_alpha.detach().exp().clamp(1e-4, 2.0)
+                alpha = self.log_alpha.detach().exp().clamp(1e-4, 0.25)
+                step_ents: list[float] = []
 
                 # Update each actor with its own persistent optimizer and epistemic beta
                 for i in range(self.pop_size):
@@ -267,12 +350,111 @@ class PeVFActorPopulation:
 
                     flat_b = p_var.unsqueeze(0)  # [1, P]
                     obs_3d = norm_s.unsqueeze(0)  # [1, S, D_obs]
-                    logits = batched_policy_logits(flat_b, critic.graph_spec, obs_3d)  # [1, S, A]
 
-                    if self.algo == "sac":
+                    if self.algo == "mpo":
+                        # 100% Off-Policy PeVFA-MPO: KL-constrained E/M-step + direct Dueling V_psi(s, theta) PBVF gradient
+                        assert old_readouts_all is not None
+                        old_flat = start_params[i].unsqueeze(0)
+                        old_ro = [ro[i : i + 1] for ro in old_readouts_all]
+                        with torch.no_grad():
+                            old_logits = batched_policy_logits(old_flat, critic.graph_spec, obs_3d)  # [1, S, A]
+                            if self.action_type == "discrete":
+                                old_lp = F.log_softmax(old_logits, dim=-1)
+                                old_probs = old_lp.exp()
+                                q_m_a, q_s_a, q_obj_a = _forward_discrete_all_q_from_readouts(
+                                    critic=critic,
+                                    readouts=old_ro,
+                                    norm_obs_3d=obs_3d,
+                                    lcb_beta=max(beta_i, 0.0),
+                                    head_indices=head_idx,
+                                )
+                                if beta_i < 0.0 and head_idx is None:
+                                    q_obj_a = q_m_a - beta_i * q_s_a
+                                v_old = (old_probs * q_obj_a).sum(dim=-1, keepdim=True)
+                                adv = q_obj_a - v_old  # [1, S, A]
+                                adv_scale = adv.std(unbiased=False).clamp(min=0.1)
+                                q_target = F.softmax(old_lp + adv / (self.mpo_temp * adv_scale), dim=-1)
+                            else:
+                                mu_old = torch.tanh(old_logits)  # [1, S, A]
+                                ls_old = start_log_stds[i].clamp(-3.5, -0.7).view(1, 1, -1)
+                                std_old = ls_old.exp()
+                                var_old = (std_old * std_old).clamp(min=1e-6)
+                                half_n = max(2, self.mpo_num_samples // 2)
+                                eps_half = torch.randn(
+                                    1, obs_3d.shape[1], half_n, self.action_dim, device=self.device, dtype=obs_3d.dtype
+                                )
+                                eps_full = torch.cat([eps_half, -eps_half], dim=2)  # [1, S, N, A] antithetic
+                                n_samp = int(eps_full.shape[2])
+                                cand_a = (mu_old.unsqueeze(2) + std_old.unsqueeze(2) * eps_full).clamp(-0.999, 0.999)
+                                obs_sn = obs_3d.unsqueeze(2).expand(1, obs_3d.shape[1], n_samp, obs_3d.shape[-1]).reshape(
+                                    1, obs_3d.shape[1] * n_samp, obs_3d.shape[-1]
+                                )
+                                act_sn = cand_a.reshape(1, obs_3d.shape[1] * n_samp, self.action_dim)
+                                q_m_sn, q_s_sn, q_obj_sn = _forward_state_q_from_readouts(
+                                    critic=critic,
+                                    readouts=old_ro,
+                                    norm_obs_3d=obs_sn,
+                                    act_dist_3d=act_sn,
+                                    lcb_beta=max(beta_i, 0.0),
+                                    head_indices=head_idx,
+                                )
+                                if beta_i < 0.0 and head_idx is None:
+                                    q_obj_sn = q_m_sn - beta_i * q_s_sn
+                                q_obj_sn = q_obj_sn.view(1, obs_3d.shape[1], n_samp)
+                                adv = q_obj_sn - q_obj_sn.mean(dim=-1, keepdim=True)  # [1, S, N]
+                                adv_scale = adv.std(unbiased=False).clamp(min=0.1)
+                                w_sn = F.softmax(adv / (self.mpo_temp * adv_scale), dim=-1)  # [1, S, N]
+
+                        # M-step: KL-regularized weighted projection back onto pi_theta
+                        cur_logits = batched_policy_logits(flat_b, critic.graph_spec, obs_3d)  # [1, S, A]
+                        if self.action_type == "discrete":
+                            cur_lp = F.log_softmax(cur_logits, dim=-1)
+                            cur_probs = cur_lp.exp()
+                            ce_loss = -(q_target * cur_lp).sum(dim=-1).mean()
+                            kl_val = (old_probs * (old_lp - cur_lp)).sum(dim=-1).mean()
+                            ent_val = -(cur_probs * cur_lp).sum(dim=-1).mean()
+                            actor_loss = ce_loss + self.mpo_kl_mean * kl_val - 0.01 * ent_val
+                            kls.append(float(kl_val.detach().item()))
+                        else:
+                            mu_cur = torch.tanh(cur_logits)
+                            ls_cur = ls_var.clamp(-3.5, -0.7).view(1, 1, -1)
+                            var_cur = (ls_cur.exp().pow(2)).clamp(min=1e-6)
+                            nll_mean = (
+                                w_sn
+                                * (0.5 * ((cand_a - mu_cur.unsqueeze(2)).pow(2) / var_old.unsqueeze(2)).mean(dim=-1))
+                            ).sum(dim=-1).mean()
+                            kl_m = (0.5 * ((mu_cur - mu_old).pow(2) / var_old).mean(dim=-1)).mean()
+                            nll_std = (
+                                w_sn
+                                * (
+                                    ls_cur.unsqueeze(2)
+                                    + 0.5 * ((cand_a - mu_old.unsqueeze(2)).pow(2) / var_cur.unsqueeze(2))
+                                ).mean(dim=-1)
+                            ).sum(dim=-1).mean()
+                            kl_s = (ls_cur - ls_old + 0.5 * (var_old / var_cur - 1.0)).mean()
+                            actor_loss = nll_mean + self.mpo_kl_mean * kl_m + nll_std + self.mpo_kl_std * kl_s
+                            kls.append(float((kl_m + kl_s).detach().item()))
+                            ent_val = (0.5 + 0.5 * math.log(2.0 * math.pi) + ls_cur).mean().detach()
+
+                        # Direct Graph-Transformer structural gradient through pure Dueling V_psi(s, theta) (Term 2 only!)
+                        if self.use_param_grad and self.mpo_pbvf_weight > 0.0:
+                            v_obs = obs_3d[:, : min(16, obs_3d.shape[1]), :]
+                            v_m, v_s, v_obj = _forward_state_v_only_with_grad(
+                                critic=critic,
+                                flat_params=flat_b,
+                                norm_obs_3d=v_obs,
+                                lcb_beta=max(beta_i, 0.0),
+                                head_indices=head_idx,
+                            )
+                            if beta_i < 0.0 and head_idx is None:
+                                v_obj = v_m - beta_i * v_s
+                            actor_loss = actor_loss - self.mpo_pbvf_weight * v_obj.mean()
+
+                    elif self.algo == "sac":
+                        logits = batched_policy_logits(flat_b, critic.graph_spec, obs_3d)  # [1, S, A]
                         if self.action_type == "continuous":
                             act_3d, logp = _continuous_squashed_sample_and_logp(logits, ls_var.view(1, 1, -1))
-                            _, _, q_obj = _forward_state_q_with_grad_control(
+                            q_m, q_s, q_obj = _forward_state_q_with_grad_control(
                                 critic=critic,
                                 flat_params=flat_b,
                                 norm_obs_3d=obs_3d,
@@ -282,29 +464,32 @@ class PeVFActorPopulation:
                                 head_indices=head_idx,
                             )
                             if beta_i < 0.0 and head_idx is None:
-                                q_m, q_s, _ = _forward_state_q_with_grad_control(
-                                    critic, flat_b, obs_3d, act_3d, lcb_beta=0.0, use_param_grad=self.use_param_grad
-                                )
                                 q_obj = q_m - beta_i * q_s
-                            actor_loss = (alpha * logp - q_obj).mean()
-                            ent_val = -logp.detach().mean()
+                            # Per-dimension normalized entropy matched to standardized O(1) critic Q scale
+                            logp_per_dim = logp / float(max(1, self.action_dim))
+                            actor_loss = (alpha * logp_per_dim - q_obj).mean()
+                            ent_val = -logp_per_dim.detach().mean()
                         else:
                             probs = F.softmax(logits, dim=-1)
                             log_probs = F.log_softmax(logits, dim=-1)
                             ent = -(probs * log_probs).sum(dim=-1)  # [1, S]
-                            _, _, q_obj = _forward_state_q_with_grad_control(
+                            params_for_enc = flat_b if self.use_param_grad else flat_b.detach()
+                            ro_cur = [member.encode_policy(params_for_enc) for member in critic.critics]
+                            q_m_a, q_s_a, q_obj_a = _forward_discrete_all_q_from_readouts(
                                 critic=critic,
-                                flat_params=flat_b,
+                                readouts=ro_cur,
                                 norm_obs_3d=obs_3d,
-                                act_dist_3d=probs,
                                 lcb_beta=max(beta_i, 0.0),
-                                use_param_grad=self.use_param_grad,
                                 head_indices=head_idx,
                             )
-                            actor_loss = (-q_obj - alpha * ent).mean()
+                            if beta_i < 0.0 and head_idx is None:
+                                q_obj_a = q_m_a - beta_i * q_s_a
+                            q_exp = (probs * q_obj_a).sum(dim=-1)  # [1, S]
+                            actor_loss = (-q_exp - alpha * ent).mean()
                             ent_val = ent.detach().mean()
                     else:
-                        # PeVFA-TD3: deterministic continuous action tanh(logits) or discrete exact expected-Q over one-hot vertices
+                        # PeVFA-TD3: deterministic continuous action tanh(logits) or discrete exact expected-Q
+                        logits = batched_policy_logits(flat_b, critic.graph_spec, obs_3d)  # [1, S, A]
                         act_3d = torch.tanh(logits) if self.action_type == "continuous" else F.softmax(logits, dim=-1)
                         q_m, q_s, q_obj = _forward_state_q_with_grad_control(
                             critic=critic,
@@ -329,30 +514,37 @@ class PeVFActorPopulation:
 
                     opt.zero_grad()
                     actor_loss.backward()
+                    opt_vars = (
+                        [p_var, ls_var]
+                        if (self.action_type == "continuous" and self.algo in ("sac", "mpo"))
+                        else [p_var]
+                    )
                     if grad_clip > 0.0:
-                        torch.nn.utils.clip_grad_norm_(
-                            [p_var, ls_var] if (self.action_type == "continuous" and self.algo == "sac") else [p_var],
-                            grad_clip,
-                        )
+                        torch.nn.utils.clip_grad_norm_(opt_vars, grad_clip)
                     prev_p = p_var.detach().clone()
                     opt.step()
                     # Apply layerwise fan-in scaling AFTER Adam so Adam's RMS denominator does not cancel it
                     if rel_scale is not None:
                         with torch.no_grad():
                             p_var.copy_(prev_p + (p_var - prev_p) * rel_scale)
+                    if self.action_type == "continuous" and self.algo in ("sac", "mpo"):
+                        with torch.no_grad():
+                            ls_var.clamp_(-3.5, -0.7)
                     losses.append(float(actor_loss.detach().item()))
-                    if self.algo == "sac":
-                        entropies.append(float(ent_val.item()))
+                    if self.algo in ("sac", "mpo"):
+                        e_f = float(ent_val.item())
+                        entropies.append(e_f)
+                        step_ents.append(e_f)
 
-                # Auto-tune SAC entropy temperature alpha once per step
-                if self.algo == "sac" and entropies:
-                    mean_ent = entropies[-1]
+                # Auto-tune SAC entropy temperature alpha on POPULATION-MEAN entropy (calibrated to O(1) Q scale)
+                if self.algo == "sac" and step_ents:
+                    mean_ent = sum(step_ents) / float(len(step_ents))
                     alpha_loss = self.log_alpha.exp() * (mean_ent - self.target_entropy)
                     self.alpha_optimizer.zero_grad()
                     alpha_loss.backward()
                     self.alpha_optimizer.step()
                     with torch.no_grad():
-                        self.log_alpha.clamp_(-7.0, 0.7)
+                        self.log_alpha.clamp_(-7.0, math.log(0.25))
 
                 self.update_steps += 1
 
@@ -374,6 +566,7 @@ class PeVFActorPopulation:
             "actor_loss": float(sum(losses) / max(1, len(losses))) if losses else float("nan"),
             "alpha": float(self.log_alpha.detach().exp().item()),
             "entropy": float(sum(entropies) / max(1, len(entropies))) if entropies else float("nan"),
+            "mpo_kl": float(sum(kls) / max(1, len(kls))) if kls else float("nan"),
         }
 
     def update_ppo(
@@ -856,6 +1049,8 @@ def distill_switched_trajectories(
         p_var = anchor.clone().requires_grad_(True)
         opt = torch.optim.Adam([p_var], lr=lr)
         scale_dev = None if param_scale is None else param_scale.detach().to(device=device, dtype=torch.float32)
+        safe_scale = None if scale_dev is None else scale_dev.clamp(min=1e-3)
+        rel_scale = None if safe_scale is None else (safe_scale / safe_scale.mean().clamp(min=1e-6))
         max_r = max_rel_radius * max(float(anchor.norm().item()), 1.0)
         n_tot = int(obs_all.shape[0])
         mb = min(64, n_tot)
@@ -880,10 +1075,12 @@ def distill_switched_trajectories(
 
             opt.zero_grad()
             loss.backward()
-            if scale_dev is not None and p_var.grad is not None:
-                p_var.grad.mul_(scale_dev)
             torch.nn.utils.clip_grad_norm_([p_var], 2.0)
+            prev_p = p_var.detach().clone()
             opt.step()
+            if rel_scale is not None:
+                with torch.no_grad():
+                    p_var.copy_(prev_p + (p_var - prev_p) * rel_scale)
 
             with torch.no_grad():
                 delta = p_var - anchor

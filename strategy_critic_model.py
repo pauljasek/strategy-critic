@@ -788,10 +788,15 @@ class HierarchicalGraphTransformerBlock(nn.Module):
 
 
 class StateActionQHead(nn.Module):
-    """Unified multi-head state-action readout Q_psi(s, a, theta) conditioned on StrategyCriticModel's policy readout.
+    """Unified Dueling multi-head state-action readout Q_psi(s, a, theta) = V_psi(s, theta) + A_psi(s, a, theta).
 
-    Uses K epistemic heads + fixed randomized priors on top of the shared Graph Transformer embedding (NO separate Twin-Q),
-    supporting both continuous Box actions (concat [s, a]) and discrete actions (all-action heads dotted with pi(a|s)).
+    Uses K epistemic heads + fixed randomized priors on top of the shared Graph Transformer embedding (NO separate Twin-Q):
+    - Value stream V_k(s, theta): depends ONLY on (s, theta), anchored to E_{a~pi_theta}[Q(s, a, theta)].
+    - Advantage stream A_k(s, a, theta):
+      * Discrete: predicts all A action advantages in a single pass with exact zero-mean centering;
+        Q_k(s, e_a, theta) = 12 * tanh((V_k + A_k - mean_a A_k) / 12), and expected Q over any pi(a|s) is exact.
+      * Continuous: fuses [s, a] with policy readout to predict A_k(s, a, theta);
+        Q_k(s, a, theta) = 12 * tanh((V_k + A_k) / 12).
     """
 
     def __init__(
@@ -817,43 +822,122 @@ class StateActionQHead(nn.Module):
             nn.LayerNorm(hidden_dim),
             nn.SiLU(),
         )
-        in_sa = (self.obs_dim + self.action_dim) if self.action_type == "continuous" else self.obs_dim
-        self.sa_proj = nn.Sequential(
-            nn.Linear(in_sa, hidden_dim),
+        # Pure state-policy value stream V(s, theta)
+        self.state_proj = nn.Sequential(
+            nn.Linear(self.obs_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
             nn.SiLU(),
         )
-        self.fusion = nn.Sequential(
+        self.v_fusion = nn.Sequential(
             nn.Linear(3 * hidden_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
             nn.SiLU(),
         )
-        out_dim = 1 if self.action_type == "continuous" else self.action_dim
-        self.heads = nn.ModuleList(
+        self.v_heads = nn.ModuleList(
             [
                 nn.Sequential(
                     nn.Linear(hidden_dim, hidden_dim // 2),
                     nn.SiLU(),
-                    nn.Linear(hidden_dim // 2, out_dim),
+                    nn.Linear(hidden_dim // 2, 1),
                 )
                 for _ in range(self.num_value_heads)
             ]
         )
+        # Action-advantage stream A(s, a, theta)
+        if self.action_type == "continuous":
+            self.sa_proj = nn.Sequential(
+                nn.Linear(self.obs_dim + self.action_dim, hidden_dim),
+                nn.LayerNorm(hidden_dim),
+                nn.SiLU(),
+            )
+            self.a_fusion = nn.Sequential(
+                nn.Linear(3 * hidden_dim, hidden_dim),
+                nn.LayerNorm(hidden_dim),
+                nn.SiLU(),
+            )
+            adv_out_dim = 1
+        else:
+            self.sa_proj = None
+            self.a_fusion = None
+            adv_out_dim = self.action_dim
+
+        self.adv_heads = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.Linear(hidden_dim, hidden_dim // 2),
+                    nn.SiLU(),
+                    nn.Linear(hidden_dim // 2, adv_out_dim),
+                )
+                for _ in range(self.num_value_heads)
+            ]
+        )
+
         if self.num_value_heads > 1 and self.prior_scale > 0.0:
-            self.prior_heads = nn.ModuleList(
+            self.v_prior_heads = nn.ModuleList(
                 [
                     nn.Sequential(
                         nn.Linear(hidden_dim, hidden_dim // 2),
                         nn.SiLU(),
-                        nn.Linear(hidden_dim // 2, out_dim),
+                        nn.Linear(hidden_dim // 2, 1),
                     )
                     for _ in range(self.num_value_heads)
                 ]
             )
-            for p in self.prior_heads.parameters():
+            self.adv_prior_heads = nn.ModuleList(
+                [
+                    nn.Sequential(
+                        nn.Linear(hidden_dim, hidden_dim // 2),
+                        nn.SiLU(),
+                        nn.Linear(hidden_dim // 2, adv_out_dim),
+                    )
+                    for _ in range(self.num_value_heads)
+                ]
+            )
+            for p in self.v_prior_heads.parameters():
+                p.requires_grad_(False)
+            for p in self.adv_prior_heads.parameters():
                 p.requires_grad_(False)
         else:
-            self.prior_heads = None
+            self.v_prior_heads = None
+            self.adv_prior_heads = None
+
+    def _encode_state_policy(self, readout: torch.Tensor, norm_obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        b_size, m_states, _ = norm_obs.shape
+        z_pol = self.policy_proj(readout).unsqueeze(1).expand(b_size, m_states, -1)
+        z_s = self.state_proj(norm_obs)
+        h_v = self.v_fusion(torch.cat([z_pol, z_s, z_pol * z_s], dim=-1))
+        return z_pol, h_v
+
+    def _raw_v_heads(self, h_v: torch.Tensor) -> list[torch.Tensor]:
+        v_list = []
+        for idx, head in enumerate(self.v_heads):
+            v_k = head(h_v)  # [B, M, 1]
+            if self.v_prior_heads is not None:
+                v_k = v_k + self.prior_scale * self.v_prior_heads[idx](h_v)
+            v_list.append(v_k)
+        return v_list
+
+    def forward_v_only(self, readout: torch.Tensor, norm_obs: torch.Tensor) -> torch.Tensor:
+        """Compute pure state-policy value stream V_psi(s, theta) [B, M, K] (no action input)."""
+        _, h_v = self._encode_state_policy(readout, norm_obs)
+        outs = [12.0 * torch.tanh(v_k.squeeze(-1) / 12.0) for v_k in self._raw_v_heads(h_v)]
+        return torch.stack(outs, dim=-1)  # [B, M, K]
+
+    def forward_discrete_all_q(self, readout: torch.Tensor, norm_obs: torch.Tensor) -> torch.Tensor:
+        """Compute exact Dueling Q_k(s, e_a, theta) for ALL A discrete actions in one pass -> [B, M, A, K]."""
+        if self.action_type != "discrete":
+            raise RuntimeError("forward_discrete_all_q is only valid for discrete action spaces.")
+        _, h_v = self._encode_state_policy(readout, norm_obs)
+        v_list = self._raw_v_heads(h_v)
+        outs = []
+        for idx, (v_k, adv_head) in enumerate(zip(v_list, self.adv_heads)):
+            adv_k = adv_head(h_v)  # [B, M, A]
+            if self.adv_prior_heads is not None:
+                adv_k = adv_k + self.prior_scale * self.adv_prior_heads[idx](h_v)
+            adv_centered = adv_k - adv_k.mean(dim=-1, keepdim=True)
+            q_all_k = 12.0 * torch.tanh((v_k + adv_centered) / 12.0)  # [B, M, A]
+            outs.append(q_all_k)
+        return torch.stack(outs, dim=-1)  # [B, M, A, K]
 
     def forward(
         self,
@@ -861,22 +945,25 @@ class StateActionQHead(nn.Module):
         norm_obs: torch.Tensor,
         act_dist: torch.Tensor,
     ) -> torch.Tensor:
-        """Compute K epistemic Q predictions [B, M, K] for B policies over M (s, a) pairs each."""
-        b_size, m_states, _ = norm_obs.shape
-        z_pol = self.policy_proj(readout).unsqueeze(1).expand(b_size, m_states, -1)
-        sa_in = torch.cat([norm_obs, act_dist], dim=-1) if self.action_type == "continuous" else norm_obs
-        z_sa = self.sa_proj(sa_in)
-        h = self.fusion(torch.cat([z_pol, z_sa, z_pol * z_sa], dim=-1))  # [B, M, H]
+        """Compute K epistemic Q predictions [B, M, K] for B policies over M (s, a) pairs each.
 
+        For discrete actions, computes exact sum_a act_dist[a] * Q_k(s, e_a, theta) in a single vectorized pass,
+        so both one-hot actions and categorical distributions pi(a|s) are exact without OOD interior queries.
+        """
+        if self.action_type != "continuous":
+            q_all = self.forward_discrete_all_q(readout, norm_obs)  # [B, M, A, K]
+            return (act_dist.unsqueeze(-1) * q_all).sum(dim=2)  # [B, M, K]
+
+        z_pol, h_v = self._encode_state_policy(readout, norm_obs)
+        v_list = self._raw_v_heads(h_v)
+        z_sa = self.sa_proj(torch.cat([norm_obs, act_dist], dim=-1))
+        h_a = self.a_fusion(torch.cat([z_pol, z_sa, z_pol * z_sa], dim=-1))
         outs = []
-        for idx, head in enumerate(self.heads):
-            raw_k = head(h)
-            if self.prior_heads is not None:
-                raw_k = raw_k + self.prior_scale * self.prior_heads[idx](h)
-            if self.action_type == "continuous":
-                q_k = raw_k.squeeze(-1)
-            else:
-                q_k = (raw_k * act_dist).sum(dim=-1)
+        for idx, (v_k, adv_head) in enumerate(zip(v_list, self.adv_heads)):
+            adv_k = adv_head(h_a)  # [B, M, 1]
+            if self.adv_prior_heads is not None:
+                adv_k = adv_k + self.prior_scale * self.adv_prior_heads[idx](h_a)
+            q_k = (v_k + adv_k).squeeze(-1)
             outs.append(12.0 * torch.tanh(q_k / 12.0))
         return torch.stack(outs, dim=-1)  # [B, M, K]
 
@@ -1245,6 +1332,30 @@ class StrategyCriticModel(nn.Module):
             raise RuntimeError("State-conditioned critic head is not enabled on this StrategyCriticModel.")
         return head(readout, norm_obs, act_dist)
 
+    def forward_state_v_only_from_readout(
+        self,
+        readout: torch.Tensor,
+        norm_obs: torch.Tensor,
+        target: bool = False,
+    ) -> torch.Tensor:
+        """Compute pure Dueling state-policy value stream V_psi(s, theta) [B, M, K] (action-independent)."""
+        head = self.state_q_target if target else self.state_q_head
+        if head is None:
+            raise RuntimeError("State-conditioned critic head is not enabled on this StrategyCriticModel.")
+        return head.forward_v_only(readout, norm_obs)
+
+    def forward_discrete_all_q_from_readout(
+        self,
+        readout: torch.Tensor,
+        norm_obs: torch.Tensor,
+        target: bool = False,
+    ) -> torch.Tensor:
+        """Compute exact Dueling Q_psi(s, e_a, theta) for all A discrete actions in one pass -> [B, M, A, K]."""
+        head = self.state_q_target if target else self.state_q_head
+        if head is None:
+            raise RuntimeError("State-conditioned critic head is not enabled on this StrategyCriticModel.")
+        return head.forward_discrete_all_q(readout, norm_obs)
+
     def forward_state_v_heads_from_readout(
         self,
         readout: torch.Tensor,
@@ -1254,19 +1365,11 @@ class StrategyCriticModel(nn.Module):
     ) -> torch.Tensor:
         """Compute K-head state value V_psi(s, theta) [B, M, K] from policy readout and action/prob distribution.
 
-        - Continuous: evaluates Q_psi(s, a, theta) directly at continuous action a in [-1, 1]^A.
-        - Discrete:   evaluates exact expected Q over all A one-hot action vertices:
-                      sum_{a=0}^{A-1} pi(a | s) * Q_psi(s, e_a, theta)
-                      so StateActionQHead is never queried on out-of-distribution interior probability vectors!
+        - Continuous: evaluates Dueling Q_psi(s, a, theta) directly at continuous action a in [-1, 1]^A.
+        - Discrete:   evaluates exact expected Q over all A one-hot action vertices in a single Dueling pass:
+                      sum_{a=0}^{A-1} pi(a | s) * Q_psi(s, e_a, theta).
         """
-        if self.state_action_type != "discrete":
-            return self.forward_state_q_from_readout(readout, norm_obs, act_dist, target=target)
-        bsz, n_m, n_act = act_dist.shape
-        eye = torch.eye(n_act, device=norm_obs.device, dtype=norm_obs.dtype)
-        obs_exp = norm_obs.unsqueeze(2).expand(bsz, n_m, n_act, norm_obs.shape[-1]).reshape(bsz, n_m * n_act, -1)
-        act_exp = eye.view(1, 1, n_act, n_act).expand(bsz, n_m, n_act, n_act).reshape(bsz, n_m * n_act, n_act)
-        q_all = self.forward_state_q_from_readout(readout, obs_exp, act_exp, target=target).view(bsz, n_m, n_act, -1)
-        return (act_dist.unsqueeze(-1) * q_all).sum(dim=2)
+        return self.forward_state_q_from_readout(readout, norm_obs, act_dist, target=target)
 
     def forward_state_q(
         self,
@@ -1324,23 +1427,29 @@ class StrategyCriticModel(nn.Module):
         init_weight: float = 0.5,
         rank_loss_weight: float = 0.5,
         rank_margin_eps: float = 0.05,
+        v_anchor_weight: float = 0.25,
     ) -> tuple[torch.Tensor, dict[str, float]]:
-        """Unified single-head loss: Initial-state RankNet+Huber + Interior MC RTG + Cross-Policy Off-Policy Bellman TD."""
+        """Unified Dueling loss: Initial-state RankNet+Huber + Interior MC RTG (+ V-stream anchor) + Off-Policy Bellman TD."""
         device = readout.device
         mc_loss = torch.tensor(0.0, device=device)
+        v_loss = torch.tensor(0.0, device=device)
         td_loss = torch.tensor(0.0, device=device)
         init_loss = torch.tensor(0.0, device=device)
 
         # 1. Exact unbiased MC return-to-go supervision on generating policy's own transitions
+        #    Plus Dueling V_psi(s, theta) identifiability anchor so A_psi(s, a, theta) stays cleanly zero-centered.
         if mc_weight > 0.0 and raw_rtg is not None and norm_obs.numel() > 0:
             q_mc = self.forward_state_q_from_readout(readout, norm_obs, act_norm, target=False)  # [B, M, K]
+            v_mc = self.forward_state_v_only_from_readout(readout, norm_obs, target=False)  # [B, M, K]
             t_mc = self.normalize_return(raw_rtg).unsqueeze(-1).expand_as(q_mc)
             if mc_mask is not None:
                 m_w = mc_mask.to(device=device, dtype=q_mc.dtype).unsqueeze(-1).expand_as(q_mc)
                 denom = m_w.sum().clamp(min=1.0)
                 mc_loss = (F.huber_loss(q_mc, t_mc, delta=2.0, reduction="none") * m_w).sum() / denom
+                v_loss = (F.huber_loss(v_mc, t_mc, delta=2.0, reduction="none") * m_w).sum() / denom
             else:
                 mc_loss = F.huber_loss(q_mc, t_mc, delta=2.0)
+                v_loss = F.huber_loss(v_mc, t_mc, delta=2.0)
 
         # 2. Initial-state Huber + RankNet pairwise policy ranking directly on Q_psi(s_0, a_0, theta) -> G_0!
         if (
@@ -1394,9 +1503,10 @@ class StrategyCriticModel(nn.Module):
                 t_td = self.normalize_return(y_raw).unsqueeze(-1).expand_as(q_td)
             td_loss = F.huber_loss(q_td, t_td, delta=2.0)
 
-        total = mc_weight * mc_loss + td_weight * td_loss + init_weight * init_loss
+        total = mc_weight * (mc_loss + v_anchor_weight * v_loss) + td_weight * td_loss + init_weight * init_loss
         return total, {
             "mc_loss": float(mc_loss.detach().item()),
+            "v_loss": float(v_loss.detach().item()),
             "td_loss": float(td_loss.detach().item()),
             "init_loss": float(init_loss.detach().item()),
             "state_q_loss": float(total.detach().item()),

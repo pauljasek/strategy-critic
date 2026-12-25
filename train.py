@@ -624,11 +624,11 @@ def parse_args(argv=None):
     parser.add_argument("--traj-actor-lr", type=float, default=1e-3, help="Actor gradient ascent lr for unified PAVF/RSSM optimization")
     parser.add_argument("--traj-max-steps-per-ep", type=int, default=256, help="Max contiguous steps kept per episode (after full-episode RTG calculation)")
 
-    # R20: Diverse-population PeVFA-SAC / TD3 / PPO powered directly by unified Graph-Transformer Q_psi(s,a,theta) (model-free, no RSSM required)
-    parser.add_argument("--rl-algo", type=str, default="none", choices=["none", "sac", "td3", "ppo"], help="Primary/hybrid RL actor-critic algorithm driven by unified state+parameter critic")
+    # R20: Diverse-population PeVFA-MPO / SAC / TD3 / PPO powered directly by unified Graph-Transformer Q_psi(s,a,theta) (model-free, no RSSM required)
+    parser.add_argument("--rl-algo", type=str, default="none", choices=["none", "sac", "td3", "ppo", "mpo"], help="Primary/hybrid RL actor-critic algorithm driven by unified state+parameter critic")
     parser.add_argument("--rl-pop-size", type=int, default=4, help="Number of diverse persistent RL actors maintained in PeVFActorPopulation")
     parser.add_argument("--rl-actor-lr", type=float, default=5e-4, help="Adam learning rate for PeVFActorPopulation actors")
-    parser.add_argument("--rl-updates-per-iter", type=int, default=16, help="Off-policy SAC/TD3 actor update steps per iteration")
+    parser.add_argument("--rl-updates-per-iter", type=int, default=16, help="Off-policy MPO/SAC/TD3 actor update steps per iteration")
     parser.add_argument("--rl-no-param-grad", action="store_true", help="Ablation R20c: stop gradient through GT(theta) during actor updates (1-term vs exact 2-term PBVF gradient)")
     parser.add_argument("--rl-pure", action="store_true", help="Pure PeVFA-RL mode (R20a): disable ARS local pairs and rely on diverse RL actors + MAP-Elites + fresh policies")
     parser.add_argument("--simple-pevf", action="store_true", help="Stripped-down clean off-policy PeVFA mode: removes legacy ES/ARS, QD/MAP-Elites, 12-probe ascent, hypersphere repulsion, and ascent ladders — keeping only single-head GT state critic + large stratified buffer + diverse PeVFA-RL actors + plain fresh/multi-switch probing")
@@ -639,8 +639,15 @@ def parse_args(argv=None):
     parser.add_argument("--subset-sigma-max", type=float, default=None, help="Upper bound of stratified log-uniform energy continuum [sigma_min, sigma_max] (e.g. 0.95)")
     parser.add_argument("--simple-random-frac", type=float, default=0.50, help="Fraction of pure random (sigma=1.0) policies in --simple-pevf fresh batch and multi_probe pool (lower e.g. 0.10 when using energy continuum)")
     parser.add_argument("--ppo-pbvf-weight", type=float, default=0.05, help="Auxiliary exact 2-term PBVF gradient weight inside PeVFA-PPO updates")
-    parser.add_argument("--rl-trust-reg", type=float, default=0.05, help="Per-iteration quadratic trust-region anchor weight for PeVFA-TD3/SAC actor updates")
-    parser.add_argument("--rl-max-delta-rms", type=float, default=0.06, help="Max per-iteration scale-normalized RMS parameter step for PeVFA-RL actors (0 disables)")
+    parser.add_argument("--mpo-num-samples", type=int, default=16, help="Number of antithetic action samples per state in continuous PeVFA-MPO E-step")
+    parser.add_argument("--mpo-temp", type=float, default=1.0, help="Scale-free advantage temperature eta in PeVFA-MPO E-step")
+    parser.add_argument("--mpo-kl-mean", type=float, default=0.5, help="Action-space KL trust-region weight on discrete/mean policy in PeVFA-MPO M-step")
+    parser.add_argument("--mpo-kl-std", type=float, default=2.0, help="Decoupled KL trust-region weight on continuous action std in PeVFA-MPO M-step")
+    parser.add_argument("--mpo-pbvf-weight", type=float, default=0.10, help="Direct Graph-Transformer Dueling V_psi(s, theta) structural gradient weight inside PeVFA-MPO")
+    parser.add_argument("--rl-trust-reg", type=float, default=0.005, help="Per-iteration quadratic trust-region anchor weight for PeVFA-MPO/SAC/TD3 actor updates")
+    parser.add_argument("--rl-max-delta-rms", type=float, default=0.25, help="Max per-iteration scale-normalized RMS parameter step for PeVFA-RL actors (0 disables)")
+    parser.add_argument("--crn-verify-episodes", type=int, default=8, help="Paired CRN verification episodes before promoting a candidate policy to incumbent")
+    parser.add_argument("--crn-lcb-z", type=float, default=1.0, help="Paired-difference LCB z-threshold (mean_d - z*SE_d > 0) for variance-safe CRN promotion (0 disables LCB check)")
 
     # R21: Mid-episode policy switching + telescoping return bootstrap + single-policy GPI distillation
     parser.add_argument("--switch-mode", type=str, default="none", choices=["none", "explore", "gpi", "multi_probe"], help="Mid-episode policy switching mode: none, explore, gpi, or multi_probe (high-frequency random-timestep off-policy probing across a large policy pool)")
@@ -933,6 +940,11 @@ def train(argv=None):
             action_type=env_info["action_type"],
             actor_lr=args.rl_actor_lr,
             ppo_pbvf_weight=args.ppo_pbvf_weight,
+            mpo_num_samples=args.mpo_num_samples,
+            mpo_temp=args.mpo_temp,
+            mpo_kl_mean=args.mpo_kl_mean,
+            mpo_kl_std=args.mpo_kl_std,
+            mpo_pbvf_weight=args.mpo_pbvf_weight,
             actor_trust_reg=args.rl_trust_reg,
             max_iter_delta_rms=args.rl_max_delta_rms,
             use_param_grad=not args.rl_no_param_grad,
@@ -1920,7 +1932,12 @@ def train(argv=None):
                     )
                     if args.switch_distill:
                         ref_bar = float(returns_tensor[idx_anchor].item()) if idx_anchor >= 0 else float(returns_tensor.mean().item())
-                        win_sw = [t for t, r in zip(sw_trajs, sw_rets) if r > ref_bar]
+                        win_pairs = sorted(
+                            ((float(r), t) for t, r in zip(sw_trajs, sw_rets) if float(r) > ref_bar),
+                            key=lambda x: x[0],
+                            reverse=True,
+                        )
+                        win_sw = [t for _, t in win_pairs[:3]]
                         if win_sw:
                             pending_distill_theta = distill_switched_trajectories(
                                 init_theta=theta,
@@ -2121,13 +2138,14 @@ def train(argv=None):
                             win_abs_idx = gt_start + best_gt_rel
                             cand_theta = candidate_params[win_abs_idx].clone()
                             confirmed = True
-                            if args.episodes_per_policy < 5 and encoder_cpu is None:
-                                _, ver_rets, _ = rollout_manager.rollout_flat(
+                            crn_eps = max(1, int(args.crn_verify_episodes))
+                            if args.episodes_per_policy < crn_eps and encoder_cpu is None:
+                                _, ver_rets, ver_ep_rets = rollout_manager.rollout_flat(
                                     flat_params_cpu=torch.stack([cand_theta, theta], dim=0),
                                     layer_dims=None if cnn_kwargs is not None else graph_spec.layer_dims,
                                     activation=graph_spec.activation,
                                     deterministic=deterministic,
-                                    episodes_per_policy=5,
+                                    episodes_per_policy=crn_eps,
                                     base_seed=args.seed * 20000 + iter_num * 37 + 19,
                                     collect_trajectories=False,
                                     shared_env_seeds=True,
@@ -2140,7 +2158,19 @@ def train(argv=None):
                                     obs_mean=obs_mean,
                                     obs_std=obs_std,
                                 )
-                                confirmed = ver_rets[0] > ver_rets[1] + margin
+                                if (
+                                    float(args.crn_lcb_z) > 0.0
+                                    and len(ver_ep_rets) == 2
+                                    and len(ver_ep_rets[0]) == len(ver_ep_rets[1])
+                                    and len(ver_ep_rets[0]) >= 2
+                                ):
+                                    diffs = np.asarray(ver_ep_rets[0], dtype=np.float64) - np.asarray(ver_ep_rets[1], dtype=np.float64)
+                                    mean_d = float(diffs.mean())
+                                    se_d = float(diffs.std(ddof=1) / math.sqrt(len(diffs)))
+                                    min_gain = max(0.05, 0.005 * abs(float(ver_rets[1])))
+                                    confirmed = (mean_d > min_gain) and ((mean_d - float(args.crn_lcb_z) * se_d) > 0.0)
+                                else:
+                                    confirmed = ver_rets[0] > ver_rets[1] + margin
                             if confirmed:
                                 theta = cand_theta
                                 v_mom.mul_(0.5)
