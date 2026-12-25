@@ -849,7 +849,7 @@ def generate_constant_energy_subset_mutations(
 
     s0 = float(np.clip(sigma0, 1e-3, 0.99))
     p_sat = 1.0 - math.sqrt(max(0.0, 1.0 - s0 * s0))
-    lo_p = float(np.clip(p_min if p_min is not None else max(0.005, 0.5 * p_sat), 1.0 / max(1, d_tot), 0.5))
+    lo_p = float(np.clip(p_min if p_min is not None else max(0.005, 0.5 * p_sat), 1.0 / max(1, d_tot), 1.0))
     log_lo = math.log(lo_p)
     slices = list(getattr(graph_spec, "param_slices", []))
 

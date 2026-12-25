@@ -633,6 +633,8 @@ def parse_args(argv=None):
     parser.add_argument("--rl-pure", action="store_true", help="Pure PeVFA-RL mode (R20a): disable ARS local pairs and rely on diverse RL actors + MAP-Elites + fresh policies")
     parser.add_argument("--simple-pevf", action="store_true", help="Stripped-down clean off-policy PeVFA mode: removes legacy ES/ARS, QD/MAP-Elites, 12-probe ascent, hypersphere repulsion, and ascent ladders — keeping only single-head GT state critic + large stratified buffer + diverse PeVFA-RL actors + plain fresh/multi-switch probing")
     parser.add_argument("--subset-mutation-sigma", type=float, default=0.15, help="Single constant-energy VP-SDE mutation parameter sigma0 governing random subset mutations across all subset sizes p in [p_min, 1.0]")
+    parser.add_argument("--use-subset-mutations", action="store_true", help="Enable single-parameter constant-energy VP-SDE subset mutations in standard dual80/non-simple runs (isolates mutation rule on baseline)")
+    parser.add_argument("--no-subset-mutations", action="store_true", help="Disable sparse subset masking (fixes p=1.0 dense VP-SDE at identical sigma0) to isolate subset vs. dense mutations")
     parser.add_argument("--ppo-pbvf-weight", type=float, default=0.05, help="Auxiliary exact 2-term PBVF gradient weight inside PeVFA-PPO updates")
 
     # R21: Mid-episode policy switching + telescoping return bootstrap + single-policy GPI distillation
@@ -1459,6 +1461,7 @@ def train(argv=None):
                                 graph_spec=graph_spec,
                                 sigma0=args.subset_mutation_sigma,
                                 param_scale=param_scale,
+                                p_min=1.0 if args.no_subset_mutations else None,
                             )
                             s_parts.append(mut_pols)
                         gf_pols = torch.cat(s_parts, dim=0)
@@ -1493,6 +1496,26 @@ def train(argv=None):
                             dtype=torch.long,
                         )
                         gf_radii = 0.45 * gf_inits.norm(dim=-1).clamp(min=1.0)
+                        # Optional isolated constant-energy VP-SDE subset mutations on standard dual80 baseline
+                        if args.use_subset_mutations and (not args.no_subset_mutations):
+                            sub_parents = [theta]
+                            if (not args.no_map_elites) and len(map_archive) >= 1:
+                                for _ in range(min(3, len(map_archive))):
+                                    sp_m = map_archive.sample_stepping_stone()
+                                    if sp_m is not None:
+                                        sub_parents.append(sp_m[1])
+                            sub_idx = [i for i in range(n_global_fresh) if int(gf_steps[i].item()) in (0, 4)]
+                            if sub_idx:
+                                sub_muts = generate_constant_energy_subset_mutations(
+                                    parents=torch.stack(sub_parents, dim=0),
+                                    num_mutations=len(sub_idx),
+                                    graph_spec=graph_spec,
+                                    sigma0=args.subset_mutation_sigma,
+                                    param_scale=param_scale,
+                                )
+                                for k_sm, gi in enumerate(sub_idx):
+                                    gf_inits[gi] = sub_muts[k_sm]
+                                    gf_steps[gi] = 0
                         # Seed up to half of the deepest tier from distinct Voronoi stepping stones (rest stay pure random).
                         if (not args.no_map_elites) and len(map_archive) >= 2:
                             deep_indices = [i for i in range(n_global_fresh) if int(gf_steps[i].item()) == 20]
@@ -1826,6 +1849,7 @@ def train(argv=None):
                             graph_spec=graph_spec,
                             sigma0=args.subset_mutation_sigma,
                             param_scale=param_scale,
+                            p_min=1.0 if args.no_subset_mutations else None,
                         )
                         for mi_e in range(mut_sw.shape[0]):
                             sw_pool_list.append(mut_sw[mi_e])
