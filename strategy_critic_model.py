@@ -1255,6 +1255,7 @@ class StrategyCriticModel(nn.Module):
         mc_weight: float = 0.5,
         td_weight: float = 0.5,
         td_lcb_beta: float = 0.5,
+        mc_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         """Blended exact MC return-to-go loss (on-policy) + cross-policy off-policy Bellman stitching loss."""
         device = readout.device
@@ -1265,7 +1266,12 @@ class StrategyCriticModel(nn.Module):
         if mc_weight > 0.0 and raw_rtg is not None and norm_obs.numel() > 0:
             q_mc = self.forward_state_q_from_readout(readout, norm_obs, act_norm, target=False)  # [B, M, K]
             t_mc = self.normalize_return(raw_rtg).unsqueeze(-1).expand_as(q_mc)
-            mc_loss = F.huber_loss(q_mc, t_mc, delta=2.0)
+            if mc_mask is not None:
+                m_w = mc_mask.to(device=device, dtype=q_mc.dtype).unsqueeze(-1).expand_as(q_mc)
+                denom = m_w.sum().clamp(min=1.0)
+                mc_loss = (F.huber_loss(q_mc, t_mc, delta=2.0, reduction="none") * m_w).sum() / denom
+            else:
+                mc_loss = F.huber_loss(q_mc, t_mc, delta=2.0)
 
         # 2. Cross-policy off-policy Bellman stitching: Q(s, a, theta) <- r + gamma*(1-d)*Q_targ_LCB(s', pi_theta(s'), theta)
         if td_weight > 0.0 and td_norm_obs is not None and td_next_norm_obs is not None and td_norm_obs.numel() > 0:

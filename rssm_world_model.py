@@ -114,6 +114,11 @@ class SequenceTrajectoryBuffer:
                 "reward": torch.as_tensor(traj["reward"], dtype=torch.float32).reshape(n).cpu().clone(),
                 "terminated": torch.as_tensor(traj["terminated"], dtype=torch.float32).reshape(n).cpu().clone(),
                 "rtg": torch.as_tensor(traj["rtg"], dtype=torch.float32).reshape(n).cpu().clone(),
+                "mc_mask": (
+                    torch.as_tensor(traj["mc_mask"], dtype=torch.float32).reshape(n).cpu().clone()
+                    if "mc_mask" in traj
+                    else torch.ones(n, dtype=torch.float32)
+                ),
                 "init_obs": torch.as_tensor(traj.get("init_obs", o[0]), dtype=torch.float32).reshape(self.obs_dim).cpu().clone(),
                 "params": candidate_params[p_idx].detach().cpu().float().clone(),
             }
@@ -166,7 +171,7 @@ class SequenceTrajectoryBuffer:
         ep_ids = torch.randint(0, n_eps, (b_size,)).tolist()
 
         params_list = []
-        mc_obs_l, mc_act_l, mc_rtg_l = [], [], []
+        mc_obs_l, mc_act_l, mc_rtg_l, mc_mask_l = [], [], [], []
         td_obs_l, td_act_l, td_rew_l, td_nobs_l, td_term_l = [], [], [], [], []
 
         for eid in ep_ids:
@@ -177,6 +182,8 @@ class SequenceTrajectoryBuffer:
             mc_obs_l.append(ep["obs"][mc_idx])
             mc_act_l.append(ep["action"][mc_idx])
             mc_rtg_l.append(ep["rtg"][mc_idx])
+            ep_mask = ep.get("mc_mask")
+            mc_mask_l.append(ep_mask[mc_idx] if ep_mask is not None else torch.ones(mc_states_per_pol, dtype=torch.float32))
 
             # Cross-policy off-policy TD transitions sampled from arbitrary episodes in buffer
             src_eids = torch.randint(0, n_eps, (td_states_per_pol,)).tolist()
@@ -199,6 +206,7 @@ class SequenceTrajectoryBuffer:
         mc_obs = normalize_obs_tensor(torch.stack(mc_obs_l, dim=0).to(device), obs_mean, obs_std)
         mc_act = normalize_action_tensor(torch.stack(mc_act_l, dim=0).to(device), self.action_type, self.action_dim, action_low, action_high)
         mc_rtg = torch.stack(mc_rtg_l, dim=0).to(device)
+        mc_mask = torch.stack(mc_mask_l, dim=0).to(device)
 
         td_obs = normalize_obs_tensor(torch.stack(td_obs_l, dim=0).to(device), obs_mean, obs_std)
         td_act = normalize_action_tensor(torch.stack(td_act_l, dim=0).to(device), self.action_type, self.action_dim, action_low, action_high)
@@ -211,6 +219,7 @@ class SequenceTrajectoryBuffer:
             "mc_obs": mc_obs,
             "mc_act": mc_act,
             "mc_rtg": mc_rtg,
+            "mc_mask": mc_mask,
             "td_obs": td_obs,
             "td_act": td_act,
             "td_rew": td_rew,
@@ -772,6 +781,7 @@ def train_unified_state_critic_steps(
                 td_terminated=batch["td_term"],
                 gamma=gamma,
                 td_lcb_beta=lcb_beta,
+                mc_mask=batch.get("mc_mask"),
             )
             loss.backward()
             if grad_clip > 0.0:
@@ -797,7 +807,7 @@ def train_unified_state_critic_steps(
             sub_eids = [cache_eids[int(k)] for k in sub_idx.tolist()]
             flat_p = cache_params[sub_idx]
 
-            mc_obs_l, mc_act_l, mc_rtg_l = [], [], []
+            mc_obs_l, mc_act_l, mc_rtg_l, mc_mask_l = [], [], [], []
             td_obs_l, td_act_l, td_rew_l, td_nobs_l, td_term_l = [], [], [], [], []
             for eid in sub_eids:
                 ep = buffer.episodes[eid]
@@ -806,6 +816,8 @@ def train_unified_state_critic_steps(
                 mc_obs_l.append(ep["obs"][mi])
                 mc_act_l.append(ep["action"][mi])
                 mc_rtg_l.append(ep["rtg"][mi])
+                ep_mask = ep.get("mc_mask")
+                mc_mask_l.append(ep_mask[mi] if ep_mask is not None else torch.ones(mc_states_per_pol, dtype=torch.float32))
 
                 src_eids = torch.randint(0, n_eps, (td_states_per_pol,)).tolist()
                 o_b, a_b, r_b, no_b, t_b = [], [], [], [], []
@@ -828,6 +840,7 @@ def train_unified_state_critic_steps(
                 torch.stack(mc_act_l, dim=0).to(device), buffer.action_type, buffer.action_dim, action_low, action_high
             )
             mc_rtg = torch.stack(mc_rtg_l, dim=0).to(device)
+            mc_mask = torch.stack(mc_mask_l, dim=0).to(device)
             td_obs = normalize_obs_tensor(torch.stack(td_obs_l, dim=0).to(device), obs_mean, obs_std)
             td_act = normalize_action_tensor(
                 torch.stack(td_act_l, dim=0).to(device), buffer.action_type, buffer.action_dim, action_low, action_high
@@ -851,6 +864,7 @@ def train_unified_state_critic_steps(
                     td_terminated=td_term,
                     gamma=gamma,
                     td_lcb_beta=lcb_beta,
+                    mc_mask=mc_mask,
                 )
                 loss.backward()
                 if grad_clip > 0.0 and member.state_q_head is not None:

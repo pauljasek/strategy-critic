@@ -463,6 +463,8 @@ class RolloutManager:
         collect_behavior_desc: bool = False,
         collect_obs_stats: bool = False,
         traj_max_steps_per_ep: int | None = None,
+        action_noise_stds: Sequence[float] | None = None,
+        deterministics: Sequence[bool] | None = None,
     ) -> tuple[list[dict], list[float], list[list[float]]]:
         """Fast FD-leak-free rollout of canonical flat PolicyModel or CNNPolicyModel parameters."""
         arr = np.asarray(
@@ -471,7 +473,7 @@ class RolloutManager:
         )
         if arr.ndim == 1:
             arr = arr[None, :]
-        cfg = {
+        base_cfg = {
             "deterministic": deterministic,
             "action_type": action_type,
             "action_low": action_low,
@@ -497,6 +499,15 @@ class RolloutManager:
             else:
                 env_seed = int(base_seed) + idx * max(1, episodes_per_policy)
                 action_seed = env_seed
+
+            if action_noise_stds is not None or deterministics is not None:
+                cfg = dict(base_cfg)
+                if action_noise_stds is not None:
+                    cfg["action_noise_std"] = float(action_noise_stds[idx])
+                if deterministics is not None:
+                    cfg["deterministic"] = bool(deterministics[idx])
+            else:
+                cfg = base_cfg
 
             if cnn_kwargs is not None:
                 payload = ("flat_cnn", arr[idx], cnn_kwargs, cfg)
@@ -546,6 +557,163 @@ class RolloutManager:
             else None
         )
         return all_trajectories, mean_returns, per_policy_returns
+
+    def rollout_switched(
+        self,
+        pool_params_cpu,
+        layer_dims: Sequence[int],
+        activation: str = "tanh",
+        num_episodes: int = 4,
+        switch_mode: str = "explore",
+        switch_interval: int = 48,
+        init_policy_indices: Sequence[int] | None = None,
+        critic=None,
+        critic_device=None,
+        lcb_beta: float = 0.0,
+        base_seed: int | None = None,
+        env_id: str | None = None,
+        deterministic: bool = True,
+        action_type: str = "discrete",
+        action_low: np.ndarray | None = None,
+        action_high: np.ndarray | None = None,
+        action_temperature: float = 1.0,
+        action_noise_std: float = 0.0,
+        obs_mean: np.ndarray | None = None,
+        obs_std: np.ndarray | None = None,
+        traj_gamma: float = 0.99,
+    ) -> tuple[list[dict], list[float]]:
+        """R21: Macro-interval mid-episode policy switching ('explore' Go-Explore or 'gpi' critic-guided switching).
+
+        Returns:
+            (trajectories with step_policy_idx & switch_steps, composite_episode_returns)
+        """
+        import torch
+
+        arr = np.asarray(
+            pool_params_cpu.detach().cpu().numpy() if hasattr(pool_params_cpu, "detach") else pool_params_cpu,
+            dtype=np.float32,
+        )
+        if arr.ndim == 1:
+            arr = arr[None, :]
+        n_pool = int(arr.shape[0])
+        if n_pool < 2 or num_episodes <= 0:
+            return [], []
+
+        target_env_id = self.env_id if env_id is None else env_id
+        env = _get_worker_env(target_env_id)
+        interval = max(4, int(switch_interval))
+        om = None if obs_mean is None else np.asarray(obs_mean, dtype=np.float32).reshape(-1)
+        os_ = None if obs_std is None else np.maximum(np.asarray(obs_std, dtype=np.float32).reshape(-1), 1e-2)
+
+        use_gpi = (switch_mode == "gpi") and (critic is not None) and getattr(critic, "has_state_critic", False)
+        pool_t = torch.from_numpy(arr).to(critic_device) if use_gpi else None
+        was_training = critic.training if use_gpi else False
+        if use_gpi:
+            critic.eval()
+
+        trajectories: list[dict] = []
+        ep_returns: list[float] = []
+        try:
+            for ep in range(num_episodes):
+                ep_seed = None if base_seed is None else int(base_seed) + ep * 13 + 5
+                rng = np.random.default_rng(None if ep_seed is None else ep_seed * 31 + 11)
+                policies = [
+                    _NumpyMLPPolicy(
+                        flat_params=arr[i],
+                        layer_dims=tuple(int(d) for d in layer_dims),
+                        activation=activation,
+                        deterministic=deterministic,
+                        rng=rng,
+                        action_type=action_type,
+                        action_low=action_low,
+                        action_high=action_high,
+                        action_temperature=action_temperature,
+                        action_noise_std=action_noise_std,
+                        obs_mean=obs_mean,
+                        obs_std=obs_std,
+                    )
+                    for i in range(n_pool)
+                ]
+                obs, _ = env.reset(seed=ep_seed)
+                if init_policy_indices:
+                    cur_pid = int(init_policy_indices[ep % len(init_policy_indices)]) % n_pool
+                else:
+                    cur_pid = 0
+
+                # For 'explore' mode, pick 1-2 macro switch points so segments remain coherent & substantial.
+                next_sw = int(rng.integers(max(4, interval // 2), interval + max(4, interval // 2))) if not use_gpi else interval
+                switches_done = 0
+                max_explore_switches = 2
+
+                obs_l, nobs_l, act_l, rew_l, term_l, trunc_l, pid_l = [], [], [], [], [], [], []
+                switch_steps: list[int] = []
+                total_r = 0.0
+                t = 0
+                while True:
+                    if use_gpi and (t == 0 or t % interval == 0):
+                        x_norm = np.asarray(obs, dtype=np.float32).reshape(-1)
+                        if om is not None and os_ is not None:
+                            x_norm = np.clip((x_norm - om) / os_, -5.0, 5.0)
+                        s_t = torch.from_numpy(x_norm).to(device=critic_device, dtype=torch.float32).unsqueeze(0)
+                        with torch.no_grad():
+                            # Half LCB (exploitation), half UCB (exploration) across switched batch
+                            beta_ep = lcb_beta if (ep % 2 == 0) else -abs(lcb_beta)
+                            vm, vs, _ = critic.forward_state_v_lcb(pool_t, s_t, lcb_beta=0.0, target=False)
+                            score = (vm - beta_ep * vs).squeeze(-1)
+                            new_pid = int(torch.argmax(score).item())
+                        if t > 0 and new_pid != cur_pid:
+                            switch_steps.append(t)
+                        cur_pid = new_pid
+                    elif (not use_gpi) and t == next_sw and switches_done < max_explore_switches:
+                        choices = [j for j in range(n_pool) if j != cur_pid]
+                        cur_pid = int(choices[int(rng.integers(0, len(choices)))])
+                        switch_steps.append(t)
+                        switches_done += 1
+                        next_sw = t + int(rng.integers(max(4, interval // 2), interval + max(4, interval // 2)))
+
+                    action = policies[cur_pid](obs)
+                    next_obs, reward, terminated, truncated, _ = env.step(action)
+                    obs_l.append(obs)
+                    nobs_l.append(next_obs)
+                    act_l.append(action)
+                    rew_l.append(float(reward))
+                    term_l.append(float(terminated))
+                    trunc_l.append(float(truncated))
+                    pid_l.append(cur_pid)
+                    total_r += float(reward)
+                    obs = next_obs
+                    t += 1
+                    if terminated or truncated:
+                        break
+
+                n_full = len(rew_l)
+                rtgs = np.zeros(n_full, dtype=np.float32)
+                acc = 0.0
+                for k in range(n_full - 1, -1, -1):
+                    acc = rew_l[k] + (0.0 if term_l[k] > 0.5 else traj_gamma * acc)
+                    rtgs[k] = acc
+
+                traj = {
+                    "obs": torch.from_numpy(np.array(obs_l, dtype=np.float32)),
+                    "next_obs": torch.from_numpy(np.array(nobs_l, dtype=np.float32)),
+                    "action": torch.from_numpy(np.array(act_l, dtype=np.float32)),
+                    "reward": torch.from_numpy(np.array(rew_l, dtype=np.float32)),
+                    "terminated": torch.from_numpy(np.array(term_l, dtype=np.float32)),
+                    "truncated": torch.from_numpy(np.array(trunc_l, dtype=np.float32)),
+                    "rtg": torch.from_numpy(rtgs),
+                    "init_obs": torch.from_numpy(np.asarray(obs_l[0], dtype=np.float32)),
+                    "step_policy_idx": torch.from_numpy(np.array(pid_l, dtype=np.int64)),
+                    "switch_steps": torch.from_numpy(np.array(switch_steps, dtype=np.int64)),
+                    "switched": torch.tensor(1, dtype=torch.int64),
+                    "ep_return": torch.tensor(total_r, dtype=torch.float32),
+                }
+                trajectories.append(traj)
+                ep_returns.append(float(total_r))
+        finally:
+            if use_gpi:
+                critic.train(was_training)
+
+        return trajectories, ep_returns
 
     def rollout(
         self,

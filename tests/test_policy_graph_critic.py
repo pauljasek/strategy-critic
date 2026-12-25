@@ -1599,4 +1599,263 @@ def test_unified_state_critic_node_probes_rssm_and_resume(tmp_path):
             assert c_full["rssm_state"] is not None
 
 
+def test_r20_pevf_rl_sac_td3_ppo_grad_equivariance_and_resume(tmp_path):
+    """Verify R20 PeVFA-SAC/TD3/PPO 2-term gradient permutation equivariance, 2-term vs 1-term ablation, and bit-for-bit resume."""
+    import numpy as np
+    from pevf_rl import PeVFActorPopulation, _forward_state_q_with_grad_control, batched_policy_logits
+    from rssm_world_model import SequenceTrajectoryBuffer
+    from train import train
+
+    torch.manual_seed(29)
+    dev = torch.device("cpu")
+    p_kwargs = {"input_dim": 4, "hidden_dims": (6, 5), "action_dim": 2, "activation": "tanh"}
+    model = PolicyModel(**p_kwargs)
+    spec = PolicyGraphSpec.from_policy_model(model)
+    ens = StrategyCriticEnsemble(
+        spec,
+        num_critics=1,
+        critic_arch="hier_gt",
+        d_model=16,
+        num_layers=2,
+        num_heads=4,
+        num_value_heads=4,
+        prior_scale=0.3,
+        head_dropout=0.0,
+        use_node_probes=True,
+        enable_state_critic=True,
+        state_obs_dim=4,
+        state_action_dim=2,
+        state_action_type="continuous",
+        state_hidden_dim=32,
+    )
+    ens.set_probe_obs(torch.randn(16, 4))
+    ens.eval()
+
+    # 1. Exact hidden-neuron permutation equivariance of exact 2-term PBVF gradient + distinctness from 1-term gradient.
+    perm0 = torch.randperm(6)
+    perm1 = torch.randperm(5)
+    permuted = permute_hidden_layer(permute_hidden_layer(model, 0, perm0), 1, perm1)
+    obs_3d = torch.randn(1, 8, 4)
+
+    p1 = model.flatten_parameters().detach().unsqueeze(0).requires_grad_(True)
+    a1 = torch.tanh(batched_policy_logits(p1, spec, obs_3d))
+    _, _, q1 = _forward_state_q_with_grad_control(ens, p1, obs_3d, a1, lcb_beta=0.5, use_param_grad=True)
+    g1_2term = torch.autograd.grad(q1.mean(), p1)[0].squeeze(0)
+
+    p1_1t = model.flatten_parameters().detach().unsqueeze(0).requires_grad_(True)
+    a1_1t = torch.tanh(batched_policy_logits(p1_1t, spec, obs_3d))
+    _, _, q1_1t = _forward_state_q_with_grad_control(ens, p1_1t, obs_3d, a1_1t, lcb_beta=0.5, use_param_grad=False)
+    g1_1term = torch.autograd.grad(q1_1t.mean(), p1_1t)[0].squeeze(0)
+    # 2-term gradient must genuinely include the extra dQ/d(theta) term!
+    assert float((g1_2term - g1_1term).norm().item()) > 1e-5
+
+    p2 = permuted.flatten_parameters().detach().unsqueeze(0).requires_grad_(True)
+    a2 = torch.tanh(batched_policy_logits(p2, spec, obs_3d))
+    _, _, q2 = _forward_state_q_with_grad_control(ens, p2, obs_3d, a2, lcb_beta=0.5, use_param_grad=True)
+    g2_2term = torch.autograd.grad(q2.mean(), p2)[0].squeeze(0)
+
+    g1_model = PolicyModel(**p_kwargs)
+    torch.nn.utils.vector_to_parameters(g1_2term.detach(), g1_model.parameters())
+    g1_perm = permute_hidden_layer(permute_hidden_layer(g1_model, 0, perm0), 1, perm1).flatten_parameters().detach()
+    assert torch.allclose(g1_perm, g2_2term.detach(), atol=1e-5)
+
+    # 2. Synthetic continuous Box updates for SAC, TD3, and PPO
+    buf = SequenceTrajectoryBuffer(obs_dim=4, action_dim=2, action_type="continuous", param_dim=spec.total_params, max_episodes=32)
+    cand_params = torch.stack([PolicyModel(**p_kwargs).flatten_parameters().detach() for _ in range(4)], dim=0)
+    fake_trajs = []
+    for pid in range(4):
+        fake_trajs.append(
+            {
+                "policy_idx": pid,
+                "obs": np.random.randn(20, 4).astype(np.float32),
+                "next_obs": np.random.randn(20, 4).astype(np.float32),
+                "action": np.random.uniform(-0.9, 0.9, size=(20, 2)).astype(np.float32),
+                "reward": np.random.randn(20).astype(np.float32),
+                "rtg": np.random.randn(20).astype(np.float32),
+                "terminated": (np.random.rand(20) < 0.05).astype(np.float32),
+                "truncated": np.zeros(20, dtype=np.float32),
+                "init_obs": np.random.randn(4).astype(np.float32),
+            }
+        )
+    buf.add_trajectories(fake_trajs, cand_params)
+    for algo in ("sac", "td3", "ppo"):
+        pop = PeVFActorPopulation(algo=algo, pop_size=2, param_dim=spec.total_params, action_dim=2, action_type="continuous", actor_lr=1e-2)
+        pop.init_from_policies(cand_params[:2])
+        before = pop.get_params_cpu().clone()
+        if algo == "ppo":
+            m = pop.update_ppo(ens, [[fake_trajs[0]], [fake_trajs[1]]], None, None, None, None)
+            assert np.isfinite(m["ppo_loss"])
+        else:
+            m = pop.update_offpolicy(ens, buf, None, None, num_steps=3, batch_states=16)
+            assert np.isfinite(m["actor_loss"])
+        after = pop.get_params_cpu()
+        assert float((after - before).norm().item()) > 1e-4
+
+    # 3. End-to-end bit-for-bit resume on CartPole-v1 for SAC (--rl-pure), TD3, and PPO
+    for algo, extra_flags, seed in (
+        ("sac", ["--rl-pure"], 81),
+        ("td3", ["--rl-no-param-grad"], 82),
+        ("ppo", [], 83),
+    ):
+        full_dir = tmp_path / f"r20_{algo}_full"
+        s1_dir = tmp_path / f"r20_{algo}_s1"
+        s2_dir = tmp_path / f"r20_{algo}_s2"
+        common = [
+            "--env-id", "CartPole-v1",
+            "--hidden-dims", "8", "8",
+            "--critic-arch", "hier_gt",
+            "--critic-d-model", "16",
+            "--critic-num-layers", "2",
+            "--critic-num-heads", "4",
+            "--critic-value-heads", "2",
+            "--critic-batch-size", "8",
+            "--critic-updates-per-iter", "1",
+            "--num-pairs", "6",
+            "--global-fresh-frac", "0.5",
+            "--diverse-dual-pool",
+            "--rl-algo", algo,
+            "--rl-pop-size", "2",
+            "--rl-updates-per-iter", "2",
+            "--traj-hidden-dim", "32",
+            "--traj-joint-updates", "1",
+            "--traj-head-updates", "4",
+            "--traj-max-steps-per-ep", "32",
+            "--episodes-per-policy", "1",
+            "--eval-every", "2",
+            "--eval-episodes", "2",
+            "--num-rollout-workers", "1",
+            "--seed", str(seed),
+        ] + extra_flags
+        train(common + ["--warmup-iters", "1", "--iters", "3", "--schedule-iters", "3", "--save-dir", str(full_dir)])
+        train(common + ["--warmup-iters", "1", "--iters", "1", "--schedule-iters", "3", "--save-dir", str(s1_dir)])
+        train(common + ["--resume-from", str(s1_dir / "latest_checkpoint.pt"), "--iters", "2", "--schedule-iters", "3", "--save-dir", str(s2_dir)])
+        c_full = torch.load(full_dir / "latest_checkpoint.pt", map_location="cpu", weights_only=False)
+        c_res = torch.load(s2_dir / "latest_checkpoint.pt", map_location="cpu", weights_only=False)
+        assert torch.allclose(c_full["theta"], c_res["theta"], atol=1e-6), f"R20 theta mismatch for {algo}"
+        assert c_full["rl_pop_state"] is not None
+        for p_f, p_r in zip(c_full["rl_pop_state"]["actor_params"], c_res["rl_pop_state"]["actor_params"]):
+            assert torch.allclose(p_f, p_r, atol=1e-6), f"R20 actor mismatch for {algo}"
+
+
+def test_r21_mid_episode_switching_bootstrap_and_distill_resume(tmp_path):
+    """Verify R21 multi-switch telescoping identity, switched rollouts, GPI distillation, and bit-for-bit resume."""
+    from pevf_rl import compute_switched_return_targets, distill_switched_trajectories, ingest_switched_trajectories
+    from rollout_manager import RolloutManager
+    from rssm_world_model import SequenceTrajectoryBuffer
+    from train import train
+
+    # 1. Exact deterministic multi-switch telescoping identity (M=2 switches, shared state bias cancels identically!)
+    gamma = 0.99
+    mu = [1.0, 4.0, 2.0]
+    t_len = 15
+    pids = torch.tensor([0] * 5 + [1] * 5 + [2] * 5, dtype=torch.long)
+    rews = torch.tensor([mu[int(p)] for p in pids.tolist()], dtype=torch.float32)
+    term = torch.zeros(t_len, dtype=torch.float32)
+    obs = torch.arange(t_len, dtype=torch.float32).unsqueeze(-1)
+    pool_dummy = torch.zeros((3, 4), dtype=torch.float32)
+
+    def true_v(pid: int, rem: int) -> float:
+        return mu[pid] * (1.0 - gamma ** rem) / (1.0 - gamma)
+
+    # Inject huge shared state-level bias b(s) = -25.0 at every switch state!
+    def biased_oracle(obs_raw: torch.Tensor, p_ids: torch.Tensor):
+        vals = [true_v(int(p_ids[i].item()), t_len - int(obs_raw[i, 0].item())) - 25.0 for i in range(obs_raw.shape[0])]
+        sigs = [0.1 for _ in range(obs_raw.shape[0])]
+        return torch.tensor(vals, dtype=torch.float32), torch.tensor(sigs, dtype=torch.float32)
+
+    t_tele, m_tele, segs = compute_switched_return_targets(
+        obs, rews, term, pids, pool_dummy, None, None, None, torch.device("cpu"), mode="telescope", gamma=gamma, oracle_v_fn=biased_oracle
+    )
+    assert len(segs) == 3 and float(m_tele.min().item()) == 1.0
+    # Shared bias -25.0 MUST cancel identically in telescope mode -> matches exact true_v(0, 15) to <1e-5!
+    assert abs(float(t_tele[0].item()) - true_v(0, t_len)) < 1e-4
+
+    t_none, m_none, _ = compute_switched_return_targets(
+        obs, rews, term, pids, pool_dummy, None, None, None, torch.device("cpu"), mode="none", gamma=gamma
+    )
+    assert float(m_none[:10].sum().item()) == 0.0 and float(m_none[10:].min().item()) == 1.0
+
+    # 2. Real switched rollouts (explore + gpi), ingestion, and single-policy distillation
+    torch.manual_seed(33)
+    p_kwargs = {"input_dim": 4, "hidden_dims": (8,), "action_dim": 2, "activation": "tanh"}
+    spec = PolicyGraphSpec.from_policy_model(PolicyModel(**p_kwargs))
+    ens = StrategyCriticEnsemble(
+        spec,
+        num_critics=1,
+        critic_arch="hier_gt",
+        d_model=12,
+        num_layers=1,
+        num_heads=2,
+        num_value_heads=2,
+        enable_state_critic=True,
+        state_obs_dim=4,
+        state_action_dim=2,
+        state_action_type="discrete",
+        state_hidden_dim=16,
+    )
+    pool = torch.stack([PolicyModel(**p_kwargs).flatten_parameters().detach() for _ in range(4)], dim=0)
+    buf = SequenceTrajectoryBuffer(obs_dim=4, action_dim=2, action_type="discrete", param_dim=spec.total_params, max_episodes=32)
+    with RolloutManager(num_rollout_workers=1, env_id="CartPole-v1") as rm:
+        for sw_mode in ("explore", "gpi"):
+            sw_trajs, sw_rets = rm.rollout_switched(
+                pool_params_cpu=pool,
+                layer_dims=spec.layer_dims,
+                activation=spec.activation,
+                num_episodes=3,
+                switch_mode=sw_mode,
+                switch_interval=6,
+                critic=ens if sw_mode == "gpi" else None,
+                critic_device=torch.device("cpu"),
+                base_seed=404,
+                action_type="discrete",
+            )
+            assert len(sw_trajs) == 3 and len(sw_rets) == 3
+            added = ingest_switched_trajectories(buf, sw_trajs, pool, ens, None, None, torch.device("cpu"), bootstrap_mode="blend")
+            assert added > 0
+            distilled = distill_switched_trajectories(
+                pool[0], sw_trajs, ens, None, None, None, None, "discrete", 2, torch.device("cpu"), num_steps=4, lr=1e-2
+            )
+            assert distilled.shape == pool[0].shape and torch.isfinite(distilled).all()
+
+    # 3. End-to-end bit-for-bit resume with --switch-mode gpi --switch-bootstrap blend --switch-distill
+    full_dir = tmp_path / "r21_full"
+    s1_dir = tmp_path / "r21_s1"
+    s2_dir = tmp_path / "r21_s2"
+    common = [
+        "--env-id", "CartPole-v1",
+        "--hidden-dims", "8", "8",
+        "--critic-arch", "hier_gt",
+        "--critic-d-model", "16",
+        "--critic-num-layers", "2",
+        "--critic-num-heads", "4",
+        "--critic-value-heads", "2",
+        "--critic-batch-size", "8",
+        "--critic-updates-per-iter", "1",
+        "--num-pairs", "6",
+        "--global-fresh-frac", "0.5",
+        "--diverse-dual-pool",
+        "--switch-mode", "gpi",
+        "--switch-episodes", "2",
+        "--switch-interval", "8",
+        "--switch-bootstrap", "blend",
+        "--switch-distill",
+        "--traj-hidden-dim", "32",
+        "--traj-joint-updates", "1",
+        "--traj-head-updates", "4",
+        "--traj-max-steps-per-ep", "32",
+        "--episodes-per-policy", "1",
+        "--eval-every", "2",
+        "--eval-episodes", "2",
+        "--num-rollout-workers", "1",
+        "--seed", "91",
+    ]
+    train(common + ["--warmup-iters", "1", "--iters", "3", "--schedule-iters", "3", "--save-dir", str(full_dir)])
+    train(common + ["--warmup-iters", "1", "--iters", "1", "--schedule-iters", "3", "--save-dir", str(s1_dir)])
+    train(common + ["--resume-from", str(s1_dir / "latest_checkpoint.pt"), "--iters", "2", "--schedule-iters", "3", "--save-dir", str(s2_dir)])
+    c_full = torch.load(full_dir / "latest_checkpoint.pt", map_location="cpu", weights_only=False)
+    c_res = torch.load(s2_dir / "latest_checkpoint.pt", map_location="cpu", weights_only=False)
+    assert torch.allclose(c_full["theta"], c_res["theta"], atol=1e-6), "R21 resume mismatch"
+
+
+
 

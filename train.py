@@ -33,6 +33,11 @@ from rssm_world_model import (
     score_policies_unified,
     train_unified_state_critic_steps,
 )
+from pevf_rl import (
+    PeVFActorPopulation,
+    distill_switched_trajectories,
+    ingest_switched_trajectories,
+)
 
 
 # Standard RL benchmark policy architectures & solve thresholds (universal algorithm hyperparameters everywhere)
@@ -616,6 +621,22 @@ def parse_args(argv=None):
     parser.add_argument("--traj-actor-lr", type=float, default=1e-3, help="Actor gradient ascent lr for unified PAVF/RSSM optimization")
     parser.add_argument("--traj-max-steps-per-ep", type=int, default=256, help="Max contiguous steps kept per episode (after full-episode RTG calculation)")
 
+    # R20: Diverse-population PeVFA-SAC / TD3 / PPO powered directly by unified Graph-Transformer Q_psi(s,a,theta) (model-free, no RSSM required)
+    parser.add_argument("--rl-algo", type=str, default="none", choices=["none", "sac", "td3", "ppo"], help="Primary/hybrid RL actor-critic algorithm driven by unified state+parameter critic")
+    parser.add_argument("--rl-pop-size", type=int, default=4, help="Number of diverse persistent RL actors maintained in PeVFActorPopulation")
+    parser.add_argument("--rl-actor-lr", type=float, default=5e-4, help="Adam learning rate for PeVFActorPopulation actors")
+    parser.add_argument("--rl-updates-per-iter", type=int, default=16, help="Off-policy SAC/TD3 actor update steps per iteration")
+    parser.add_argument("--rl-no-param-grad", action="store_true", help="Ablation R20c: stop gradient through GT(theta) during actor updates (1-term vs exact 2-term PBVF gradient)")
+    parser.add_argument("--rl-pure", action="store_true", help="Pure PeVFA-RL mode (R20a): disable ARS local pairs and rely on diverse RL actors + MAP-Elites + fresh policies")
+    parser.add_argument("--ppo-pbvf-weight", type=float, default=0.05, help="Auxiliary exact 2-term PBVF gradient weight inside PeVFA-PPO updates")
+
+    # R21: Macro-interval mid-episode policy switching + telescoping return bootstrap + single-policy GPI distillation
+    parser.add_argument("--switch-mode", type=str, default="none", choices=["none", "explore", "gpi"], help="Mid-episode policy switching mode: none, explore (Go-Explore / de-confounding), or gpi (critic-guided GPI switching)")
+    parser.add_argument("--switch-episodes", type=int, default=6, help="Number of switched rollouts collected per post-warmup iteration (kept separate from un-switched eval)")
+    parser.add_argument("--switch-interval", type=int, default=48, help="Macro-step interval K between policy switches")
+    parser.add_argument("--switch-bootstrap", type=str, default="blend", choices=["none", "trunc", "telescope", "blend"], help="Switched trajectory return target method: none (suffix-only), trunc (Method A), telescope (Method B), or blend (Method C epistemic-gated)")
+    parser.add_argument("--switch-distill", action="store_true", help="R21c: distill winning switched GPI trajectories into a single deployable candidate policy")
+
     # Evaluation & checkpointing
     parser.add_argument("--eval-every", type=int, default=20)
     parser.add_argument("--eval-episodes", type=int, default=20)
@@ -785,7 +806,9 @@ def train(argv=None):
         flush=True,
     )
 
-    use_traj_state = (args.traj_critic_mode != "none") and (not is_cnn) and (world_model is None)
+    use_rl_algo = (args.rl_algo != "none") and (not is_cnn) and (world_model is None)
+    use_switch = (args.switch_mode != "none") and (not is_cnn) and (world_model is None)
+    use_traj_state = ((args.traj_critic_mode != "none") or use_rl_algo or use_switch) and (not is_cnn) and (world_model is None)
     use_node_probes = (bool(args.use_node_probes) or use_traj_state) and (not is_cnn) and (world_model is None)
 
     critic_kwargs = dict(
@@ -819,7 +842,8 @@ def train(argv=None):
         f"GraphTransformerEnsemble arch={args.critic_arch} M={args.num_critics} K_val={args.critic_value_heads} "
         f"d_model={args.critic_d_model} d_edge={args.critic_d_edge} L={args.critic_num_layers} H={args.critic_num_heads} "
         f"update_edges={args.update_edges} transform={args.return_transform} "
-        f"probes={use_node_probes} state_critic={args.traj_critic_mode} trainable_params={critic_params_count}",
+        f"probes={use_node_probes} state_critic={args.traj_critic_mode} rl={args.rl_algo} "
+        f"switch={args.switch_mode}({args.switch_bootstrap}) trainable_params={critic_params_count}",
         flush=True,
     )
 
@@ -865,6 +889,20 @@ def train(argv=None):
                 hidden_dim=max(128, args.traj_hidden_dim),
             ).to(device)
 
+    rl_pop: PeVFActorPopulation | None = None
+    if use_rl_algo:
+        rl_pop = PeVFActorPopulation(
+            algo=args.rl_algo,
+            pop_size=args.rl_pop_size,
+            param_dim=graph_spec.total_params,
+            action_dim=action_dim,
+            action_type=env_info["action_type"],
+            actor_lr=args.rl_actor_lr,
+            ppo_pbvf_weight=args.ppo_pbvf_weight,
+            use_param_grad=not args.rl_no_param_grad,
+            device=device,
+        )
+
     # Persistent policy vector theta (exploiter) + bandit-allocated multi-niche pure-return explorers.
     theta = template_policy.flatten_parameters().detach().clone()
     param_scale = (
@@ -888,6 +926,10 @@ def train(argv=None):
     ema_oos_r = 0.0
     gt_wins = 0
     traj_wins = 0
+    rl_wins = 0
+    distill_wins = 0
+    last_switch_eval = float("nan")
+    pending_distill_theta: torch.Tensor | None = None
     solved = False
     resumed_obs_mean = None
     resumed_obs_std = None
@@ -933,6 +975,11 @@ def train(argv=None):
         ema_oos_r = float(ckpt.get("ema_oos_r", 0.0))
         gt_wins = int(ckpt.get("gt_wins", 0))
         traj_wins = int(ckpt.get("traj_wins", 0))
+        rl_wins = int(ckpt.get("rl_wins", 0))
+        distill_wins = int(ckpt.get("distill_wins", 0))
+        last_switch_eval = float(ckpt.get("last_switch_eval", float("nan")))
+        if ckpt.get("pending_distill_theta") is not None:
+            pending_distill_theta = ckpt["pending_distill_theta"].detach().cpu().float().clone()
         solved = bool(ckpt.get("solved", False))
 
         if ckpt.get("critic_state_dict") is not None:
@@ -968,6 +1015,8 @@ def train(argv=None):
             traj_buffer.load_state_dict(ckpt["traj_buffer_state"])
         if rssm_wm is not None and ckpt.get("rssm_state") is not None:
             rssm_wm.load_extra_state_dict(ckpt["rssm_state"])
+        if rl_pop is not None and ckpt.get("rl_pop_state") is not None:
+            rl_pop.load_state_dict(ckpt["rl_pop_state"])
         if ckpt.get("emitter_pool_state") is not None:
             emitter_pool.load_state_dict(ckpt["emitter_pool_state"])
         else:
@@ -1117,6 +1166,10 @@ def train(argv=None):
                 "ema_oos_r": ema_oos_r,
                 "gt_wins": gt_wins,
                 "traj_wins": traj_wins,
+                "rl_wins": rl_wins,
+                "distill_wins": distill_wins,
+                "last_switch_eval": float(last_switch_eval),
+                "pending_distill_theta": None if pending_distill_theta is None else pending_distill_theta.detach().cpu().clone(),
                 "solved": solved,
                 "critic_state_dict": critic.state_dict(),
                 "critic_optimizer_states": [opt.state_dict() for opt in critic_optimizers],
@@ -1131,6 +1184,7 @@ def train(argv=None):
                 "emitter_pool_state": emitter_pool.state_dict(),
                 "traj_buffer_state": None if traj_buffer is None else traj_buffer.state_dict(),
                 "rssm_state": None if rssm_wm is None else rssm_wm.extra_state_dict(),
+                "rl_pop_state": None if rl_pop is None else rl_pop.state_dict(),
                 "next_iter_num": int(next_iter_num),
                 "orig_warmup_iters": int(warmup_iters),
                 "schedule_iters": int(schedule_iters),
@@ -1154,23 +1208,32 @@ def train(argv=None):
 
             # 1. Build candidate batch
             total_budget = 2 * args.num_pairs
-            if (not is_warmup) and args.global_fresh_frac > 0.0:
-                n_global_fresh = max(4, int(round(total_budget * min(0.75, float(args.global_fresh_frac)))))
-                n_pairs = max(4, (total_budget - n_global_fresh) // 2)
-            else:
-                n_global_fresh = 0
-                n_pairs = args.num_pairs
-            if use_qd_explorer and (not is_warmup) and ref_obs.shape[0] > 0 and n_pairs >= 4:
-                n_exp_pairs = max(4, n_pairs // 4) if n_pairs >= 12 else max(2, n_pairs // 3)
-            else:
+            if (not is_warmup) and args.rl_pure and rl_pop is not None:
+                n_global_fresh = max(4, int(round(total_budget * min(0.50, max(0.25, float(args.global_fresh_frac))))))
+                n_pairs = 0
                 n_exp_pairs = 0
-            n_main_pairs = n_pairs - n_exp_pairs
+                n_main_pairs = 0
+            else:
+                if (not is_warmup) and args.global_fresh_frac > 0.0:
+                    n_global_fresh = max(4, int(round(total_budget * min(0.75, float(args.global_fresh_frac)))))
+                    n_pairs = max(4, (total_budget - n_global_fresh) // 2)
+                else:
+                    n_global_fresh = 0
+                    n_pairs = args.num_pairs
+                if use_qd_explorer and (not is_warmup) and ref_obs.shape[0] > 0 and n_pairs >= 4:
+                    n_exp_pairs = max(4, n_pairs // 4) if n_pairs >= 12 else max(2, n_pairs // 3)
+                else:
+                    n_exp_pairs = 0
+                n_main_pairs = n_pairs - n_exp_pairs
             eps_main = None
             eps_exp = None
             exp_slice = (0, 0)
             gt_slice = (0, 0)
             fresh_slice = (0, 0)
             traj_slice = (0, 0)
+            rl_det_slice = (0, 0)
+            rl_stoch_slice = (0, 0)
+            distill_slice = (0, 0)
             idx_anchor = -1
 
             if is_warmup:
@@ -1209,30 +1272,32 @@ def train(argv=None):
                 cur_lr = ars_lr * (0.25 + 0.75 * cos_f)
 
                 # (a) Main exploiter antithetic pairs around theta (optionally annealed Critic-Guided ES or Orthogonal Multi-Scale)
-                if args.guided_es:
-                    cur_ges_frac = args.guided_es_frac * (0.35 + 0.65 * cos_f)
-                    eps_main, _ = guided_subspace.sample_perturbations(
-                        num_pairs=n_main_pairs,
-                        param_dim=graph_spec.total_params,
-                        ema_oos_r=ema_oos_r,
-                        gate_r=args.gt_gate_r,
-                        max_subspace_frac=cur_ges_frac,
-                    )
-                elif args.diverse_dual_pool:
-                    eps_main = sample_orthogonal_perturbations(n_main_pairs, graph_spec.total_params)
-                else:
-                    eps_main = torch.randn(n_main_pairs, graph_spec.total_params)
-                if args.diverse_dual_pool and n_main_pairs >= 8:
-                    main_sigmas = torch.full((n_main_pairs, 1), cur_sigma, dtype=torch.float32)
-                    n_wide = max(2, n_main_pairs // 4)
-                    main_sigmas[-n_wide:] = cur_sigma * 2.0
-                else:
-                    main_sigmas = cur_sigma
-                pos = theta.unsqueeze(0) + main_sigmas * (eps_main * param_scale.unsqueeze(0))
-                neg = theta.unsqueeze(0) - main_sigmas * (eps_main * param_scale.unsqueeze(0))
-                parts.append(pos)
-                parts.append(neg)
-                cursor = 2 * n_main_pairs
+                cursor = 0
+                if n_main_pairs > 0:
+                    if args.guided_es:
+                        cur_ges_frac = args.guided_es_frac * (0.35 + 0.65 * cos_f)
+                        eps_main, _ = guided_subspace.sample_perturbations(
+                            num_pairs=n_main_pairs,
+                            param_dim=graph_spec.total_params,
+                            ema_oos_r=ema_oos_r,
+                            gate_r=args.gt_gate_r,
+                            max_subspace_frac=cur_ges_frac,
+                        )
+                    elif args.diverse_dual_pool:
+                        eps_main = sample_orthogonal_perturbations(n_main_pairs, graph_spec.total_params)
+                    else:
+                        eps_main = torch.randn(n_main_pairs, graph_spec.total_params)
+                    if args.diverse_dual_pool and n_main_pairs >= 8:
+                        main_sigmas = torch.full((n_main_pairs, 1), cur_sigma, dtype=torch.float32)
+                        n_wide = max(2, n_main_pairs // 4)
+                        main_sigmas[-n_wide:] = cur_sigma * 2.0
+                    else:
+                        main_sigmas = cur_sigma
+                    pos = theta.unsqueeze(0) + main_sigmas * (eps_main * param_scale.unsqueeze(0))
+                    neg = theta.unsqueeze(0) - main_sigmas * (eps_main * param_scale.unsqueeze(0))
+                    parts.append(pos)
+                    parts.append(neg)
+                    cursor = 2 * n_main_pairs
 
                 # (a2) Bandit-allocated multi-niche Quality-Diversity explorer pairs around active emitter slot
                 active_emitter_idx = 0
@@ -1408,7 +1473,7 @@ def train(argv=None):
                     cursor += n_global_fresh
 
                 # (d) Trajectory-informed candidate generation (unified PAVF state-critic or Dreamer-v3 RSSM + live V_psi)
-                if use_traj_state and traj_buffer is not None and len(traj_buffer) >= 4:
+                if args.traj_critic_mode != "none" and use_traj_state and traj_buffer is not None and len(traj_buffer) >= 4:
                     base_r = max(float(theta.norm().item()), 1.0)
                     tj_inits_list = [theta.clone(), theta.clone(), theta.clone(), theta.clone()]
                     tj_radii_list = [0.03 * base_r, 0.08 * base_r, 0.18 * base_r, 0.35 * base_r]
@@ -1461,11 +1526,42 @@ def train(argv=None):
                     parts.append(traj_pols)
                     cursor += traj_pols.shape[0]
 
-                if do_gt or n_global_fresh > 0 or (traj_slice[1] > traj_slice[0]):
+                # (e) R20: Diverse persistent PeVFA-RL actors (deterministic evaluation copies for CRN leap gating)
+                rl_stoch_reps = 0
+                if rl_pop is not None:
+                    if not rl_pop.initialized:
+                        rl_pop.init_from_policies(theta.unsqueeze(0))
+                    rl_mat = rl_pop.get_params_cpu()
+                    rl_det_slice = (cursor, cursor + rl_mat.shape[0])
+                    parts.append(rl_mat)
+                    cursor += rl_mat.shape[0]
+
+                # (f) R21c: Single-policy GPI distillation candidate (verified on un-switched CRN seeds)
+                if pending_distill_theta is not None:
+                    distill_slice = (cursor, cursor + 1)
+                    parts.append(pending_distill_theta.unsqueeze(0))
+                    cursor += 1
+                    pending_distill_theta = None
+
+                if (
+                    do_gt
+                    or n_global_fresh > 0
+                    or (traj_slice[1] > traj_slice[0])
+                    or (rl_det_slice[1] > rl_det_slice[0])
+                    or (distill_slice[1] > distill_slice[0])
+                ):
                     # Anchor current theta on identical CRN seeds for strict head-to-head leap acceptance.
                     idx_anchor = cursor
                     parts.append(theta.unsqueeze(0))
                     cursor += 1
+
+                # Append stochastic RL actor exploration copies AFTER idx_anchor so they collect rich transitions without affecting leap gating
+                if rl_pop is not None:
+                    rl_stoch_reps = 2 if args.rl_algo == "ppo" else 1
+                    rl_stoch_mat = rl_pop.get_params_cpu().repeat(rl_stoch_reps, 1)
+                    rl_stoch_slice = (cursor, cursor + rl_stoch_mat.shape[0])
+                    parts.append(rl_stoch_mat)
+                    cursor += rl_stoch_mat.shape[0]
 
                 candidate_params = torch.cat(parts, dim=0)
 
@@ -1485,6 +1581,18 @@ def train(argv=None):
             collect_trajs = world_model is not None and not encoder_frozen
             collect_traj_transitions = use_traj_state and (encoder_cpu is None)
             collect_bdesc = use_qd_explorer and (not is_cnn) and (world_model is None)
+            per_pol_noise = None
+            per_pol_det = None
+            if rl_pop is not None and (rl_stoch_slice[1] > rl_stoch_slice[0]):
+                n_cand_tot = int(candidate_params.shape[0])
+                per_pol_noise = [float(args.action_noise_std)] * n_cand_tot
+                per_pol_det = [bool(deterministic)] * n_cand_tot
+                rl_stds = rl_pop.get_exploration_noise_stds()
+                for k_off in range(rl_stoch_slice[1] - rl_stoch_slice[0]):
+                    c_i = rl_stoch_slice[0] + k_off
+                    a_i = k_off % rl_pop.pop_size
+                    per_pol_det[c_i] = False
+                    per_pol_noise[c_i] = float(rl_stds[a_i])
             if encoder_cpu is None:
                 trajectories, mean_returns, _ = rollout_manager.rollout_flat(
                     flat_params_cpu=candidate_params,
@@ -1506,6 +1614,8 @@ def train(argv=None):
                     collect_behavior_desc=collect_bdesc,
                     collect_obs_stats=use_online_obs_norm,
                     traj_max_steps_per_ep=args.traj_max_steps_per_ep if collect_traj_transitions else None,
+                    action_noise_stds=per_pol_noise,
+                    deterministics=per_pol_det,
                 )
             else:
                 policies = build_policies_from_flat(
@@ -1541,7 +1651,7 @@ def train(argv=None):
             # 3. Measure out-of-sample Graph Transformer critic correlation on local perturbations BEFORE fitting.
             oos_r = float("nan")
             if (not is_warmup) and len(replay_buffer) >= args.critic_batch_size:
-                eval_n = min(2 * n_pairs, candidate_params.shape[0])
+                eval_n = min(2 * n_pairs, candidate_params.shape[0]) if n_pairs > 0 else min(24, candidate_params.shape[0])
                 critic.eval()
                 with torch.no_grad():
                     m_list = []
@@ -1565,7 +1675,7 @@ def train(argv=None):
                 and len(traj_buffer) >= 4
                 and (post_iter <= 5 or post_iter % 5 == 0)
             ):
-                tj_eval_n = min(24, 2 * n_pairs, candidate_params.shape[0])
+                tj_eval_n = min(24, 2 * n_pairs, candidate_params.shape[0]) if n_pairs > 0 else min(24, candidate_params.shape[0])
                 tj_scores = score_policies_unified(
                     critic=critic,
                     flat_params_batch=candidate_params[:tj_eval_n],
@@ -1589,6 +1699,74 @@ def train(argv=None):
                 ):
                     probe_raw = traj_buffer.sample_states(16, device=device, init_frac=0.25)
                     critic.set_probe_obs(normalize_obs_tensor(probe_raw, obs_mean, obs_std))
+
+            # R21: Macro-interval mid-episode policy switching (kept strictly separate from un-switched global J(theta)!)
+            if use_switch and (not is_warmup) and encoder_cpu is None and traj_buffer is not None and args.switch_episodes > 0:
+                sw_pool_list = [theta.clone()]
+                if rl_pop is not None:
+                    rl_cur = rl_pop.get_params_cpu()
+                    for k_r in range(rl_cur.shape[0]):
+                        sw_pool_list.append(rl_cur[k_r].clone())
+                if (not args.no_map_elites) and len(map_archive) >= 1:
+                    for _ in range(min(4, len(map_archive))):
+                        sp = map_archive.sample_stepping_stone()
+                        if sp is not None:
+                            sw_pool_list.append(sp[1].clone())
+                top_k_cand = torch.topk(returns_tensor, k=min(3, returns_tensor.shape[0])).indices.tolist()
+                for ci in top_k_cand:
+                    if len(sw_pool_list) < 10:
+                        sw_pool_list.append(candidate_params[int(ci)].clone())
+                sw_pool = torch.stack(sw_pool_list[:10], dim=0)
+                sw_trajs, sw_rets = rollout_manager.rollout_switched(
+                    pool_params_cpu=sw_pool,
+                    layer_dims=graph_spec.layer_dims,
+                    activation=graph_spec.activation,
+                    num_episodes=args.switch_episodes,
+                    switch_mode=args.switch_mode,
+                    switch_interval=args.switch_interval,
+                    critic=critic if args.switch_mode == "gpi" else None,
+                    critic_device=device,
+                    lcb_beta=args.lcb_beta,
+                    base_seed=args.seed * 30000 + iter_num * 1000,
+                    deterministic=deterministic,
+                    action_type=env_info["action_type"],
+                    action_low=env_info["action_low"],
+                    action_high=env_info["action_high"],
+                    action_temperature=args.action_temperature,
+                    action_noise_std=args.action_noise_std,
+                    obs_mean=obs_mean,
+                    obs_std=obs_std,
+                )
+                if sw_rets:
+                    last_switch_eval = float(np.mean(sw_rets))
+                if sw_trajs:
+                    ingest_switched_trajectories(
+                        buffer=traj_buffer,
+                        switched_trajs=sw_trajs,
+                        pool_params=sw_pool,
+                        critic=critic,
+                        obs_mean=obs_mean,
+                        obs_std=obs_std,
+                        device=device,
+                        bootstrap_mode=args.switch_bootstrap,
+                    )
+                    if args.switch_distill:
+                        ref_bar = float(returns_tensor[idx_anchor].item()) if idx_anchor >= 0 else float(returns_tensor.mean().item())
+                        win_sw = [t for t, r in zip(sw_trajs, sw_rets) if r > ref_bar]
+                        if win_sw:
+                            pending_distill_theta = distill_switched_trajectories(
+                                init_theta=theta,
+                                winning_trajs=win_sw,
+                                critic=critic,
+                                obs_mean=obs_mean,
+                                obs_std=obs_std,
+                                action_low=env_info["action_low"],
+                                action_high=env_info["action_high"],
+                                action_type=env_info["action_type"],
+                                action_dim=action_dim,
+                                device=device,
+                                param_scale=param_scale,
+                            )
 
             replay_buffer.add_batch(candidate_params, returns_tensor)
             if (not args.no_map_elites) and ep_lengths is not None:
@@ -1658,6 +1836,35 @@ def train(argv=None):
                         num_updates=args.traj_wm_updates,
                     )
 
+            # R20: Update diverse persistent PeVFA-SAC / TD3 / PPO actors using unified Graph-Transformer Q_psi(s, a, theta)
+            if rl_pop is not None and (not is_warmup) and traj_buffer is not None and len(traj_buffer) >= 4:
+                if args.rl_algo == "ppo":
+                    actor_trajs: list[list[dict]] = [[] for _ in range(rl_pop.pop_size)]
+                    if rl_stoch_slice[1] > rl_stoch_slice[0] and trajectories:
+                        for tr in trajectories:
+                            p_i = int(torch.as_tensor(tr.get("policy_idx", -1)).item())
+                            if rl_stoch_slice[0] <= p_i < rl_stoch_slice[1]:
+                                a_i = (p_i - rl_stoch_slice[0]) % rl_pop.pop_size
+                                actor_trajs[a_i].append(tr)
+                    rl_pop.update_ppo(
+                        critic=critic,
+                        actor_trajectories=actor_trajs,
+                        obs_mean=obs_mean,
+                        obs_std=obs_std,
+                        action_low=env_info["action_low"],
+                        action_high=env_info["action_high"],
+                        param_scale=param_scale,
+                    )
+                else:
+                    rl_pop.update_offpolicy(
+                        critic=critic,
+                        buffer=traj_buffer,
+                        obs_mean=obs_mean,
+                        obs_std=obs_std,
+                        num_steps=args.rl_updates_per_iter,
+                        param_scale=param_scale,
+                    )
+
             if args.guided_es and do_critic_train and len(replay_buffer) >= min(args.critic_batch_size, 8):
                 critic.eval()
                 theta_req = theta.detach().to(device).unsqueeze(0).requires_grad_(True)
@@ -1708,18 +1915,31 @@ def train(argv=None):
                         emitter_pool.init_slots(init_thetas)
                         theta_exp = emitter_pool.slots[0]["theta"].clone()
                         v_mom_exp = emitter_pool.slots[0]["v_mom"].clone()
+                    if rl_pop is not None and (not rl_pop.initialized):
+                        rl_seeds = [theta.clone()]
+                        top_r_idx = torch.topk(returns_tensor, k=min(rl_pop.pop_size, candidate_params.shape[0])).indices.tolist()
+                        for ri in top_r_idx:
+                            if len(rl_seeds) < rl_pop.pop_size:
+                                rl_seeds.append(candidate_params[int(ri)].clone())
+                        rl_pop.init_from_policies(torch.stack(rl_seeds, dim=0))
             else:
-                # Check if any direct Graph Transformer or Trajectory Critic candidate strictly beat anchor on CRN seeds.
+                # Check if any direct Graph Transformer, Trajectory, PeVFA-RL, or GPI-distilled candidate strictly beat anchor on CRN seeds.
                 if idx_anchor >= 0:
                     anc_ret = float(returns_tensor[idx_anchor].item())
-                    non_empty_starts = [sl[0] for sl in (gt_slice, fresh_slice, traj_slice) if sl[1] > sl[0]]
+                    non_empty_starts = [
+                        sl[0] for sl in (gt_slice, fresh_slice, traj_slice, rl_det_slice, distill_slice) if sl[1] > sl[0]
+                    ]
                     gt_start = min(non_empty_starts) if non_empty_starts else idx_anchor
                     gt_end = idx_anchor
                     if gt_end > gt_start:
                         gt_block = returns_tensor[gt_start:gt_end]
                         best_gt_rel = int(torch.argmax(gt_block).item())
                         best_gt_ret = float(gt_block[best_gt_rel].item())
-                        pair_mean_r = float(returns_tensor[: 2 * n_main_pairs].mean().item())
+                        pair_mean_r = (
+                            float(returns_tensor[: 2 * n_main_pairs].mean().item())
+                            if n_main_pairs > 0
+                            else -float("inf")
+                        )
                         margin = max(0.15, 0.02 * abs(anc_ret))
                         if best_gt_ret > max(anc_ret, pair_mean_r) + margin:
                             win_abs_idx = gt_start + best_gt_rel
@@ -1748,11 +1968,23 @@ def train(argv=None):
                             if confirmed:
                                 theta = cand_theta
                                 v_mom.mul_(0.5)
-                                if traj_slice[0] <= win_abs_idx < traj_slice[1]:
+                                if distill_slice[0] <= win_abs_idx < distill_slice[1]:
+                                    distill_wins += 1
+                                elif rl_det_slice[0] <= win_abs_idx < rl_det_slice[1]:
+                                    rl_wins += 1
+                                elif traj_slice[0] <= win_abs_idx < traj_slice[1]:
                                     traj_wins += 1
                                 else:
                                     gt_wins += 1
+                                    if rl_pop is not None:
+                                        rl_pop.reset_actor(0, theta)
                                 gt_leaped = True
+
+                # Periodic anti-stagnation: keep exploratory RL actor(s) diverse by reseeding worst explorer from MAP-Elites
+                if rl_pop is not None and rl_pop.pop_size >= 3 and post_iter % 20 == 0 and (not args.no_map_elites) and len(map_archive) >= 2:
+                    sp = map_archive.sample_stepping_stone()
+                    if sp is not None:
+                        rl_pop.reset_actor(rl_pop.pop_size - 1, sp[1])
 
                 if (not gt_leaped) and eps_main is not None:
                     theta_full, v_full = _ars_step(
@@ -1834,15 +2066,25 @@ def train(argv=None):
                     with torch.no_grad():
                         _, _, theta_z = critic.forward_mean_std_embed(theta.unsqueeze(0).to(device))
                     critic.train()
+                    arch_ret = (
+                        float(returns_tensor[: 2 * n_main_pairs].mean().item())
+                        if n_main_pairs > 0
+                        else (float(returns_tensor[idx_anchor].item()) if idx_anchor >= 0 else float(returns_tensor.mean().item()))
+                    )
                     diversity_archive.add(
                         theta_sig,
                         embedding=theta_z[0],
-                        ret=float(returns_tensor[: 2 * n_main_pairs].mean().item()),
+                        ret=arch_ret,
                     )
                 if bdescs is not None:
                     # Periodically force-refresh theta's state descriptor so FIFO eviction never drops the current exploiter basin.
+                    theta_bdesc = (
+                        bdescs[: 2 * n_main_pairs].mean(axis=0)
+                        if n_main_pairs > 0
+                        else (bdescs[idx_anchor] if idx_anchor >= 0 else bdescs.mean(axis=0))
+                    )
                     diversity_archive.add_state_desc(
-                        bdescs[: 2 * n_main_pairs].mean(axis=0), force=(post_iter % 8 == 0)
+                        theta_bdesc, force=(post_iter % 8 == 0)
                     )
 
                 # Update secondary Quality-Diversity explorer anchor (pure raw return R + adaptive novelty + Voronoi Curiosity Emitter).
@@ -2006,7 +2248,11 @@ def train(argv=None):
                 def _smean(sl):
                     return float(returns_tensor[sl[0] : sl[1]].mean().item()) if sl[1] > sl[0] else float("nan")
 
-                pair_m = float(returns_tensor[: 2 * n_main_pairs].mean().item()) if not is_warmup else float("nan")
+                pair_m = (
+                    float(returns_tensor[: 2 * n_main_pairs].mean().item())
+                    if (not is_warmup and n_main_pairs > 0)
+                    else float("nan")
+                )
                 elite_m = _smean(gt_slice)
                 fresh_m = _smean(fresh_slice)
                 rand_m = float(returns_tensor.mean().item()) if is_warmup else float("nan")
@@ -2020,11 +2266,17 @@ def train(argv=None):
                     if use_traj_state
                     else ""
                 )
+                rl_tag = f" rl_w={rl_wins:2d}" if rl_pop is not None else ""
+                sw_tag = (
+                    f" sw_eval={last_switch_eval:6.1f} dist_w={distill_wins:2d}"
+                    if use_switch
+                    else ""
+                )
                 print(
                     f"[iter {iter_num:03d}] mean={float(returns_tensor.mean()):7.1f} "
                     f"elite={elite_m:7.1f} local={pair_m:7.1f} fresh={fresh_m:7.1f} rand={rand_m:7.1f} "
                     f"best_opt={best_return:7.1f} | c_loss={critic_loss_avg:.3f} "
-                    f"oos_r={oos_r:+.3f} ema_r={ema_oos_r:+.2f} gt_wins={gt_wins:2d}{tj_tag} "
+                    f"oos_r={oos_r:+.3f} ema_r={ema_oos_r:+.2f} gt_wins={gt_wins:2d}{tj_tag}{rl_tag}{sw_tag} "
                     f"arch={len(diversity_archive):3d}{qd_tag} | buf={len(replay_buffer)}",
                     flush=True,
                 )
