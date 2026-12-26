@@ -55,6 +55,7 @@ class PolicyGraphSpec(nn.Module):
         layer_dims: Sequence[int],
         activation: str = "tanh",
         edge_specs: Sequence[tuple[int, int, str]] | None = None,
+        skip_connections: Sequence[tuple[int, int]] = (),
     ):
         super().__init__()
         if len(layer_dims) < 2:
@@ -74,6 +75,30 @@ class PolicyGraphSpec(nn.Module):
                     f"Expected {self.num_weight_layers} edge_specs, got {len(edge_specs)}."
                 )
             self.edge_specs = tuple((int(sh), int(sw), str(kind)) for sh, sw, kind in edge_specs)
+
+        clean_skips: list[tuple[int, int]] = []
+        for s_raw, d_raw in skip_connections:
+            src, dst = int(s_raw), int(d_raw)
+            if not (0 < src < dst < self.num_layers - 1):
+                raise ValueError(
+                    f"Residual skip ({src}, {dst}) must satisfy 0 < src < dst < {self.num_layers - 1}."
+                )
+            if self.layer_dims[src] != self.layer_dims[dst]:
+                raise ValueError(
+                    f"Residual skip ({src}, {dst}) requires equal widths, got {self.layer_dims[src]} vs {self.layer_dims[dst]}."
+                )
+            if (src, dst) not in clean_skips:
+                clean_skips.append((src, dst))
+        clean_skips.sort()
+        self.skip_connections = tuple(clean_skips)
+        in_skips: dict[int, tuple[int, ...]] = {}
+        out_skips: dict[int, tuple[int, ...]] = {}
+        for src, dst in self.skip_connections:
+            in_skips[dst] = in_skips.get(dst, ()) + (src,)
+            out_skips[src] = out_skips.get(src, ()) + (dst,)
+        self.incoming_skips = in_skips
+        self.outgoing_skips = out_skips
+        self.arch_key = (self.layer_dims, self.activation, self.skip_connections, self.edge_specs)
 
         self.num_nodes = sum(self.layer_dims)
         self.num_seq_nodes = self.num_nodes + 1  # prepend [CLS] token at index 0
@@ -171,6 +196,7 @@ class PolicyGraphSpec(nn.Module):
             layer_dims=policy_model.layer_dims,
             activation=policy_model.activation_name,
             edge_specs=getattr(policy_model, "edge_specs", None),
+            skip_connections=getattr(policy_model, "skip_connections", ()),
         )
 
     def pack_models(self, policy_models: Sequence[PolicyModel | CNNPolicyModel]) -> torch.Tensor:

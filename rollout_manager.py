@@ -158,6 +158,7 @@ class _NumpyMLPPolicy:
         action_noise_std: float = 0.0,
         obs_mean: np.ndarray | None = None,
         obs_std: np.ndarray | None = None,
+        skip_connections: Sequence[tuple[int, int]] = (),
     ):
         self.activation = activation
         self.deterministic = deterministic
@@ -169,6 +170,10 @@ class _NumpyMLPPolicy:
         self.action_noise_std = float(action_noise_std)
         self.obs_mean = None if obs_mean is None else np.asarray(obs_mean, dtype=np.float32).reshape(-1)
         self.obs_std = None if obs_std is None else np.maximum(np.asarray(obs_std, dtype=np.float32).reshape(-1), 1e-2)
+        self.skip_connections = tuple((int(s), int(d)) for s, d in skip_connections)
+        self._incoming_skips: dict[int, tuple[int, ...]] = {}
+        for s_l, d_l in self.skip_connections:
+            self._incoming_skips[d_l] = self._incoming_skips.get(d_l, ()) + (s_l,)
         if action_low is not None and action_high is not None:
             self.action_scale = 0.5 * (action_high - action_low)
             self.action_bias = 0.5 * (action_high + action_low)
@@ -191,10 +196,22 @@ class _NumpyMLPPolicy:
         x = np.asarray(obs, dtype=np.float32).reshape(-1)
         if self.obs_mean is not None and self.obs_std is not None:
             x = np.clip((x - self.obs_mean) / self.obs_std, -5.0, 5.0)
-        for idx, (w, b) in enumerate(self.layers):
-            x = w @ x + b
-            if idx < len(self.layers) - 1:
-                x = _np_activation(x, self.activation)
+        if not self.skip_connections:
+            for idx, (w, b) in enumerate(self.layers):
+                x = w @ x + b
+                if idx < len(self.layers) - 1:
+                    x = _np_activation(x, self.activation)
+        else:
+            h_cache: list[np.ndarray] = [x]
+            for idx, (w, b) in enumerate(self.layers):
+                x = w @ x + b
+                if idx < len(self.layers) - 1:
+                    x = _np_activation(x, self.activation)
+                    srcs = self._incoming_skips.get(idx + 1)
+                    if srcs:
+                        for s_l in srcs:
+                            x = x + h_cache[s_l]
+                h_cache.append(x)
 
         if self.action_type == "continuous":
             u = np.tanh(x).astype(np.float32)
@@ -298,6 +315,7 @@ def rollout_worker_fn(args):
             action_noise_std=float(cfg["action_noise_std"]),
             obs_mean=cfg.get("obs_mean"),
             obs_std=cfg.get("obs_std"),
+            skip_connections=spec_dict.get("skip_connections", ()),
         )
     elif isinstance(payload, tuple) and len(payload) == 4 and payload[0] == "flat_cnn":
         _, flat_params, cnn_kwargs, cfg = payload
@@ -472,14 +490,28 @@ class RolloutManager:
         action_noise_stds: Sequence[float] | None = None,
         deterministics: Sequence[bool] | None = None,
         traj_gamma: float = 0.99,
+        skip_connections: Sequence[tuple[int, int]] = (),
+        per_policy_specs: Sequence[dict] | None = None,
     ) -> tuple[list[dict], list[float], list[list[float]]]:
-        """Fast FD-leak-free rollout of canonical flat PolicyModel or CNNPolicyModel parameters."""
-        arr = np.asarray(
-            flat_params_cpu.detach().cpu().numpy() if hasattr(flat_params_cpu, "detach") else flat_params_cpu,
-            dtype=np.float32,
-        )
-        if arr.ndim == 1:
-            arr = arr[None, :]
+        """Fast FD-leak-free rollout of canonical flat PolicyModel or CNNPolicyModel parameters.
+
+        When `per_policy_specs` is provided (heterogeneous NAS mode), `flat_params_cpu` may be a list of
+        1D tensors/arrays of varying parameter lengths paired 1-to-1 with `per_policy_specs`.
+        """
+        if isinstance(flat_params_cpu, (list, tuple)):
+            param_list = [
+                np.asarray(p.detach().cpu().numpy() if hasattr(p, "detach") else p, dtype=np.float32).reshape(-1)
+                for p in flat_params_cpu
+            ]
+        else:
+            arr = np.asarray(
+                flat_params_cpu.detach().cpu().numpy() if hasattr(flat_params_cpu, "detach") else flat_params_cpu,
+                dtype=np.float32,
+            )
+            if arr.ndim == 1:
+                arr = arr[None, :]
+            param_list = [arr[i] for i in range(arr.shape[0])]
+        n_pols = len(param_list)
         base_cfg = {
             "deterministic": deterministic,
             "action_type": action_type,
@@ -497,7 +529,7 @@ class RolloutManager:
         target_env_id = self.env_id if env_id is None else env_id
 
         tasks = []
-        for idx in range(arr.shape[0]):
+        for idx in range(n_pols):
             if base_seed is None:
                 env_seed = None
                 action_seed = None
@@ -518,11 +550,23 @@ class RolloutManager:
                 cfg = base_cfg
 
             if cnn_kwargs is not None:
-                payload = ("flat_cnn", arr[idx], cnn_kwargs, cfg)
+                payload = ("flat_cnn", param_list[idx], cnn_kwargs, cfg)
+            elif per_policy_specs is not None:
+                sd = per_policy_specs[idx]
+                spec_dict = {
+                    "layer_dims": tuple(int(d) for d in sd["layer_dims"]),
+                    "activation": str(sd.get("activation", activation)),
+                    "skip_connections": tuple((int(s), int(d)) for s, d in sd.get("skip_connections", ())),
+                }
+                payload = ("flat_mlp", param_list[idx], spec_dict, cfg)
             else:
                 assert layer_dims is not None
-                spec_dict = {"layer_dims": tuple(int(d) for d in layer_dims), "activation": activation}
-                payload = ("flat_mlp", arr[idx], spec_dict, cfg)
+                spec_dict = {
+                    "layer_dims": tuple(int(d) for d in layer_dims),
+                    "activation": activation,
+                    "skip_connections": tuple((int(s), int(d)) for s, d in skip_connections),
+                }
+                payload = ("flat_mlp", param_list[idx], spec_dict, cfg)
             tasks.append((target_env_id, payload, episodes_per_policy, env_seed, action_seed, collect_trajectories))
 
         outputs = (
@@ -594,6 +638,8 @@ class RolloutManager:
         obs_mean: np.ndarray | None = None,
         obs_std: np.ndarray | None = None,
         traj_gamma: float = 0.99,
+        skip_connections: Sequence[tuple[int, int]] = (),
+        pool_spec=None,
     ) -> tuple[list[dict], list[float]]:
         """R21: Mid-episode policy switching ('explore', 'gpi', or 'multi_probe' random-timestep off-policy probing).
 
@@ -640,7 +686,7 @@ class RolloutManager:
         if need_critic_cache:
             critic.eval()
             with torch.no_grad():
-                cached_ro = critic.encode_policy_readouts(pool_t)
+                cached_ro = critic.encode_policy_readouts(pool_t, spec=pool_spec)
 
         # Round-robin permutation of off-policy probe indices across episodes so every pool policy gets tested
         global_rng = np.random.default_rng(None if base_seed is None else int(base_seed) + 7919)
@@ -677,6 +723,7 @@ class RolloutManager:
                         action_noise_std=action_noise_std,
                         obs_mean=obs_mean,
                         obs_std=obs_std,
+                        skip_connections=skip_connections,
                     )
                     for i in range(n_pool)
                 ]
@@ -719,6 +766,7 @@ class RolloutManager:
                                 norm_obs=s_t,
                                 lcb_beta=0.0,
                                 target=False,
+                                spec=pool_spec,
                             )
                             score = (vm - beta_ep * vs).squeeze(-1)
                             new_pid = int(torch.argmax(score).item())

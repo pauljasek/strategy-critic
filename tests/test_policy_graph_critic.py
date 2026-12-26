@@ -2489,6 +2489,340 @@ def test_r24_discrete_stochastic_and_multi_ep_seed_groups(tmp_path):
     assert (run_dir / "latest_checkpoint.pt").exists()
 
 
+def test_r26_fast_gt_and_residual_policies(tmp_path):
+    """Verify native residual skip connections, fast_gt permutation invariance, hetero batching, and train.py integration."""
+    import numpy as np
+    from pevf_rl import batched_policy_logits
+    from rollout_manager import _NumpyMLPPolicy
+    from strategy_critic_model import batched_policy_action_dist
+    from train import train
+
+    torch.manual_seed(53)
+    obs = torch.randn(12, 6)
+
+    # 1. Zero-init residual deepening equivalence across PolicyModel, batched_policy_logits, batched_policy_action_dist, _NumpyMLPPolicy
+    parent = PolicyModel(input_dim=6, hidden_dims=(10, 10), action_dim=3, activation="tanh", skip_connections=())
+    child = PolicyModel(input_dim=6, hidden_dims=(10, 10, 10), action_dim=3, activation="tanh", skip_connections=((2, 3),))
+    with torch.no_grad():
+        child.layers[0].weight.copy_(parent.layers[0].weight)
+        child.layers[0].bias.copy_(parent.layers[0].bias)
+        child.layers[1].weight.copy_(parent.layers[1].weight)
+        child.layers[1].bias.copy_(parent.layers[1].bias)
+        child.layers[2].weight.zero_()
+        child.layers[2].bias.zero_()
+        child.layers[3].weight.copy_(parent.layers[2].weight)
+        child.layers[3].bias.copy_(parent.layers[2].bias)
+    y_p = parent(obs)
+    y_c = child(obs)
+    assert torch.allclose(y_p, y_c, atol=1e-6)
+
+    spec_c = PolicyGraphSpec.from_policy_model(child)
+    flat_c = child.flatten_parameters().detach()
+    assert torch.allclose(y_c, batched_policy_logits(flat_c.unsqueeze(0), spec_c, obs).squeeze(0), atol=1e-6)
+    assert torch.allclose(torch.tanh(y_c), batched_policy_action_dist(flat_c.unsqueeze(0), spec_c, obs, "continuous").squeeze(0), atol=1e-6)
+    np_pol = _NumpyMLPPolicy(
+        flat_c.numpy(), spec_c.layer_dims, spec_c.activation,
+        deterministic=True, rng=np.random.default_rng(0),
+        action_type="continuous", action_low=np.full(3, -1.0, dtype=np.float32), action_high=np.full(3, 1.0, dtype=np.float32),
+        skip_connections=spec_c.skip_connections,
+    )
+    y_np = torch.stack([torch.from_numpy(np_pol(obs[i].numpy())) for i in range(obs.shape[0])])
+    assert torch.allclose(torch.tanh(y_c), y_np, atol=1e-5)
+
+    # 2. Exact hidden-neuron permutation invariance of fast_gt on a 3-layer Residual MLP with node probes
+    res = PolicyModel(input_dim=6, hidden_dims=(8, 8, 8), action_dim=3, activation="tanh", skip_connections=((1, 2), (2, 3)))
+    with torch.no_grad():
+        for layer in res.layers:
+            layer.weight.normal_(std=0.35)
+            layer.bias.normal_(std=0.15)
+    spec_r = PolicyGraphSpec.from_policy_model(res)
+    perm = torch.randperm(8)
+    res_perm = PolicyModel(input_dim=6, hidden_dims=(8, 8, 8), action_dim=3, activation="tanh", skip_connections=((1, 2), (2, 3)))
+    with torch.no_grad():
+        res_perm.layers[0].weight.copy_(res.layers[0].weight[perm])
+        res_perm.layers[0].bias.copy_(res.layers[0].bias[perm])
+        res_perm.layers[1].weight.copy_(res.layers[1].weight[perm][:, perm])
+        res_perm.layers[1].bias.copy_(res.layers[1].bias[perm])
+        res_perm.layers[2].weight.copy_(res.layers[2].weight[perm][:, perm])
+        res_perm.layers[2].bias.copy_(res.layers[2].bias[perm])
+        res_perm.layers[3].weight.copy_(res.layers[3].weight[:, perm])
+        res_perm.layers[3].bias.copy_(res.layers[3].bias)
+    assert torch.allclose(res(obs), res_perm(obs), atol=1e-6)
+
+    critic = StrategyCriticModel(
+        spec_r, d_model=16, num_layers=2, num_heads=4, head_dropout=0.0,
+        critic_arch="fast_gt", use_node_probes=True, enable_state_critic=True,
+        state_obs_dim=6, state_action_dim=3, state_action_type="continuous", state_hidden_dim=32,
+    )
+    critic.set_probe_obs(obs[:8])
+    critic.eval()
+    fp1 = res.flatten_parameters().detach().unsqueeze(0)
+    fp2 = res_perm.flatten_parameters().detach().unsqueeze(0)
+    with torch.no_grad():
+        r1 = critic.encode_policy(fp1, spec=spec_r)
+        r2 = critic.encode_policy(fp2, spec=spec_r)
+        v1 = critic.forward_heads(fp1, spec=spec_r)[0]
+        v2 = critic.forward_heads(fp2, spec=spec_r)[0]
+    assert torch.allclose(r1, r2, atol=1e-5)
+    assert torch.allclose(v1, v2, atol=1e-5)
+
+    # 3. Heterogeneous multi-architecture batching & gradient flow in ONE fast_gt ensemble
+    p_small = PolicyModel(6, (8,), 3)
+    p_med = PolicyModel(6, (12, 12), 3)
+    p_res = PolicyModel(6, (10, 10, 10), 3, skip_connections=((1, 2), (2, 3)))
+    specs = [PolicyGraphSpec.from_policy_model(m) for m in (p_small, p_med, p_res)]
+    flats = [m.flatten_parameters().detach().clone().requires_grad_(True) for m in (p_small, p_med, p_res)]
+    ens = StrategyCriticEnsemble(
+        specs[0], num_critics=1, critic_arch="fast_gt", d_model=16, num_layers=2, num_heads=4,
+        num_value_heads=2, use_node_probes=True, enable_state_critic=True,
+        state_obs_dim=6, state_action_dim=3, state_action_type="continuous", state_hidden_dim=32,
+    )
+    ens.set_probe_obs(obs[:8])
+    mean_v, std_v = ens.forward_mean_std_hetero(specs, flats)
+    assert mean_v.shape == (3,) and std_v.shape == (3,)
+    mean_v.sum().backward()
+    for f in flats:
+        assert f.grad is not None and torch.isfinite(f.grad).all() and float(f.grad.abs().sum().item()) > 0.0
+
+    # 4. End-to-end smoke test: train.py with --critic-arch fast_gt --skip-connections auto --unified-pool
+    run_dir = tmp_path / "r26_fast_gt_res"
+    train([
+        "--env-id", "CartPole-v1",
+        "--hidden-dims", "8", "8", "8",
+        "--skip-connections", "auto",
+        "--critic-arch", "fast_gt",
+        "--critic-d-model", "16",
+        "--critic-num-layers", "2",
+        "--critic-num-heads", "4",
+        "--critic-value-heads", "2",
+        "--unified-pool",
+        "--unified-pool-size", "8",
+        "--elite-pop-size", "6",
+        "--traj-critic-mode", "rssm",
+        "--traj-wm-horizon", "3",
+        "--traj-wm-updates", "2",
+        "--switch-mode", "multi_probe",
+        "--switch-episodes", "2",
+        "--switch-pool-size", "10",
+        "--episodes-per-policy", "2",
+        "--traj-max-episodes", "60",
+        "--traj-hidden-dim", "32",
+        "--traj-joint-updates", "1",
+        "--traj-head-updates", "4",
+        "--traj-max-steps-per-ep", "32",
+        "--warmup-iters", "1",
+        "--iters", "2",
+        "--eval-every", "2",
+        "--eval-episodes", "2",
+        "--num-rollout-workers", "1",
+        "--seed", "53",
+        "--save-dir", str(run_dir),
+    ])
+    assert (run_dir / "latest_checkpoint.pt").exists()
+
+
+def test_r26_nas_end_to_end_and_resume(tmp_path):
+    """Verify exact function-preserving NAS mutations, hetero critic/RSSM/GPI, and bit-for-bit --nas resume."""
+    import numpy as np
+    from pevf_rl import distill_population_gpi
+    from policy_nas import (
+        NASConfig,
+        arch_dict_from_spec,
+        mutate_architecture,
+        mutate_deepen_residual,
+        mutate_widen,
+        policy_kwargs_from_spec,
+    )
+    from rssm_world_model import (
+        DreamerRSSM,
+        SequenceTrajectoryBuffer,
+        optimize_policies_via_rssm_hetero,
+        train_unified_state_critic_steps,
+    )
+    from train import train
+
+    torch.manual_seed(61)
+    rng = np.random.default_rng(61)
+    obs = torch.randn(16, 6)
+
+    # 1. Exact zero-init residual deepening & skip-coupled Net2WiderNet functional preservation
+    base = PolicyModel(6, (12, 12), 3, activation="tanh", skip_connections=((1, 2),))
+    with torch.no_grad():
+        for layer in base.layers:
+            layer.weight.normal_(std=0.35)
+            layer.bias.normal_(std=0.15)
+    sp0 = PolicyGraphSpec.from_policy_model(base)
+    fp0 = base.flatten_parameters().detach()
+    y0 = base(obs)
+
+    sp_d, fp_d = mutate_deepen_residual(sp0, fp0, after_hidden_idx=2, noise_std=0.0, rng=rng)
+    m_d = PolicyModel(**policy_kwargs_from_spec(sp_d))
+    m_d.load_flat_parameters(fp_d)
+    assert torch.allclose(y0, m_d(obs), atol=1e-6)
+
+    sp_w, fp_w = mutate_widen(sp_d, fp_d, hidden_idx=1, add_width=4, noise_std=0.0, rng=rng)
+    m_w = PolicyModel(**policy_kwargs_from_spec(sp_w))
+    m_w.load_flat_parameters(fp_w)
+    assert torch.allclose(y0, m_w(obs), atol=1e-5)
+
+    cfg = NASConfig(input_dim=6, action_dim=3, min_width=8, max_width=24, width_step=4, min_depth=1, max_depth=4)
+    cur_sp, cur_fp = sp_w, fp_w
+    for _ in range(6):
+        cur_sp, cur_fp, _ = mutate_architecture(cur_sp, cur_fp, cfg, rng=rng)
+        m_tmp = PolicyModel(**policy_kwargs_from_spec(cur_sp))
+        m_tmp.load_flat_parameters(cur_fp)
+        assert torch.isfinite(m_tmp(obs)).all()
+
+    # 2. Heterogeneous buffer + unified critic Phase 1/2 + RSSM hetero ascent + cross-arch Population GPI
+    specs = [sp0, sp_d, sp_w]
+    flats = [fp0, fp_d, fp_w]
+    arch_dicts = [arch_dict_from_spec(s) for s in specs]
+    buf = SequenceTrajectoryBuffer(param_dim=sp0.total_params, obs_dim=6, action_dim=3, action_type="continuous", max_episodes=30)
+    trajs = []
+    for i in range(6):
+        trajs.append({
+            "obs": np.random.randn(8, 6).astype(np.float32),
+            "next_obs": np.random.randn(8, 6).astype(np.float32),
+            "action": np.tanh(np.random.randn(8, 3)).astype(np.float32),
+            "reward": np.random.randn(8).astype(np.float32),
+            "terminated": np.zeros((8,), dtype=np.float32),
+            "rtg": np.random.randn(8).astype(np.float32),
+            "policy_idx": i % 3,
+            "ep_idx": i // 3,
+        })
+    buf.add_trajectories(trajs, flats, seed_group=1, arch_dicts=arch_dicts)
+
+    crit = StrategyCriticEnsemble(
+        sp0,
+        num_critics=1,
+        critic_arch="fast_gt",
+        d_model=16,
+        num_layers=2,
+        num_heads=4,
+        num_value_heads=2,
+        use_node_probes=True,
+        enable_state_critic=True,
+        state_obs_dim=6,
+        state_action_dim=3,
+        state_action_type="continuous",
+        state_hidden_dim=32,
+    )
+    crit.set_probe_obs(obs[:8])
+    c_opt = [torch.optim.Adam(m.parameters(), lr=1e-3) for m in crit.critics]
+    h_opt = [torch.optim.Adam(m.state_q_head.parameters(), lr=1e-3) for m in crit.critics]
+    stats = train_unified_state_critic_steps(
+        critic=crit,
+        critic_optimizers=c_opt,
+        state_head_optimizers=h_opt,
+        buffer=buf,
+        obs_mean=None,
+        obs_std=None,
+        action_low=np.full(3, -1.0, dtype=np.float32),
+        action_high=np.full(3, 1.0, dtype=np.float32),
+        device=torch.device("cpu"),
+        joint_updates=2,
+        head_updates=3,
+        num_policies_per_batch=4,
+        mc_states_per_pol=4,
+        td_states_per_pol=4,
+    )
+    assert np.isfinite(stats["state_q_loss"])
+
+    rssm = DreamerRSSM(obs_dim=6, action_dim=3, action_type="continuous", hidden_dim=32, deter_dim=32, num_cats=4, num_classes=4)
+    opt_flats = optimize_policies_via_rssm_hetero(
+        rssm=rssm,
+        critic=crit,
+        init_specs=specs,
+        init_params_list=flats,
+        buffer=buf,
+        obs_mean=None,
+        obs_std=None,
+        action_low=np.full(3, -1.0, dtype=np.float32),
+        action_high=np.full(3, 1.0, dtype=np.float32),
+        device=torch.device("cpu"),
+        num_steps=2,
+        horizon=2,
+        batch_contexts=4,
+    )
+    assert len(opt_flats) == 3
+    for f_old, f_new in zip(flats, opt_flats):
+        assert f_new.shape == f_old.shape and torch.isfinite(f_new).all()
+
+    gpi_out = distill_population_gpi(
+        init_theta=fp0,
+        pop_params=flats,
+        critic=crit,
+        buffer=buf,
+        obs_mean=None,
+        obs_std=None,
+        action_type="continuous",
+        device=torch.device("cpu"),
+        num_states=16,
+        num_steps=3,
+        pop_specs=specs,
+        target_spec=sp0,
+    )
+    assert gpi_out.shape == fp0.shape and torch.isfinite(gpi_out).all()
+
+    # 3. End-to-end --nas CartPole-v1 training + exact bit-for-bit full-state checkpoint resume
+    full_dir = tmp_path / "nas_full"
+    s1_dir = tmp_path / "nas_s1"
+    s2_dir = tmp_path / "nas_s2"
+    common = [
+        "--env-id", "CartPole-v1",
+        "--hidden-dims", "8", "8",
+        "--nas",
+        "--nas-min-width", "8",
+        "--nas-max-width", "16",
+        "--nas-width-step", "4",
+        "--nas-min-depth", "1",
+        "--nas-max-depth", "3",
+        "--nas-mut-frac", "0.35",
+        "--critic-d-model", "16",
+        "--critic-num-layers", "2",
+        "--critic-num-heads", "4",
+        "--critic-value-heads", "2",
+        "--unified-pool-size", "8",
+        "--elite-pop-size", "6",
+        "--traj-critic-mode", "rssm",
+        "--traj-wm-horizon", "2",
+        "--traj-wm-updates", "2",
+        "--switch-mode", "multi_probe",
+        "--switch-episodes", "2",
+        "--switch-pool-size", "10",
+        "--switch-distill",
+        "--episodes-per-policy", "2",
+        "--crn-verify-episodes", "4",
+        "--crn-verify-topk", "2",
+        "--traj-max-episodes", "60",
+        "--traj-hidden-dim", "32",
+        "--traj-joint-updates", "1",
+        "--traj-head-updates", "3",
+        "--traj-max-steps-per-ep", "32",
+        "--eval-every", "2",
+        "--eval-episodes", "2",
+        "--num-rollout-workers", "1",
+        "--seed", "61",
+    ]
+    train(common + ["--warmup-iters", "1", "--iters", "4", "--schedule-iters", "4", "--save-dir", str(full_dir)])
+    train(common + ["--warmup-iters", "1", "--iters", "2", "--schedule-iters", "4", "--save-dir", str(s1_dir)])
+    train(
+        common
+        + [
+            "--resume-from", str(s1_dir / "latest_checkpoint.pt"),
+            "--iters", "2",
+            "--schedule-iters", "4",
+            "--save-dir", str(s2_dir),
+        ]
+    )
+    c_full = torch.load(full_dir / "latest_checkpoint.pt", map_location="cpu", weights_only=False)
+    c_res = torch.load(s2_dir / "latest_checkpoint.pt", map_location="cpu", weights_only=False)
+    assert c_full["incumbent_arch_dict"] == c_res["incumbent_arch_dict"]
+    assert torch.allclose(c_full["theta"], c_res["theta"], atol=1e-6)
+    unique_archs = {str(m.get("arch_dict")) for m in c_full["elite_pop_state"]["members"]}
+    assert len(unique_archs) >= 2, f"Expected NAS to populate >=2 distinct architectures, got {unique_archs}"
+
+
 
 
 

@@ -16,12 +16,24 @@ from policy_diversity import (
     MultiNicheEmitterPool,
     PolicyDiversityArchive,
     compute_action_signatures,
+    compute_action_signatures_hetero,
     generate_constant_energy_subset_mutations,
     hypersphere_repulsion_loss,
     select_diverse_policies_functional,
 )
 from policy_graph import PolicyGraphSpec
 from policy_model import CNNPolicyModel, PolicyModel, compute_layerwise_param_scales
+from policy_nas import (
+    NASConfig,
+    arch_dict_from_spec,
+    format_arch_short,
+    get_cached_param_scales,
+    make_random_policy_params_for_spec,
+    mutate_architecture,
+    policy_kwargs_from_spec,
+    sample_seed_nas_specs,
+    spec_from_arch_dict,
+)
 from replay_buffer import PolicyReplayBuffer
 from rollout_manager import RolloutManager, inspect_env
 from strategy_critic_model import StrategyCriticEnsemble
@@ -31,7 +43,9 @@ from rssm_world_model import (
     SequenceTrajectoryBuffer,
     normalize_obs_tensor,
     optimize_policies_via_rssm,
+    optimize_policies_via_rssm_hetero,
     optimize_policies_via_state_critic,
+    optimize_policies_via_state_critic_hetero,
     score_policies_unified,
     train_unified_state_critic_steps,
 )
@@ -409,6 +423,7 @@ def evaluate_policy(
             cnn_kwargs=cnn_kwargs,
             obs_mean=obs_mean,
             obs_std=obs_std,
+            skip_connections=tuple(template_kwargs.get("skip_connections", ())),
         )
     else:
         policies = [
@@ -479,6 +494,7 @@ def fit_frozen_obs_stats(
         action_type=env_info["action_type"],
         action_low=env_info["action_low"],
         action_high=env_info["action_high"],
+        skip_connections=graph_spec.skip_connections,
     )
     chunks = [t["obs"][:max_steps_per_ep].numpy() for t in trajs if t["obs"].shape[0] > 0]
     all_obs = np.concatenate(chunks, axis=0).astype(np.float32)
@@ -545,6 +561,12 @@ def parse_args(argv=None):
     # Policy network (auto-sized from ENV_PRESETS when --hidden-dims is omitted)
     parser.add_argument("--hidden-dims", type=int, nargs="+", default=None)
     parser.add_argument("--activation", type=str, default="tanh", choices=["tanh", "relu", "gelu", "silu"])
+    parser.add_argument(
+        "--skip-connections",
+        type=str,
+        default="",
+        help="Residual identity skips between equal-width hidden layers: '' (none), 'auto' (consecutive equal-width hidden layers), or '1-2,2-3'",
+    )
     parser.add_argument("--deterministic-rollouts", action="store_true", default=None)
     parser.add_argument("--stochastic-rollouts", action="store_true")
 
@@ -558,7 +580,13 @@ def parse_args(argv=None):
     parser.add_argument("--world-model-lr", type=float, default=1e-3)
 
     # Compute-balanced Graph Transformer critic + scale-invariant RankNet loss
-    parser.add_argument("--critic-arch", type=str, default="flat_gt", choices=["flat_gt", "seq_gt", "hier_gt", "bipartite_gt"], help="Graph Transformer critic backbone architecture")
+    parser.add_argument(
+        "--critic-arch",
+        type=str,
+        default="flat_gt",
+        choices=["flat_gt", "seq_gt", "hier_gt", "bipartite_gt", "fast_gt"],
+        help="Graph Transformer critic backbone architecture",
+    )
     parser.add_argument("--num-critics", type=int, default=1, help="Number of Graph Transformer ensemble members")
     parser.add_argument("--critic-d-model", type=int, default=24)
     parser.add_argument("--critic-d-edge", type=int, default=8)
@@ -657,6 +685,16 @@ def parse_args(argv=None):
     parser.add_argument("--unified-pool-size", type=int, default=40, help="Number of unified (parent, sigma0, T, head) candidates generated per iteration in --unified-pool mode")
     parser.add_argument("--elite-pop-size", type=int, default=24, help="Size of Top-K functionally diverse elite population in --unified-pool mode")
     parser.add_argument("--pop-gpi-stitch", action="store_true", help="Add pure off-policy Population GPI stitched candidate every iteration (auto-enabled by --unified-pool)")
+
+    # R26: Constrained Function-Preserving Neural Architecture Search (Residual-MLP + fast_gt)
+    parser.add_argument("--nas", action="store_true", help="Enable constrained function-preserving Residual-MLP NAS (auto-enables --unified-pool and --critic-arch fast_gt)")
+    parser.add_argument("--nas-min-width", type=int, default=32, help="Min hidden layer width in NAS space")
+    parser.add_argument("--nas-max-width", type=int, default=128, help="Max hidden layer width in NAS space")
+    parser.add_argument("--nas-width-step", type=int, default=16, help="Width increment/decrement step for Net2WiderNet & narrowing")
+    parser.add_argument("--nas-min-depth", type=int, default=1, help="Min hidden layer count in NAS space")
+    parser.add_argument("--nas-max-depth", type=int, default=4, help="Max hidden layer count in NAS space")
+    parser.add_argument("--nas-mut-frac", type=float, default=0.25, help="Fraction of unified-pool mutations applying structural NAS ops (widen/deepen/skip/narrow)")
+    parser.add_argument("--nas-no-skips", action="store_true", help="Disable residual skip connections in NAS space")
 
     # R21: Mid-episode policy switching + telescoping return bootstrap + single-policy GPI distillation
     parser.add_argument("--switch-mode", type=str, default="none", choices=["none", "explore", "gpi", "multi_probe"], help="Mid-episode policy switching mode: none, explore, gpi, or multi_probe (high-frequency random-timestep off-policy probing across a large policy pool)")
@@ -777,6 +815,9 @@ def train(argv=None):
             args.rl_algo = "td3"
         if args.traj_max_episodes == 400:
             args.traj_max_episodes = 2400
+    if args.nas:
+        args.unified_pool = True
+        args.critic_arch = "fast_gt"
     if args.unified_pool:
         # R23 Unified 5-Step Policy-Pool preset: pure off-policy population search powered by
         # single-stream state+parameter critic (+ optional H=6 Dreamer RSSM), zero ARS/RL/legacy clutter.
@@ -849,11 +890,28 @@ def train(argv=None):
         cnn_kwargs = policy_kwargs
     else:
         policy_cls = PolicyModel
+        skip_spec = str(args.skip_connections or "").strip().lower()
+        parsed_skips: list[tuple[int, int]] = []
+        if skip_spec in ("auto", "res", "auto_res"):
+            full_dims = (policy_input_dim, *hidden_dims, action_dim)
+            for l_idx in range(1, len(hidden_dims)):
+                if full_dims[l_idx] == full_dims[l_idx + 1]:
+                    parsed_skips.append((l_idx, l_idx + 1))
+        elif skip_spec:
+            for tok in skip_spec.split(","):
+                tok = tok.strip()
+                if not tok:
+                    continue
+                parts = tok.replace(":", "-").split("-")
+                if len(parts) != 2:
+                    raise ValueError(f"Invalid --skip-connections token '{tok}'; expected 'src-dst'.")
+                parsed_skips.append((int(parts[0]), int(parts[1])))
         policy_kwargs = {
             "input_dim": policy_input_dim,
             "hidden_dims": hidden_dims,
             "action_dim": action_dim,
             "activation": args.activation,
+            "skip_connections": tuple(sorted(set(parsed_skips))),
         }
         cnn_kwargs = None
 
@@ -871,8 +929,8 @@ def train(argv=None):
         flush=True,
     )
     print(
-        f"{policy_cls.__name__} layers={graph_spec.layer_dims} edges={graph_spec.edge_specs} "
-        f"act={graph_spec.activation} params={graph_spec.total_params} "
+        f"{policy_cls.__name__} layers={graph_spec.layer_dims} skips={graph_spec.skip_connections} "
+        f"edges={graph_spec.edge_specs} act={graph_spec.activation} params={graph_spec.total_params} "
         f"nodes={graph_spec.num_nodes} dir_edges={graph_spec.num_dir_edges}",
         flush=True,
     )
@@ -1005,6 +1063,27 @@ def train(argv=None):
     best_return = -float("inf")
     best_eval_return = -float("inf")
     best_eval_params: torch.Tensor | None = None
+    best_eval_spec: PolicyGraphSpec = graph_spec
+    incumbent_spec: PolicyGraphSpec = graph_spec
+    nas_enabled = bool(args.nas) and (not is_cnn) and (world_model is None)
+    nas_cfg = (
+        NASConfig(
+            input_dim=policy_input_dim,
+            action_dim=action_dim,
+            activation=args.activation,
+            min_width=min(int(args.nas_min_width), int(min(hidden_dims))),
+            max_width=max(int(args.nas_max_width), int(max(hidden_dims))),
+            width_step=max(4, int(args.nas_width_step)),
+            min_depth=min(int(args.nas_min_depth), len(hidden_dims)),
+            max_depth=max(int(args.nas_max_depth), len(hidden_dims)),
+            allow_skips=not bool(args.nas_no_skips),
+        )
+        if nas_enabled
+        else None
+    )
+    nas_seed_specs = sample_seed_nas_specs(graph_spec, nas_cfg) if nas_cfg is not None else [graph_spec]
+    nas_rng = np.random.default_rng(int(args.seed) + 9173)
+    resumed_nas_rng_state = None
     ema_oos_r = 0.0
     gt_wins = 0
     traj_wins = 0
@@ -1012,6 +1091,7 @@ def train(argv=None):
     distill_wins = 0
     last_switch_eval = float("nan")
     pending_distill_theta: torch.Tensor | None = None
+    pending_distill_spec: PolicyGraphSpec = graph_spec
     solved = False
     resumed_obs_mean = None
     resumed_obs_std = None
@@ -1027,6 +1107,18 @@ def train(argv=None):
 
     if args.resume_from:
         ckpt = torch.load(args.resume_from, map_location=device, weights_only=False)
+        if ckpt.get("incumbent_arch_dict") is not None:
+            incumbent_spec = spec_from_arch_dict(ckpt["incumbent_arch_dict"])
+        if ckpt.get("best_eval_arch_dict") is not None:
+            best_eval_spec = spec_from_arch_dict(ckpt["best_eval_arch_dict"])
+        else:
+            best_eval_spec = incumbent_spec
+        if ckpt.get("pending_distill_arch_dict") is not None:
+            pending_distill_spec = spec_from_arch_dict(ckpt["pending_distill_arch_dict"])
+        else:
+            pending_distill_spec = incumbent_spec
+        if ckpt.get("nas_rng_state") is not None:
+            resumed_nas_rng_state = ckpt["nas_rng_state"]
         if ckpt.get("theta") is not None:
             theta = ckpt["theta"].detach().cpu().float().clone()
         elif ckpt.get("best_policy_params") is not None:
@@ -1209,7 +1301,7 @@ def train(argv=None):
                 critic.set_init_obs(norm_ref)
 
         # Seed archive immediately only when resuming from a legacy checkpoint without an archive snapshot.
-        if args.resume_from and (not resumed_archive) and start_iter >= warmup_iters and ref_obs.shape[0] > 0 and world_model is None:
+        if (not nas_enabled) and args.resume_from and (not resumed_archive) and start_iter >= warmup_iters and ref_obs.shape[0] > 0 and world_model is None:
             theta_sig = compute_action_signatures(
                 theta, ref_obs, policy_cls, policy_kwargs, env_info["action_type"], obs_mean, obs_std
             )[0]
@@ -1222,13 +1314,19 @@ def train(argv=None):
         # Restore exact RNG state right before entering the iteration loop for bit-for-bit resume fidelity.
         if resumed_rng_states is not None:
             _restore_rng_states(resumed_rng_states)
+        if resumed_nas_rng_state is not None:
+            nas_rng.bit_generator.state = resumed_nas_rng_state
 
         def _build_checkpoint(next_iter_num: int) -> dict:
             return {
                 "env_id": args.env_id,
                 "env_info": env_info,
                 "policy_cls": policy_cls.__name__,
-                "policy_kwargs": policy_kwargs,
+                "policy_kwargs": policy_kwargs_from_spec(incumbent_spec) if nas_enabled else policy_kwargs,
+                "incumbent_arch_dict": arch_dict_from_spec(incumbent_spec) if nas_enabled else None,
+                "best_eval_arch_dict": arch_dict_from_spec(best_eval_spec) if nas_enabled else None,
+                "pending_distill_arch_dict": arch_dict_from_spec(pending_distill_spec) if (nas_enabled and pending_distill_theta is not None) else None,
+                "nas_rng_state": nas_rng.bit_generator.state if nas_enabled else None,
                 "critic_kwargs": critic_kwargs,
                 "num_critics": args.num_critics,
                 "obs_mean": obs_mean,
@@ -1323,34 +1421,248 @@ def train(argv=None):
             rl_stoch_slice = (0, 0)
             distill_slice = (0, 0)
             idx_anchor = -1
+            candidate_specs: list[PolicyGraphSpec] | None = None
 
             if is_warmup:
-                use_div = (not args.no_diverse_warmup) and (ref_obs.shape[0] > 0) and (world_model is None)
-                pool_n = (n_warmup_batch * 4) if use_div else n_warmup_batch
-                pool = make_random_policy_params(
-                    pool_n,
-                    policy_kwargs,
-                    gains=(0.8, 1.0, math.sqrt(2.0)),
-                    output_gains=(0.05, 0.1, 0.25),
-                    output_bias_stds=(0.0, 0.05, 0.25, 0.5),
-                    policy_cls=policy_cls,
-                )
-                if iter_num == 0:
-                    pool[0] = theta.clone()
-                if use_div:
-                    candidate_params, _ = select_diverse_policies_functional(
-                        pool_params=pool,
-                        num_select=n_warmup_batch,
-                        ref_obs=ref_obs,
+                if nas_enabled:
+                    cand_p_l: list[torch.Tensor] = []
+                    cand_s_l: list[PolicyGraphSpec] = []
+                    for wi in range(n_warmup_batch):
+                        if iter_num == 0 and wi == 0:
+                            cand_p_l.append(theta.clone())
+                            cand_s_l.append(incumbent_spec)
+                        else:
+                            sp_w = nas_seed_specs[wi % len(nas_seed_specs)]
+                            rp_w = make_random_policy_params_for_spec(sp_w, count=1)[0]
+                            cand_p_l.append(rp_w)
+                            cand_s_l.append(sp_w)
+                    candidate_params = cand_p_l
+                    candidate_specs = cand_s_l
+                else:
+                    use_div = (not args.no_diverse_warmup) and (ref_obs.shape[0] > 0) and (world_model is None)
+                    pool_n = (n_warmup_batch * 4) if use_div else n_warmup_batch
+                    pool = make_random_policy_params(
+                        pool_n,
+                        policy_kwargs,
+                        gains=(0.8, 1.0, math.sqrt(2.0)),
+                        output_gains=(0.05, 0.1, 0.25),
+                        output_bias_stds=(0.0, 0.05, 0.25, 0.5),
                         policy_cls=policy_cls,
-                        policy_kwargs=policy_kwargs,
-                        action_type=env_info["action_type"],
+                    )
+                    if iter_num == 0:
+                        pool[0] = theta.clone()
+                    if use_div:
+                        candidate_params, _ = select_diverse_policies_functional(
+                            pool_params=pool,
+                            num_select=n_warmup_batch,
+                            ref_obs=ref_obs,
+                            policy_cls=policy_cls,
+                            policy_kwargs=policy_kwargs,
+                            action_type=env_info["action_type"],
+                            obs_mean=obs_mean,
+                            obs_std=obs_std,
+                            seed_indices=[0] if iter_num == 0 else None,
+                        )
+                    else:
+                        candidate_params = pool
+            elif args.unified_pool and nas_enabled:
+                # R26 Constrained Function-Preserving NAS Unified Policy-Pool:
+                #   Heterogeneous elites across Residual-MLP topologies + continuum weight mutations +
+                #   function-preserving structural mutations (Net2WiderNet, zero-init ResBlock, skip toggle, narrow) +
+                #   bucket-batched Dreamer RSSM / PAVF ascent + cross-architecture Off-Policy Population GPI!
+                n_pairs = 0
+                n_exp_pairs = 0
+                n_main_pairs = 0
+                n_global_fresh = 0
+                cursor = 0
+
+                pop_p_list, pop_ad_list = elite_pop.get_members_hetero(
+                    incumbent_theta=theta,
+                    incumbent_arch_dict=arch_dict_from_spec(incumbent_spec),
+                )
+                pop_s_list = [incumbent_spec if ad is None else spec_from_arch_dict(ad) for ad in pop_ad_list]
+                k_pop = len(pop_p_list)
+                n_u = max(8, int(args.unified_pool_size))
+                s_lo = 0.02 if args.subset_sigma_min is None else float(args.subset_sigma_min)
+                s_hi = 0.95 if args.subset_sigma_max is None else float(args.subset_sigma_max)
+                nas_mut_p = float(np.clip(args.nas_mut_frac, 0.0, 0.8))
+
+                def _rand_nas_one() -> tuple[torch.Tensor, PolicyGraphSpec]:
+                    sp_r = nas_seed_specs[int(nas_rng.integers(0, len(nas_seed_specs)))]
+                    return make_random_policy_params_for_spec(sp_r, count=1)[0], sp_r
+
+                def _mut_nas_one(lo: float, hi: float) -> tuple[torch.Tensor, PolicyGraphSpec]:
+                    p_i = int(nas_rng.integers(0, k_pop))
+                    src_p = pop_p_list[p_i]
+                    src_s = pop_s_list[p_i]
+                    if nas_cfg is not None and float(nas_rng.random()) < nas_mut_p:
+                        new_s, new_p, _ = mutate_architecture(src_s, src_p, nas_cfg, rng=nas_rng)
+                        return new_p, new_s
+                    p_sc = None if args.no_layerwise_scale else get_cached_param_scales(src_s)
+                    mut_p = generate_constant_energy_subset_mutations(
+                        parents=src_p.unsqueeze(0),
+                        num_mutations=1,
+                        graph_spec=src_s,
+                        sigma0=args.subset_mutation_sigma,
+                        param_scale=p_sc,
+                        p_min=1.0 if args.no_subset_mutations else None,
+                        sigma_min=lo,
+                        sigma_max=hi,
+                    )[0]
+                    return mut_p, src_s
+
+                tier_depths = (0, 4, 12, 24)
+                tier_counts = [n_u // 4 + (1 if ti < (n_u % 4) else 0) for ti in range(4)]
+                u_inits_l: list[torch.Tensor] = []
+                u_specs_l: list[PolicyGraphSpec] = []
+                u_steps_l: list[int] = []
+                u_radii_l: list[float] = []
+
+                for t_depth, n_t in zip(tier_depths, tier_counts):
+                    if n_t <= 0:
+                        continue
+                    if t_depth == 0:
+                        n_r = max(1, int(round(n_t * 0.30)))
+                        n_m = max(0, n_t - n_r)
+                        for _ in range(n_r):
+                            rp, rs = _rand_nas_one()
+                            u_inits_l.append(rp)
+                            u_specs_l.append(rs)
+                            u_steps_l.append(0)
+                            u_radii_l.append(0.0)
+                        for _ in range(n_m):
+                            mp, ms = _mut_nas_one(s_lo, s_hi)
+                            u_inits_l.append(mp)
+                            u_specs_l.append(ms)
+                            u_steps_l.append(0)
+                            u_radii_l.append(0.0)
+                    else:
+                        n_r = 1 if (t_depth >= 24 and n_t >= 4) else 0
+                        n_exact = max(1, (n_t - n_r) // 2)
+                        n_mut = max(0, n_t - n_r - n_exact)
+                        r_inc = 0.06 if t_depth == 4 else (0.16 if t_depth == 12 else 0.28)
+                        r_el = 0.12 if t_depth == 4 else (0.25 if t_depth == 12 else 0.38)
+                        m_lo, m_hi = (
+                            (s_lo, min(0.45, s_hi))
+                            if t_depth == 4
+                            else ((max(0.05, s_lo), min(0.70, s_hi)) if t_depth == 12 else (max(0.20, s_lo), s_hi))
+                        )
+                        for j in range(n_exact):
+                            src_p = pop_p_list[j % k_pop].clone()
+                            src_s = pop_s_list[j % k_pop]
+                            u_inits_l.append(src_p)
+                            u_specs_l.append(src_s)
+                            u_steps_l.append(t_depth)
+                            u_radii_l.append((r_inc if j == 0 else r_el) * max(float(src_p.norm().item()), 1.0))
+                        for _ in range(n_mut):
+                            mp, ms = _mut_nas_one(m_lo, m_hi)
+                            u_inits_l.append(mp)
+                            u_specs_l.append(ms)
+                            u_steps_l.append(t_depth)
+                            u_radii_l.append(r_el * max(float(mp.norm().item()), 1.0))
+                        for _ in range(n_r):
+                            rp, rs = _rand_nas_one()
+                            u_inits_l.append(rp)
+                            u_specs_l.append(rs)
+                            u_steps_l.append(t_depth)
+                            u_radii_l.append(0.45 * max(float(rp.norm().item()), 1.0))
+
+                u_steps = torch.tensor(u_steps_l, dtype=torch.long)
+                u_radii = torch.tensor(u_radii_l, dtype=torch.float32)
+                u_ts_ids, u_betas = (
+                    _build_epistemic_spectrum(len(u_inits_l), critic.total_heads, args.lcb_beta)
+                    if critic.total_heads > 1
+                    else (None, None)
+                )
+
+                if use_traj_state and traj_buffer is not None and len(traj_buffer) >= 4:
+                    if rssm_wm is not None:
+                        pool_pols_list = optimize_policies_via_rssm_hetero(
+                            rssm=rssm_wm,
+                            critic=critic,
+                            init_specs=u_specs_l,
+                            init_params_list=u_inits_l,
+                            buffer=traj_buffer,
+                            obs_mean=obs_mean,
+                            obs_std=obs_std,
+                            action_low=env_info["action_low"],
+                            action_high=env_info["action_high"],
+                            device=device,
+                            use_layerwise_scale=not args.no_layerwise_scale,
+                            num_steps=int(u_steps.max().item()),
+                            lr=args.traj_actor_lr,
+                            horizon=args.traj_wm_horizon,
+                            gamma=args.gamma,
+                            lcb_beta=args.lcb_beta,
+                            max_step_radii=u_radii,
+                            per_policy_steps=u_steps,
+                            per_policy_betas=u_betas,
+                            thompson_head_ids=u_ts_ids,
+                            discrete_stochastic=not deterministic,
+                        )
+                    else:
+                        pool_pols_list = optimize_policies_via_state_critic_hetero(
+                            critic=critic,
+                            init_specs=u_specs_l,
+                            init_params_list=u_inits_l,
+                            buffer=traj_buffer,
+                            obs_mean=obs_mean,
+                            obs_std=obs_std,
+                            device=device,
+                            use_layerwise_scale=not args.no_layerwise_scale,
+                            num_steps=int(u_steps.max().item()),
+                            lr=args.traj_actor_lr,
+                            lcb_beta=args.lcb_beta,
+                            max_step_radii=u_radii,
+                            per_policy_steps=u_steps,
+                            per_policy_betas=u_betas,
+                            thompson_head_ids=u_ts_ids,
+                        )
+                else:
+                    pool_pols_list = u_inits_l
+
+                n_t0 = int(tier_counts[0])
+                fresh_slice = (cursor, cursor + n_t0)
+                traj_slice = (cursor + n_t0, cursor + len(pool_pols_list))
+                cand_p_l = list(pool_pols_list)
+                cand_s_l = list(u_specs_l)
+                cursor += len(pool_pols_list)
+
+                # Cross-architecture Off-Policy Population GPI Stitch into incumbent_spec
+                d_start = cursor
+                if args.pop_gpi_stitch and k_pop >= 2 and traj_buffer is not None and len(traj_buffer) >= 4:
+                    inc_pscale = None if args.no_layerwise_scale else get_cached_param_scales(incumbent_spec)
+                    gpi_pol = distill_population_gpi(
+                        init_theta=theta,
+                        pop_params=pop_p_list,
+                        critic=critic,
+                        buffer=traj_buffer,
                         obs_mean=obs_mean,
                         obs_std=obs_std,
-                        seed_indices=[0] if iter_num == 0 else None,
+                        action_type=env_info["action_type"],
+                        device=device,
+                        lcb_beta=args.lcb_beta,
+                        param_scale=inc_pscale,
+                        pop_specs=pop_s_list,
+                        target_spec=incumbent_spec,
                     )
-                else:
-                    candidate_params = pool
+                    cand_p_l.append(gpi_pol)
+                    cand_s_l.append(incumbent_spec)
+                    cursor += 1
+                if pending_distill_theta is not None:
+                    cand_p_l.append(pending_distill_theta)
+                    cand_s_l.append(pending_distill_spec)
+                    cursor += 1
+                    pending_distill_theta = None
+                if cursor > d_start:
+                    distill_slice = (d_start, cursor)
+
+                idx_anchor = cursor
+                cand_p_l.append(theta.clone())
+                cand_s_l.append(incumbent_spec)
+                cursor += 1
+                candidate_params = cand_p_l
+                candidate_specs = cand_s_l
             elif args.unified_pool:
                 # R23 Unified 5-Step Policy-Pool:
                 #   1. ONE single-parent generator (parent in P, sigma0 in [0, 1], T in {0, 4, 12, 24}, head)
@@ -1923,10 +2235,16 @@ def train(argv=None):
                     a_i = k_off % rl_pop.pop_size
                     per_pol_det[c_i] = False
                     per_pol_noise[c_i] = float(rl_stds[a_i])
+            cand_arch_dicts = (
+                [arch_dict_from_spec(sp) for sp in candidate_specs]
+                if candidate_specs is not None
+                else None
+            )
+            num_cands = len(candidate_params) if candidate_specs is not None else int(candidate_params.shape[0])
             if encoder_cpu is None:
                 trajectories, mean_returns, _ = rollout_manager.rollout_flat(
                     flat_params_cpu=candidate_params,
-                    layer_dims=None if cnn_kwargs is not None else graph_spec.layer_dims,
+                    layer_dims=None if (cnn_kwargs is not None or candidate_specs is not None) else graph_spec.layer_dims,
                     activation=graph_spec.activation,
                     deterministic=deterministic,
                     episodes_per_policy=args.episodes_per_policy,
@@ -1947,6 +2265,8 @@ def train(argv=None):
                     action_noise_stds=per_pol_noise,
                     deterministics=per_pol_det,
                     traj_gamma=args.gamma,
+                    skip_connections=graph_spec.skip_connections,
+                    per_policy_specs=cand_arch_dicts,
                 )
             else:
                 policies = build_policies_from_flat(
@@ -1997,17 +2317,27 @@ def train(argv=None):
 
             # 3. Measure out-of-sample Graph Transformer critic correlation on local perturbations BEFORE fitting.
             oos_r = float("nan")
-            if (not is_warmup) and len(replay_buffer) >= args.critic_batch_size:
-                eval_n = min(2 * n_pairs, candidate_params.shape[0]) if n_pairs > 0 else min(24, candidate_params.shape[0])
+            if (not is_warmup) and (
+                (candidate_specs is not None and traj_buffer is not None and len(traj_buffer) >= 4)
+                or (candidate_specs is None and len(replay_buffer) >= args.critic_batch_size)
+            ):
+                eval_n = min(2 * n_pairs, num_cands) if n_pairs > 0 else min(24, num_cands)
                 critic.eval()
                 with torch.no_grad():
-                    m_list = []
-                    for s in range(0, eval_n, args.critic_batch_size):
-                        pm, _ = critic.forward_mean_std(
-                            candidate_params[s : min(s + args.critic_batch_size, eval_n)].to(device)
+                    if candidate_specs is not None:
+                        oos_mean, _ = critic.forward_mean_std_hetero(
+                            candidate_specs[:eval_n],
+                            [p.to(device) for p in candidate_params[:eval_n]],
                         )
-                        m_list.append(pm.cpu())
-                    oos_mean = torch.cat(m_list, dim=0)
+                        oos_mean = oos_mean.cpu()
+                    else:
+                        m_list = []
+                        for s in range(0, eval_n, args.critic_batch_size):
+                            pm, _ = critic.forward_mean_std(
+                                candidate_params[s : min(s + args.critic_batch_size, eval_n)].to(device)
+                            )
+                            m_list.append(pm.cpu())
+                        oos_mean = torch.cat(m_list, dim=0)
                     oos_target = disc_returns_tensor[:eval_n] if use_traj_state else returns_tensor[:eval_n]
                     oos_r = pearson_corr(oos_mean, critic.transform_return(oos_target))
                 critic.train()
@@ -2023,7 +2353,7 @@ def train(argv=None):
                 and len(traj_buffer) >= 4
                 and (post_iter <= 5 or post_iter % 5 == 0)
             ):
-                tj_eval_n = min(24, 2 * n_pairs, candidate_params.shape[0]) if n_pairs > 0 else min(24, candidate_params.shape[0])
+                tj_eval_n = min(24, 2 * n_pairs, num_cands) if n_pairs > 0 else min(24, num_cands)
                 tj_scores = score_policies_unified(
                     critic=critic,
                     flat_params_batch=candidate_params[:tj_eval_n],
@@ -2037,11 +2367,17 @@ def train(argv=None):
                     horizon=args.traj_wm_horizon,
                     gamma=args.gamma,
                     discrete_stochastic=not deterministic,
+                    policy_specs=None if candidate_specs is None else candidate_specs[:tj_eval_n],
                 )
                 tj_r = pearson_corr(tj_scores, critic.transform_return(disc_returns_tensor[:tj_eval_n]))
 
             if collect_traj_transitions and traj_buffer is not None and trajectories:
-                traj_buffer.add_trajectories(trajectories, candidate_params, seed_group=iter_num)
+                traj_buffer.add_trajectories(
+                    trajectories,
+                    candidate_params,
+                    seed_group=iter_num,
+                    arch_dicts=cand_arch_dicts,
+                )
                 if len(traj_buffer) >= 4:
                     init_raw = traj_buffer.sample_init_obs(16, device=device)
                     if init_raw.shape[0] > 0:
@@ -2055,30 +2391,65 @@ def train(argv=None):
                     critic.set_probe_obs(normalize_obs_tensor(probe_raw, obs_mean, obs_std))
 
             if args.unified_pool or args.pop_gpi_stitch:
-                ep_n = rl_stoch_slice[0] if rl_stoch_slice[1] > rl_stoch_slice[0] else int(candidate_params.shape[0])
-                ep_sigs = (
-                    compute_action_signatures(
-                        candidate_params[:ep_n],
-                        ref_obs,
-                        policy_cls,
-                        policy_kwargs,
-                        env_info["action_type"],
-                        obs_mean,
-                        obs_std,
+                ep_n = rl_stoch_slice[0] if rl_stoch_slice[1] > rl_stoch_slice[0] else num_cands
+                if candidate_specs is not None:
+                    ep_sigs = (
+                        compute_action_signatures_hetero(
+                            candidate_specs[:ep_n],
+                            candidate_params[:ep_n],
+                            ref_obs,
+                            env_info["action_type"],
+                            obs_mean,
+                            obs_std,
+                        )
+                        if (ref_obs.shape[0] > 0 and world_model is None)
+                        else None
                     )
-                    if (ref_obs.shape[0] > 0 and world_model is None)
-                    else None
-                )
-                elite_pop.add_batch(candidate_params[:ep_n], returns_tensor[:ep_n], signatures=ep_sigs)
+                    elite_pop.add_batch(
+                        candidate_params[:ep_n],
+                        returns_tensor[:ep_n],
+                        signatures=ep_sigs,
+                        arch_dicts=cand_arch_dicts[:ep_n],
+                    )
+                else:
+                    ep_sigs = (
+                        compute_action_signatures(
+                            candidate_params[:ep_n],
+                            ref_obs,
+                            policy_cls,
+                            policy_kwargs,
+                            env_info["action_type"],
+                            obs_mean,
+                            obs_std,
+                        )
+                        if (ref_obs.shape[0] > 0 and world_model is None)
+                        else None
+                    )
+                    elite_pop.add_batch(candidate_params[:ep_n], returns_tensor[:ep_n], signatures=ep_sigs)
 
             # R21: Mid-episode policy switching (kept strictly separate from un-switched global J(theta)!)
             if use_switch and (not is_warmup) and encoder_cpu is None and traj_buffer is not None and args.switch_episodes > 0:
+                sw_spec = incumbent_spec if nas_enabled else graph_spec
+                sw_pscale = (
+                    (None if args.no_layerwise_scale else get_cached_param_scales(sw_spec))
+                    if nas_enabled
+                    else param_scale
+                )
                 max_carriers = min(16, max(10, int(args.elite_pop_size) // 2))
                 sw_pool_list = [theta.clone()]
                 if len(elite_pop) > 0:
-                    ep_mat = elite_pop.get_params_tensor(incumbent_theta=theta)
-                    for k_e in range(1, min(ep_mat.shape[0], max_carriers)):
-                        sw_pool_list.append(ep_mat[k_e].clone())
+                    if nas_enabled:
+                        inc_ad = arch_dict_from_spec(sw_spec)
+                        ep_pl, ep_adl = elite_pop.get_members_hetero(incumbent_theta=theta, incumbent_arch_dict=inc_ad)
+                        for k_e in range(1, len(ep_pl)):
+                            if len(sw_pool_list) >= max_carriers:
+                                break
+                            if ep_pl[k_e].shape == theta.shape and (ep_adl[k_e] is None or ep_adl[k_e] == inc_ad):
+                                sw_pool_list.append(ep_pl[k_e].clone())
+                    else:
+                        ep_mat = elite_pop.get_params_tensor(incumbent_theta=theta)
+                        for k_e in range(1, min(ep_mat.shape[0], max_carriers)):
+                            sw_pool_list.append(ep_mat[k_e].clone())
                 if rl_pop is not None:
                     rl_cur = rl_pop.get_params_cpu()
                     for k_r in range(rl_cur.shape[0]):
@@ -2088,10 +2459,13 @@ def train(argv=None):
                         sp = map_archive.sample_stepping_stone()
                         if sp is not None:
                             sw_pool_list.append(sp[1].clone())
-                top_k_cand = torch.topk(returns_tensor, k=min(3, returns_tensor.shape[0])).indices.tolist()
+                top_k_cand = torch.topk(returns_tensor, k=min(6 if nas_enabled else 3, returns_tensor.shape[0])).indices.tolist()
                 for ci in top_k_cand:
-                    if len(sw_pool_list) < max_carriers:
-                        sw_pool_list.append(candidate_params[int(ci)].clone())
+                    if len(sw_pool_list) >= max_carriers:
+                        break
+                    if candidate_specs is not None and candidate_specs[int(ci)].arch_key != sw_spec.arch_key:
+                        continue
+                    sw_pool_list.append(candidate_params[int(ci)].clone())
                 sw_pool_list = sw_pool_list[:max_carriers]
                 carrier_count = len(sw_pool_list)
 
@@ -2105,13 +2479,17 @@ def train(argv=None):
                         n_extra_rand = max(1, min(n_extra, n_extra_rand))
                     n_extra_mut = max(0, n_extra - n_extra_rand)
                     if n_extra_rand > 0:
-                        extra_r = make_random_policy_params(
-                            n_extra_rand,
-                            policy_kwargs,
-                            gains=(0.8, 1.0, math.sqrt(2.0)),
-                            output_gains=(0.05, 0.1, 0.25),
-                            output_bias_stds=(0.0, 0.05, 0.25, 0.5),
-                            policy_cls=policy_cls,
+                        extra_r = (
+                            make_random_policy_params_for_spec(sw_spec, count=n_extra_rand)
+                            if nas_enabled
+                            else make_random_policy_params(
+                                n_extra_rand,
+                                policy_kwargs,
+                                gains=(0.8, 1.0, math.sqrt(2.0)),
+                                output_gains=(0.05, 0.1, 0.25),
+                                output_bias_stds=(0.0, 0.05, 0.25, 0.5),
+                                policy_cls=policy_cls,
+                            )
                         )
                         for ei in range(extra_r.shape[0]):
                             sw_pool_list.append(extra_r[ei])
@@ -2120,9 +2498,9 @@ def train(argv=None):
                         mut_sw = generate_constant_energy_subset_mutations(
                             parents=carrier_mat,
                             num_mutations=n_extra_mut,
-                            graph_spec=graph_spec,
+                            graph_spec=sw_spec,
                             sigma0=args.subset_mutation_sigma,
-                            param_scale=param_scale,
+                            param_scale=sw_pscale,
                             p_min=1.0 if args.no_subset_mutations else None,
                             sigma_min=args.subset_sigma_min,
                             sigma_max=args.subset_sigma_max,
@@ -2133,8 +2511,8 @@ def train(argv=None):
                 sw_pool = torch.stack(sw_pool_list, dim=0)
                 sw_trajs, sw_rets = rollout_manager.rollout_switched(
                     pool_params_cpu=sw_pool,
-                    layer_dims=graph_spec.layer_dims,
-                    activation=graph_spec.activation,
+                    layer_dims=sw_spec.layer_dims,
+                    activation=sw_spec.activation,
                     num_episodes=args.switch_episodes,
                     switch_mode=args.switch_mode,
                     switch_interval=args.switch_interval,
@@ -2156,6 +2534,8 @@ def train(argv=None):
                     obs_mean=obs_mean,
                     obs_std=obs_std,
                     traj_gamma=args.gamma,
+                    skip_connections=sw_spec.skip_connections,
+                    pool_spec=sw_spec if nas_enabled else None,
                 )
                 if sw_rets:
                     last_switch_eval = float(np.mean(sw_rets))
@@ -2171,6 +2551,7 @@ def train(argv=None):
                         bootstrap_mode=args.switch_bootstrap,
                         gamma=args.gamma,
                         switch_lambda=args.switch_lambda,
+                        pool_spec=sw_spec if nas_enabled else None,
                     )
                     if args.switch_distill:
                         ref_bar = float(returns_tensor[idx_anchor].item()) if idx_anchor >= 0 else float(returns_tensor.mean().item())
@@ -2192,11 +2573,14 @@ def train(argv=None):
                                 action_type=env_info["action_type"],
                                 action_dim=action_dim,
                                 device=device,
-                                param_scale=param_scale,
+                                param_scale=sw_pscale,
+                                target_spec=sw_spec if nas_enabled else None,
                             )
+                            pending_distill_spec = sw_spec
 
-            replay_buffer.add_batch(candidate_params, returns_tensor)
-            if (not args.no_map_elites) and ep_lengths is not None:
+            if candidate_specs is None:
+                replay_buffer.add_batch(candidate_params, returns_tensor)
+            if (not args.no_map_elites) and ep_lengths is not None and candidate_specs is None:
                 map_archive.add_batch(
                     flat_params=candidate_params,
                     returns=returns_tensor,
@@ -2323,11 +2707,14 @@ def train(argv=None):
                 if iter_best_ret > warmup_best_ret and iter_best_ret > template_ret + 0.5 * max(warmup_std, 1e-4):
                     warmup_best_ret = iter_best_ret
                     theta = candidate_params[iter_best_idx].clone()
+                    if candidate_specs is not None:
+                        incumbent_spec = candidate_specs[iter_best_idx]
+                        v_mom = torch.zeros_like(theta)
                 if bdescs is not None:
                     diversity_archive.add_state_desc(bdescs[iter_best_idx])
                     diversity_archive.add_state_desc(bdescs.mean(axis=0))
                 # At end of warmup, seed archive with theta and branch theta_exp to the most behaviorally distinct policy.
-                if iter_num == warmup_iters - 1 and ref_obs.shape[0] > 0 and world_model is None:
+                if (not nas_enabled) and iter_num == warmup_iters - 1 and ref_obs.shape[0] > 0 and world_model is None:
                     theta_sig = compute_action_signatures(
                         theta, ref_obs, policy_cls, policy_kwargs, env_info["action_type"], obs_mean, obs_std
                     )[0]
@@ -2387,12 +2774,19 @@ def train(argv=None):
                             crn_eps = max(1, int(args.crn_verify_episodes))
                             win_abs_idx = cand_abs_indices[0]
                             cand_theta = candidate_params[win_abs_idx].clone()
+                            cand_spec = candidate_specs[win_abs_idx] if candidate_specs is not None else incumbent_spec
                             confirmed = True
                             if args.episodes_per_policy < crn_eps and encoder_cpu is None:
                                 cand_stack = [candidate_params[idx_c].clone() for idx_c in cand_abs_indices] + [theta]
+                                crn_per_specs = (
+                                    [arch_dict_from_spec(candidate_specs[idx_c]) for idx_c in cand_abs_indices]
+                                    + [arch_dict_from_spec(incumbent_spec)]
+                                    if candidate_specs is not None
+                                    else None
+                                )
                                 _, ver_rets, ver_ep_rets = rollout_manager.rollout_flat(
-                                    flat_params_cpu=torch.stack(cand_stack, dim=0),
-                                    layer_dims=None if cnn_kwargs is not None else graph_spec.layer_dims,
+                                    flat_params_cpu=cand_stack if candidate_specs is not None else torch.stack(cand_stack, dim=0),
+                                    layer_dims=None if (cnn_kwargs is not None or candidate_specs is not None) else graph_spec.layer_dims,
                                     activation=graph_spec.activation,
                                     deterministic=deterministic,
                                     episodes_per_policy=crn_eps,
@@ -2407,6 +2801,8 @@ def train(argv=None):
                                     cnn_kwargs=cnn_kwargs,
                                     obs_mean=obs_mean,
                                     obs_std=obs_std,
+                                    skip_connections=graph_spec.skip_connections,
+                                    per_policy_specs=crn_per_specs,
                                 )
                                 inc_slot = len(cand_abs_indices)
                                 inc_ver_ret = float(ver_rets[inc_slot])
@@ -2430,6 +2826,7 @@ def train(argv=None):
                                             best_score = lcb_d
                                             win_abs_idx = abs_i
                                             cand_theta = candidate_params[abs_i].clone()
+                                            cand_spec = candidate_specs[abs_i] if candidate_specs is not None else incumbent_spec
                                             confirmed = True
                                     else:
                                         gain = float(ver_rets[c_slot]) - inc_ver_ret
@@ -2437,10 +2834,18 @@ def train(argv=None):
                                             best_score = gain
                                             win_abs_idx = abs_i
                                             cand_theta = candidate_params[abs_i].clone()
+                                            cand_spec = candidate_specs[abs_i] if candidate_specs is not None else incumbent_spec
                                             confirmed = True
                             if confirmed:
                                 theta = cand_theta
-                                v_mom.mul_(0.5)
+                                if candidate_specs is not None:
+                                    incumbent_spec = cand_spec
+                                    if v_mom.shape != theta.shape:
+                                        v_mom = torch.zeros_like(theta)
+                                    else:
+                                        v_mom.mul_(0.5)
+                                else:
+                                    v_mom.mul_(0.5)
                                 if distill_slice[0] <= win_abs_idx < distill_slice[1]:
                                     distill_wins += 1
                                     if rl_pop is not None:
@@ -2525,6 +2930,7 @@ def train(argv=None):
                             cnn_kwargs=cnn_kwargs,
                             obs_mean=obs_mean,
                             obs_std=obs_std,
+                            skip_connections=graph_spec.skip_connections,
                         )
                         replay_buffer.add_batch(
                             ls_cands[1:3],
@@ -2548,7 +2954,7 @@ def train(argv=None):
                         theta, v_mom = theta_full, v_full
 
                 # Update diversity archive with main exploiter trajectory every 2 iters.
-                if (post_iter % 2 == 0) and ref_obs.shape[0] > 0 and world_model is None:
+                if (not nas_enabled) and (post_iter % 2 == 0) and ref_obs.shape[0] > 0 and world_model is None:
                     theta_sig = compute_action_signatures(
                         theta, ref_obs, policy_cls, policy_kwargs, env_info["action_type"], obs_mean, obs_std
                     )[0]
@@ -2691,6 +3097,7 @@ def train(argv=None):
                             cnn_kwargs=cnn_kwargs,
                             obs_mean=obs_mean,
                             obs_std=obs_std,
+                            skip_connections=graph_spec.skip_connections,
                         )
                         if ver_rets[0] > ver_rets[1] + max(5.0, 0.03 * abs(ver_rets[1])):
                             # Archive old theta basin, reward curiosity score, promote explorer, and reseed this emitter!
@@ -2762,21 +3169,26 @@ def train(argv=None):
                     if use_switch
                     else ""
                 )
+                nas_tag = ""
+                if nas_enabled:
+                    n_u_archs = len({str(m.get("arch_dict")) for m in elite_pop.members}) if len(elite_pop) > 0 else 1
+                    nas_tag = f" nas={format_arch_short(incumbent_spec)}({n_u_archs}a)"
                 print(
                     f"[iter {iter_num:03d}] mean={float(returns_tensor.mean()):7.1f} "
                     f"elite={elite_m:7.1f} local={pair_m:7.1f} fresh={fresh_m:7.1f} rand={rand_m:7.1f} "
                     f"best_opt={best_return:7.1f} | c_loss={critic_loss_avg:.3f} "
-                    f"oos_r={oos_r:+.3f} ema_r={ema_oos_r:+.2f} gt_wins={gt_wins:2d}{tj_tag}{rl_tag}{sw_tag} "
-                    f"arch={len(diversity_archive):3d}{qd_tag} | buf={len(replay_buffer)}",
+                    f"oos_r={oos_r:+.3f} ema_r={ema_oos_r:+.2f} gt_wins={gt_wins:2d}{tj_tag}{rl_tag}{sw_tag}{nas_tag} "
+                    f"arch={len(diversity_archive):3d}{qd_tag} | buf={len(traj_buffer) if nas_enabled and traj_buffer is not None else len(replay_buffer)}",
                     flush=True,
                 )
 
             last_completed_iter = iter_num
             if should_eval:
+                eval_kwargs = policy_kwargs_from_spec(incumbent_spec) if nas_enabled else policy_kwargs
                 eval_mean, eval_std, _ = evaluate_policy(
                     rollout_manager=rollout_manager,
                     flat_params=theta,
-                    template_kwargs=policy_kwargs,
+                    template_kwargs=eval_kwargs,
                     env_info=env_info,
                     episodes=args.eval_episodes,
                     encoder_model=encoder_cpu,
@@ -2788,16 +3200,19 @@ def train(argv=None):
                     obs_mean=obs_mean,
                     obs_std=obs_std,
                 )
+                arch_eval_str = f" arch={format_arch_short(incumbent_spec)}" if nas_enabled else ""
                 print(
                     f"  -> EVAL theta ({args.eval_episodes} eps, "
-                    f"{'det' if deterministic else 'stoch'}): "
+                    f"{'det' if deterministic else 'stoch'}{arch_eval_str}): "
                     f"mean={eval_mean:.2f} std={eval_std:.2f}",
                     flush=True,
                 )
-                replay_buffer.add_batch(theta.unsqueeze(0), torch.tensor([eval_mean], dtype=torch.float32))
+                if not nas_enabled:
+                    replay_buffer.add_batch(theta.unsqueeze(0), torch.tensor([eval_mean], dtype=torch.float32))
                 if eval_mean > best_eval_return:
                     best_eval_return = eval_mean
                     best_eval_params = theta.clone()
+                    best_eval_spec = incumbent_spec
                     if args.save_dir:
                         torch.save(_build_checkpoint(iter_num + 1), os.path.join(args.save_dir, "best_checkpoint.pt"))
                 if eval_mean >= solve_return:

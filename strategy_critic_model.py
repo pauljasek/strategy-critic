@@ -1,5 +1,7 @@
 import copy
 import math
+from typing import Sequence
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -54,6 +56,8 @@ def batched_policy_action_dist(
     else:
         h = norm_obs
     num_w = len(spatial_blocks)
+    skips = getattr(spec, "incoming_skips", None)
+    h_cache = [h] if skips else None
     for l_idx, w4 in enumerate(spatial_blocks):
         w = w4.squeeze(-1)  # [B, out, in]
         ls, le = spec.layer_offsets[l_idx + 1]
@@ -61,6 +65,13 @@ def batched_policy_action_dist(
         h = torch.einsum("boi,bmi->bmo", w, h) + bias
         if l_idx < num_w - 1:
             h = _apply_policy_activation(h, spec.activation)
+            if h_cache is not None:
+                srcs = skips.get(l_idx + 1)
+                if srcs:
+                    for s_l in srcs:
+                        h = h + h_cache[s_l]
+        if h_cache is not None:
+            h_cache.append(h)
     if action_type == "continuous":
         return torch.tanh(h)
     return F.softmax(h / max(float(temperature), 0.1), dim=-1)
@@ -80,6 +91,8 @@ def compute_node_probe_features(
     b_size = node_biases.shape[0]
     h = probe_obs.to(device=node_biases.device, dtype=node_biases.dtype).unsqueeze(0).expand(b_size, -1, -1)
     num_w = len(spatial_weight_blocks)
+    skips = getattr(spec, "incoming_skips", None)
+    h_cache = [h] if skips else None
     feats: list[torch.Tensor] = []
     for l_idx, w4 in enumerate(spatial_weight_blocks):
         w = w4.squeeze(-1)  # [B, out, in]
@@ -87,6 +100,13 @@ def compute_node_probe_features(
         bias = node_biases[:, ls:le].unsqueeze(1)
         pre = torch.einsum("boi,bmi->bmo", w, h) + bias
         act = _apply_policy_activation(pre, spec.activation) if l_idx < num_w - 1 else pre
+        if l_idx < num_w - 1 and h_cache is not None:
+            srcs = skips.get(l_idx + 1)
+            if srcs:
+                for s_l in srcs:
+                    act = act + h_cache[s_l]
+        if h_cache is not None:
+            h_cache.append(act)
         m_act = act.mean(dim=1)
         s_act = torch.sqrt(act.var(dim=1, unbiased=False) + 1e-5)
         sat = torch.tanh(pre.abs() / 2.5).mean(dim=1)
@@ -152,29 +172,49 @@ class NodeEncoder(nn.Module):
 
     Hidden conv channels and hidden MLP neurons carry NO index embedding and NO constant layer offset,
     preserving exact channel/neuron permutation invariance and preventing W @ const row-sum noise.
+    When `arch_agnostic=True`, bias and probe projections are shared across depths so one encoder handles
+    arbitrary depths, hidden widths, and residual skip graphs for the same (obs_dim, action_dim).
     """
 
-    def __init__(self, spec: PolicyGraphSpec, d_model: int, use_node_probes: bool = False):
+    def __init__(
+        self,
+        spec: PolicyGraphSpec,
+        d_model: int,
+        use_node_probes: bool = False,
+        arch_agnostic: bool = False,
+    ):
         super().__init__()
         self.spec = spec
         self.d_model = d_model
         self.use_node_probes = bool(use_node_probes)
+        self.arch_agnostic = bool(arch_agnostic)
 
         self.input_id_emb = nn.Embedding(spec.layer_dims[0], d_model)
         self.output_id_emb = nn.Embedding(spec.layer_dims[-1], d_model)
         nn.init.orthogonal_(self.input_id_emb.weight)
         nn.init.orthogonal_(self.output_id_emb.weight)
 
-        num_non_input = spec.num_layers - 1
-        self.bias_lin_vec = nn.Parameter(torch.randn(num_non_input, 1, d_model) * 0.5)
-        self.bias_asinh_vec = nn.Parameter(torch.randn(num_non_input, 1, d_model) * 0.25)
-
-        if self.use_node_probes:
-            self.probe_projs = nn.ModuleList([nn.Linear(3, d_model, bias=False) for _ in range(num_non_input)])
-            for p in self.probe_projs:
-                nn.init.normal_(p.weight, std=0.05)
+        if self.arch_agnostic:
+            self.bias_lin_vec = nn.Parameter(torch.randn(1, 1, d_model) * 0.5)
+            self.bias_asinh_vec = nn.Parameter(torch.randn(1, 1, d_model) * 0.25)
+            if self.use_node_probes:
+                self.probe_proj = nn.Linear(3, d_model, bias=False)
+                nn.init.normal_(self.probe_proj.weight, std=0.05)
+                self.probe_projs = None
+            else:
+                self.probe_proj = None
+                self.probe_projs = None
         else:
-            self.probe_projs = None
+            num_non_input = spec.num_layers - 1
+            self.bias_lin_vec = nn.Parameter(torch.randn(num_non_input, 1, d_model) * 0.5)
+            self.bias_asinh_vec = nn.Parameter(torch.randn(num_non_input, 1, d_model) * 0.25)
+            self.probe_proj = None
+            if self.use_node_probes:
+                self.probe_projs = nn.ModuleList([nn.Linear(3, d_model, bias=False) for _ in range(num_non_input)])
+                for p in self.probe_projs:
+                    nn.init.normal_(p.weight, std=0.05)
+            else:
+                self.probe_projs = None
 
         self.cls_token = nn.Parameter(torch.zeros(1, 1, d_model))
         nn.init.normal_(self.cls_token, std=0.05)
@@ -183,23 +223,42 @@ class NodeEncoder(nn.Module):
         self,
         node_biases: torch.Tensor,
         probe_feats: list[torch.Tensor] | None = None,
+        spec: PolicyGraphSpec | None = None,
     ) -> torch.Tensor:
+        active_spec = self.spec if spec is None else spec
         batch_size = node_biases.shape[0]
-        in_s, in_e = self.spec.layer_offsets[0]
-        out_s, out_e = self.spec.layer_offsets[-1]
+        device = node_biases.device
+        in_s, in_e = active_spec.layer_offsets[0]
+        out_s, out_e = active_spec.layer_offsets[-1]
 
         cls = self.cls_token.expand(batch_size, -1, -1)
-        h_in = self.input_id_emb(self.spec.node_input_ids[in_s:in_e]).unsqueeze(0).expand(batch_size, -1, -1)
+        in_ids = active_spec.node_input_ids[in_s:in_e].to(device=device)
+        out_ids = active_spec.node_output_ids[out_s:out_e].to(device=device)
+        h_in = self.input_id_emb(in_ids).unsqueeze(0).expand(batch_size, -1, -1)
+
+        if self.arch_agnostic:
+            b_all = node_biases[:, in_e:].unsqueeze(-1)
+            b_enc_all = b_all * self.bias_lin_vec + torch.asinh(b_all) * self.bias_asinh_vec
+            if self.probe_proj is not None and probe_feats is not None:
+                p_cat = torch.cat(probe_feats, dim=1)
+                b_enc_all = b_enc_all + self.probe_proj(p_cat)
+            out_dim = out_e - out_s
+            out_emb = self.output_id_emb(out_ids).unsqueeze(0)
+            if b_enc_all.shape[1] > out_dim:
+                h_hid = b_enc_all[:, :-out_dim, :]
+                h_out = b_enc_all[:, -out_dim:, :] + out_emb
+                return torch.cat([cls, h_in, h_hid, h_out], dim=1)
+            return torch.cat([cls, h_in, b_enc_all + out_emb], dim=1)
 
         parts = [cls, h_in]
-        for layer_idx in range(1, self.spec.num_layers):
-            ls, le = self.spec.layer_offsets[layer_idx]
+        for layer_idx in range(1, active_spec.num_layers):
+            ls, le = active_spec.layer_offsets[layer_idx]
             b = node_biases[:, ls:le].unsqueeze(-1)
             b_enc = b * self.bias_lin_vec[layer_idx - 1] + torch.asinh(b) * self.bias_asinh_vec[layer_idx - 1]
             if self.probe_projs is not None and probe_feats is not None:
                 b_enc = b_enc + self.probe_projs[layer_idx - 1](probe_feats[layer_idx - 1])
-            if layer_idx == self.spec.num_layers - 1:
-                out_emb = self.output_id_emb(self.spec.node_output_ids[out_s:out_e]).unsqueeze(0)
+            if layer_idx == active_spec.num_layers - 1:
+                out_emb = self.output_id_emb(out_ids).unsqueeze(0)
                 parts.append(out_emb + b_enc)
             else:
                 parts.append(b_enc)
@@ -790,6 +849,188 @@ class HierarchicalGraphTransformerBlock(nn.Module):
         return h_layers, cls_token, updated_layer_tokens
 
 
+class FastGraphTransformerBlock(nn.Module):
+    """Fast, 100% Architecture-Agnostic Graph Transformer block for ResNets and Critic-Guided NAS.
+
+    Key upgrades over HierarchicalGraphTransformerBlock:
+      1. Topology-agnostic shared projections across ALL depths L, hidden widths n_l, and residual skips (src -> dst).
+      2. Fused signed + edge-magnitude forward (0->L-1) & backward (L-1->0) bmm sweep with exact identity residual
+         skip pass-through (zero-init residual blocks pass messages cleanly through).
+      3. Single-tensor Attentive Layer Pooling (replaces per-layer 4-head CrossAttn loop).
+      4. Fused FiLM / AdaLN Global Broadcast + single-tensor node FFN on [B, N, d] (~2-2.5x faster on CPU).
+    Strictly hidden-neuron permutation equivariant (<1e-5) across arbitrary MLP & Residual-MLP topologies.
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        num_heads: int,
+        num_layer_tokens: int = 2,
+        ffn_mult: int = 2,
+        dropout: float = 0.0,
+    ):
+        super().__init__()
+        self.d_model = d_model
+        self.num_heads = num_heads
+        self.num_layer_tokens = num_layer_tokens
+        self.resid_drop = nn.Dropout(dropout)
+
+        # 1. Shared fused signed + edge-magnitude linear projections (1 BLAS call per direction per layer!)
+        self.fwd_proj = nn.Linear(d_model, 2 * d_model, bias=False)
+        self.bwd_proj = nn.Linear(d_model, 2 * d_model, bias=False)
+        with torch.no_grad():
+            nn.init.orthogonal_(self.fwd_proj.weight[:d_model], gain=0.8)
+            nn.init.orthogonal_(self.fwd_proj.weight[d_model:], gain=0.25)
+            nn.init.orthogonal_(self.bwd_proj.weight[:d_model], gain=0.8)
+            nn.init.orthogonal_(self.bwd_proj.weight[d_model:], gain=0.25)
+        self.mp_scale = nn.Parameter(torch.full((d_model,), 1.0))
+        self.skip_bwd_scale = nn.Parameter(torch.full((d_model,), 0.5))
+
+        # 2. Single-tensor Attentive Layer Pooling (O(N * K), zero per-layer QKV loop)
+        self.norm_pool = nn.LayerNorm(d_model)
+        self.pool_logits = nn.Linear(d_model, num_layer_tokens, bias=False)
+        self.pool_val = nn.Linear(d_model, d_model, bias=False)
+        self.pool_scale = nn.Parameter(torch.full((d_model,), 0.5))
+
+        # 3. Global Self-Attention over [CLS] + all layer summary tokens (tiny O((L*K+1)^2))
+        self.norm_global1 = nn.LayerNorm(d_model)
+        self.global_attn = _MultiHeadCrossAttn(d_model, num_heads, dropout=dropout)
+        self.global_scale = nn.Parameter(torch.full((d_model,), 0.5))
+        self.norm_global2 = nn.LayerNorm(d_model)
+        self.global_ffn = nn.Sequential(
+            nn.Linear(d_model, d_model * ffn_mult),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(d_model * ffn_mult, d_model),
+            nn.Dropout(dropout),
+        )
+        self.global_ffn_scale = nn.Parameter(torch.full((d_model,), 0.3))
+
+        # 4. Fused FiLM Global Broadcast + Single-Tensor Node FFN on [B, N, d]
+        self.norm_bcast = nn.LayerNorm(d_model)
+        self.film_proj = nn.Linear(2 * d_model, 2 * d_model)
+        nn.init.zeros_(self.film_proj.bias)
+        nn.init.normal_(self.film_proj.weight, std=0.05)
+        self.bcast_scale = nn.Parameter(torch.full((d_model,), 0.25))
+
+        self.norm_node_ffn = nn.LayerNorm(d_model)
+        self.node_ffn = nn.Sequential(
+            nn.Linear(d_model, d_model * ffn_mult),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(d_model * ffn_mult, d_model),
+            nn.Dropout(dropout),
+        )
+        self.node_ffn_scale = nn.Parameter(torch.full((d_model,), 0.25))
+
+    def forward(
+        self,
+        h_layers: list[torch.Tensor],
+        cls_token: torch.Tensor,
+        layer_tokens: torch.Tensor,
+        spatial_weight_blocks: list[torch.Tensor],
+        spec: PolicyGraphSpec,
+        precomp_weights: tuple[list[torch.Tensor], list[torch.Tensor], list[torch.Tensor], list[torch.Tensor]] | None = None,
+        node_lids: torch.Tensor | None = None,
+    ) -> tuple[list[torch.Tensor], torch.Tensor, torch.Tensor]:
+        """Forward pass over arbitrary MLP / Residual-MLP spec.
+
+        Args:
+            h_layers: list of length L, each [B, n_l, d_model]
+            cls_token: [B, 1, d_model]
+            layer_tokens: [B, L, K, d_model]
+            spatial_weight_blocks: list of length L-1, each [B, out, in, spatial]
+            spec: active PolicyGraphSpec for this batch
+        """
+        h_layers = list(h_layers)
+        mp_bound = 4.0
+        mp_s = self.mp_scale.view(1, 1, -1)
+        num_w = spec.num_weight_layers
+        in_skips = spec.incoming_skips
+        out_skips = spec.outgoing_skips
+
+        if precomp_weights is None:
+            w_fwd_list, w_bwd_list, w_mag_fwd_list, w_mag_bwd_list = [], [], [], []
+            for idx in range(num_w):
+                sl = spec.param_slices[idx]
+                w4 = spatial_weight_blocks[idx]
+                w2 = w4.squeeze(-1) if sl.spatial_size == 1 else w4.mean(dim=-1) * math.sqrt(sl.spatial_size)
+                w_abs = w2.abs()
+                w_fwd_list.append(w2)
+                w_bwd_list.append(w2.transpose(-1, -2))
+                w_mag_fwd_list.append(w_abs * (1.0 / math.sqrt(max(sl.in_dim, 1))))
+                w_mag_bwd_list.append(w_abs.transpose(-1, -2) * (1.0 / math.sqrt(max(sl.out_dim, 1))))
+        else:
+            w_fwd_list, w_bwd_list, w_mag_fwd_list, w_mag_bwd_list = precomp_weights
+
+        # (a) Sequential layer-ordered forward (0 -> L-1) sweep with exact identity skip pass-through
+        for idx in range(num_w):
+            p_s, p_m = self.fwd_proj(h_layers[idx]).chunk(2, dim=-1)
+            raw_fwd = torch.bmm(w_fwd_list[idx], p_s) + torch.bmm(w_mag_fwd_list[idx], p_m)
+            delta = self.resid_drop(mp_bound * torch.tanh(raw_fwd / mp_bound) * mp_s)
+            dst = idx + 1
+            h_dst = h_layers[dst] + delta
+            if in_skips:
+                srcs = in_skips.get(dst)
+                if srcs:
+                    for s_l in srcs:
+                        h_dst = h_dst + h_layers[s_l]
+            h_layers[dst] = h_dst
+
+        # (b) Sequential layer-ordered backward (L-1 -> 0) sweep with bounded skip return
+        sb_s = self.skip_bwd_scale.view(1, 1, -1)
+        for idx in range(num_w - 1, -1, -1):
+            p_s, p_m = self.bwd_proj(h_layers[idx + 1]).chunk(2, dim=-1)
+            raw_bwd = torch.bmm(w_bwd_list[idx], p_s) + torch.bmm(w_mag_bwd_list[idx], p_m)
+            h_src = h_layers[idx] + self.resid_drop(mp_bound * torch.tanh(raw_bwd / mp_bound) * mp_s)
+            if out_skips:
+                dsts = out_skips.get(idx)
+                if dsts:
+                    for d_l in dsts:
+                        h_src = h_src + mp_bound * torch.tanh(h_layers[d_l] / mp_bound) * sb_s
+            h_layers[idx] = h_src
+
+        # (c) Fused single-tensor Attentive Layer Pooling ([B, N, d] -> [B, L, K, d])
+        b_size = cls_token.shape[0]
+        h_all = torch.cat(h_layers, dim=1)  # [B, N, d]
+        h_pnorm = self.norm_pool(h_all)
+        logits_all = self.pool_logits(h_pnorm)  # [B, N, K]
+        vals_all = self.pool_val(h_pnorm)       # [B, N, d]
+
+        pooled_layers = []
+        for ls, le in spec.layer_offsets:
+            w_l = torch.softmax(logits_all[:, ls:le, :], dim=1)  # [B, n_l, K]
+            pooled_layers.append(torch.bmm(w_l.transpose(1, 2), vals_all[:, ls:le, :]))  # [B, K, d]
+        pooled_stack = torch.stack(pooled_layers, dim=1)  # [B, L, K, d]
+        layer_tokens = layer_tokens + pooled_stack * self.pool_scale.view(1, 1, 1, -1)
+
+        # (d) Global Self-Attention over [CLS, all layer summary tokens]
+        k_tok = self.num_layer_tokens
+        n_lay = spec.num_layers
+        global_seq = torch.cat([cls_token, layer_tokens.reshape(b_size, n_lay * k_tok, self.d_model)], dim=1)
+        g_norm = self.norm_global1(global_seq)
+        global_seq = global_seq + self.global_attn(g_norm, g_norm) * self.global_scale.view(1, 1, -1)
+        global_seq = global_seq + self.global_ffn(self.norm_global2(global_seq)) * self.global_ffn_scale.view(1, 1, -1)
+
+        cls_token = global_seq[:, :1, :]
+        layer_tokens = global_seq[:, 1:, :].view(b_size, n_lay, k_tok, self.d_model)
+
+        # (e) Fused FiLM Global Broadcast + Single-Tensor Node FFN on [B, N, d]
+        cls_exp = cls_token.expand(b_size, n_lay, -1)
+        lay_ctx = torch.cat([cls_exp, layer_tokens.mean(dim=2)], dim=-1)  # [B, L, 2*d]
+        gamma_l, beta_l = self.film_proj(lay_ctx).chunk(2, dim=-1)        # each [B, L, d]
+        if node_lids is None:
+            node_lids = spec.node_layer_ids.to(device=h_all.device)
+        gamma_n = gamma_l[:, node_lids, :]                                # [B, N, d]
+        beta_n = beta_l[:, node_lids, :]                                  # [B, N, d]
+
+        h_all = h_all + (self.norm_bcast(h_all) * (1.0 + gamma_n) + beta_n) * self.bcast_scale.view(1, 1, -1)
+        h_all = h_all + self.node_ffn(self.norm_node_ffn(h_all)) * self.node_ffn_scale.view(1, 1, -1)
+
+        out_layers = [h_all[:, ls:le, :] for (ls, le) in spec.layer_offsets]
+        return out_layers, cls_token, layer_tokens
+
+
 class StateActionQHead(nn.Module):
     """Unified multi-head state-action readout Q_psi(s, a, theta) conditioned on StrategyCriticModel's policy readout.
 
@@ -1100,9 +1341,9 @@ class StrategyCriticModel(nn.Module):
         super().__init__()
         if return_transform not in ("raw", "symlog", "log1p"):
             raise ValueError(f"Unsupported return_transform '{return_transform}'. Choose 'symlog', 'raw', or 'log1p'.")
-        if critic_arch not in ("flat_gt", "seq_gt", "hier_gt", "bipartite_gt"):
+        if critic_arch not in ("flat_gt", "seq_gt", "hier_gt", "bipartite_gt", "fast_gt"):
             raise ValueError(
-                f"Unsupported critic_arch '{critic_arch}'. Choose 'flat_gt', 'seq_gt', 'hier_gt', or 'bipartite_gt'."
+                f"Unsupported critic_arch '{critic_arch}'. Choose 'flat_gt', 'seq_gt', 'hier_gt', 'bipartite_gt', or 'fast_gt'."
             )
 
         self.graph_spec = graph_spec
@@ -1123,14 +1364,36 @@ class StrategyCriticModel(nn.Module):
         self.state_action_dim = int(state_action_dim)
         self.state_action_type = str(state_action_type)
         self.dueling_state_head = bool(dueling_state_head)
+        self.is_fast_gt = critic_arch == "fast_gt"
+        self.is_hierarchical = critic_arch in ("hier_gt", "bipartite_gt")
 
-        self.node_encoder = NodeEncoder(graph_spec, d_model=d_model, use_node_probes=self.use_node_probes)
+        self.node_encoder = NodeEncoder(
+            graph_spec,
+            d_model=d_model,
+            use_node_probes=self.use_node_probes,
+            arch_agnostic=self.is_fast_gt,
+        )
         if self.use_node_probes:
             self.register_buffer("probe_obs", torch.zeros(self.num_probe_states, graph_spec.layer_dims[0], dtype=torch.float32))
             self.register_buffer("probe_obs_valid", torch.tensor(0, dtype=torch.long))
-        self.is_hierarchical = critic_arch in ("hier_gt", "bipartite_gt")
 
-        if self.is_hierarchical:
+        if self.is_fast_gt:
+            self.edge_encoder = None
+            # Single shared layer-token template broadcast to ANY policy depth L
+            self.layer_summary_init = nn.Parameter(torch.randn(1, self.num_layer_tokens, d_model) * 0.05)
+            self.blocks = nn.ModuleList(
+                [
+                    FastGraphTransformerBlock(
+                        d_model=d_model,
+                        num_heads=num_heads,
+                        num_layer_tokens=self.num_layer_tokens,
+                        ffn_mult=ffn_mult,
+                        dropout=dropout,
+                    )
+                    for _ in range(num_layers)
+                ]
+            )
+        elif self.is_hierarchical:
             use_bip = critic_arch == "bipartite_gt"
             self.edge_encoder = EdgeEncoder(graph_spec, d_edge=d_edge) if use_bip else None
             self.layer_summary_init = nn.Parameter(
@@ -1175,15 +1438,23 @@ class StrategyCriticModel(nn.Module):
         self.input_readout_proj = nn.Linear(d_model, self.d_io) if self.d_io < d_model else nn.Identity()
         self.output_readout_proj = nn.Linear(d_model, self.d_io) if self.d_io < d_model else nn.Identity()
 
-        num_hidden_layers = graph_spec.num_layers - 2
-        hier_tok_dim = (graph_spec.num_layers * self.num_layer_tokens * d_model) if self.is_hierarchical else 0
-        readout_dim = (
-            d_model
-            + hier_tok_dim
-            + graph_spec.layer_dims[0] * self.d_io
-            + graph_spec.layer_dims[-1] * self.d_io
-            + 2 * num_hidden_layers * d_model
-        )
+        if self.is_fast_gt:
+            # 100% fixed-size IO-anchored readout independent of policy depth, hidden widths, and skip connections!
+            readout_dim = (
+                3 * d_model
+                + graph_spec.layer_dims[0] * self.d_io
+                + graph_spec.layer_dims[-1] * self.d_io
+            )
+        else:
+            num_hidden_layers = graph_spec.num_layers - 2
+            hier_tok_dim = (graph_spec.num_layers * self.num_layer_tokens * d_model) if self.is_hierarchical else 0
+            readout_dim = (
+                d_model
+                + hier_tok_dim
+                + graph_spec.layer_dims[0] * self.d_io
+                + graph_spec.layer_dims[-1] * self.d_io
+                + 2 * num_hidden_layers * d_model
+            )
         self.readout_dim = readout_dim
         head_hidden = max(64, d_model * 3)
         use_state_head = bool(self.enable_state_critic and self.state_obs_dim > 0 and self.state_action_dim > 0)
@@ -1320,24 +1591,67 @@ class StrategyCriticModel(nn.Module):
         for p, pt in zip(self.state_q_head.parameters(), self.state_q_target.parameters()):
             pt.data.mul_(1.0 - tau).add_(p.data, alpha=tau)
 
-    def encode_policy(self, flat_params: torch.Tensor) -> torch.Tensor:
-        """Compute the permutation-invariant Graph Transformer readout embedding [B, D_readout]."""
-        node_biases, spatial_weight_blocks = self.graph_spec.unpack_to_spatial_graph(flat_params)
+    def encode_policy(
+        self,
+        flat_params: torch.Tensor,
+        spec: PolicyGraphSpec | None = None,
+    ) -> torch.Tensor:
+        """Compute the permutation-invariant Graph Transformer readout embedding [B, D_readout].
+
+        When `critic_arch == 'fast_gt'`, accepts ANY `spec` with matching `(obs_dim, action_dim)` —
+        supporting arbitrary hidden depths, widths, and residual skip connections with a fixed readout_dim.
+        """
+        active_spec = self.graph_spec if spec is None else spec
+        node_biases, spatial_weight_blocks = active_spec.unpack_to_spatial_graph(flat_params)
         probe_feats = None
         if self.use_node_probes and int(self.probe_obs_valid.item()) > 0:
-            probe_feats = compute_node_probe_features(node_biases, spatial_weight_blocks, self.graph_spec, self.probe_obs)
-        x = self.node_encoder(node_biases, probe_feats=probe_feats)
+            probe_feats = compute_node_probe_features(node_biases, spatial_weight_blocks, active_spec, self.probe_obs)
+        x = self.node_encoder(node_biases, probe_feats=probe_feats, spec=active_spec)
         batch_size = x.shape[0]
+
+        if self.is_fast_gt:
+            cls_token = x[:, :1, :]
+            h_layers = [x[:, ls:le, :] for (ls, le) in active_spec.seq_layer_offsets]
+            layer_tokens = self.layer_summary_init.unsqueeze(0).expand(batch_size, active_spec.num_layers, -1, -1)
+            w_fwd_list, w_bwd_list, w_mag_fwd_list, w_mag_bwd_list = [], [], [], []
+            for idx in range(active_spec.num_weight_layers):
+                sl = active_spec.param_slices[idx]
+                w4 = spatial_weight_blocks[idx]
+                w2 = w4.squeeze(-1) if sl.spatial_size == 1 else w4.mean(dim=-1) * math.sqrt(sl.spatial_size)
+                w_abs = w2.abs()
+                w_fwd_list.append(w2)
+                w_bwd_list.append(w2.transpose(-1, -2))
+                w_mag_fwd_list.append(w_abs * (1.0 / math.sqrt(max(sl.in_dim, 1))))
+                w_mag_bwd_list.append(w_abs.transpose(-1, -2) * (1.0 / math.sqrt(max(sl.out_dim, 1))))
+            precomp_w = (w_fwd_list, w_bwd_list, w_mag_fwd_list, w_mag_bwd_list)
+            node_lids = active_spec.node_layer_ids.to(device=x.device)
+            for block in self.blocks:
+                h_layers, cls_token, layer_tokens = block(
+                    h_layers,
+                    cls_token,
+                    layer_tokens,
+                    spatial_weight_blocks,
+                    active_spec,
+                    precomp_weights=precomp_w,
+                    node_lids=node_lids,
+                )
+            cls_repr = cls_token[:, 0, :]
+            lt_flat = layer_tokens.reshape(batch_size, -1, self.d_model)
+            lt_mean = lt_flat.mean(dim=1)
+            lt_max = lt_flat.max(dim=1).values
+            in_repr = self.input_readout_proj(h_layers[0]).reshape(batch_size, -1)
+            out_repr = self.output_readout_proj(h_layers[-1]).reshape(batch_size, -1)
+            return torch.cat([cls_repr, lt_mean, lt_max, in_repr, out_repr], dim=-1)
 
         if self.is_hierarchical:
             fwd_edges, bwd_edges = (
                 self.edge_encoder(spatial_weight_blocks) if self.edge_encoder is not None else (None, None)
             )
             cls_token = x[:, :1, :]
-            h_layers = [x[:, ls:le, :] for (ls, le) in self.graph_spec.seq_layer_offsets]
+            h_layers = [x[:, ls:le, :] for (ls, le) in active_spec.seq_layer_offsets]
             layer_tokens = [
                 self.layer_summary_init[l_idx].unsqueeze(0).expand(batch_size, -1, -1)
-                for l_idx in range(self.graph_spec.num_layers)
+                for l_idx in range(active_spec.num_layers)
             ]
             for block in self.blocks:
                 h_layers, cls_token, layer_tokens = block(
@@ -1353,7 +1667,7 @@ class StrategyCriticModel(nn.Module):
             in_repr = self.input_readout_proj(h_layers[0]).reshape(batch_size, -1)
             out_repr = self.output_readout_proj(h_layers[-1]).reshape(batch_size, -1)
             pool_parts = [cls_repr, layer_tok_repr, in_repr, out_repr]
-            for layer_idx in range(1, self.graph_spec.num_layers - 1):
+            for layer_idx in range(1, active_spec.num_layers - 1):
                 h_layer = h_layers[layer_idx]
                 pool_parts.append(h_layer.mean(dim=1))
                 pool_parts.append(torch.sqrt(h_layer.pow(2).mean(dim=1) + 1e-6))
@@ -1364,19 +1678,55 @@ class StrategyCriticModel(nn.Module):
             x, fwd_edges, bwd_edges = block(x, fwd_edges, bwd_edges, spatial_weight_blocks)
 
         cls_repr = x[:, 0, :]
-        in_s, in_e = self.graph_spec.seq_layer_offsets[0]
-        out_s, out_e = self.graph_spec.seq_layer_offsets[-1]
+        in_s, in_e = active_spec.seq_layer_offsets[0]
+        out_s, out_e = active_spec.seq_layer_offsets[-1]
         in_repr = self.input_readout_proj(x[:, in_s:in_e, :]).reshape(batch_size, -1)
         out_repr = self.output_readout_proj(x[:, out_s:out_e, :]).reshape(batch_size, -1)
 
         pool_parts = [cls_repr, in_repr, out_repr]
-        for layer_idx in range(1, self.graph_spec.num_layers - 1):
-            hs, he = self.graph_spec.seq_layer_offsets[layer_idx]
+        for layer_idx in range(1, active_spec.num_layers - 1):
+            hs, he = active_spec.seq_layer_offsets[layer_idx]
             h_layer = x[:, hs:he, :]
             pool_parts.append(h_layer.mean(dim=1))
             pool_parts.append(torch.sqrt(h_layer.pow(2).mean(dim=1) + 1e-6))
 
         return torch.cat(pool_parts, dim=-1)
+
+    def encode_policy_hetero(
+        self,
+        specs: Sequence[PolicyGraphSpec],
+        flat_params_list: Sequence[torch.Tensor],
+    ) -> torch.Tensor:
+        """Encode a heterogeneous batch of (spec_i, flat_params_i) policies via topology bucket-batching -> [B, D_readout].
+
+        Preserves exact differentiability w.r.t. every tensor in `flat_params_list`.
+        """
+        n = len(flat_params_list)
+        if n == 0:
+            dev = next(self.parameters()).device
+            return torch.zeros((0, self.readout_dim), dtype=torch.float32, device=dev)
+        if not self.is_fast_gt:
+            # Homogeneous fallback
+            return self.encode_policy(torch.stack([p.reshape(-1) for p in flat_params_list], dim=0), spec=specs[0])
+
+        buckets: dict[tuple, tuple[PolicyGraphSpec, list[int], list[torch.Tensor]]] = {}
+        for i, (sp, fp) in enumerate(zip(specs, flat_params_list)):
+            key = sp.arch_key
+            if key not in buckets:
+                buckets[key] = (sp, [], [])
+            buckets[key][1].append(i)
+            buckets[key][2].append(fp.reshape(-1))
+
+        if len(buckets) == 1:
+            sp, _, plist = next(iter(buckets.values()))
+            return self.encode_policy(torch.stack(plist, dim=0), spec=sp)
+
+        out_slots: list[torch.Tensor | None] = [None] * n
+        for sp, idxs, plist in buckets.values():
+            ro_b = self.encode_policy(torch.stack(plist, dim=0), spec=sp)
+            for j, orig_i in enumerate(idxs):
+                out_slots[orig_i] = ro_b[j]
+        return torch.stack(out_slots, dim=0)  # type: ignore[arg-type]
 
     def forward_heads_from_readout(self, readout: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute legacy non-state-conditioned episode heads [B, K] and unit embedding [B, D]."""
@@ -1391,18 +1741,23 @@ class StrategyCriticModel(nn.Module):
         preds = torch.stack(head_outs, dim=-1)  # [B, K]
         return preds, z_hat
 
-    def forward_heads(self, flat_params: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward_heads(
+        self,
+        flat_params: torch.Tensor,
+        spec: PolicyGraphSpec | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return (all value head predictions [B, K], unit-hypersphere embedding [B, D]).
 
         When state-conditioned critic is enabled (the unified single-head design), evaluates
         E_{s0 in anchor_init_obs}[Q_psi(s0, pi_theta(s0), theta)] directly through StateActionQHead
         with exact 2-term gradients w.r.t. flat_params!
         """
-        readout = self.encode_policy(flat_params)
+        active_spec = self.graph_spec if spec is None else spec
+        readout = self.encode_policy(flat_params, spec=active_spec)
         if self.state_q_head is not None:
             z_hat = F.normalize(readout, p=2, dim=-1, eps=1e-6)
             obs_3d = self.anchor_init_obs.unsqueeze(0).expand(flat_params.shape[0], -1, -1)
-            act_dist = batched_policy_action_dist(flat_params, self.graph_spec, obs_3d, self.state_action_type)
+            act_dist = batched_policy_action_dist(flat_params, active_spec, obs_3d, self.state_action_type)
             q_k = self.forward_state_v_heads_from_readout(readout, obs_3d, act_dist, target=False)  # [B, M0, K]
             return q_k.mean(dim=1), z_hat
         return self.forward_heads_from_readout(readout)
@@ -1495,7 +1850,7 @@ class StrategyCriticModel(nn.Module):
     def compute_state_q_loss_from_readout(
         self,
         readout: torch.Tensor,
-        flat_params: torch.Tensor,
+        flat_params: torch.Tensor | None,
         norm_obs: torch.Tensor,
         act_norm: torch.Tensor,
         raw_rtg: torch.Tensor | None = None,
@@ -1517,6 +1872,8 @@ class StrategyCriticModel(nn.Module):
         rank_margin_eps: float = 0.05,
         v_anchor_weight: float = 0.25,
         seed_groups: torch.Tensor | None = None,
+        spec: PolicyGraphSpec | None = None,
+        td_next_act_dist: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         """Unified loss: Initial-state RankNet+Huber (with same-seed counterfactual weighting) + MC RTG + Off-Policy Bellman TD."""
         device = readout.device
@@ -1589,7 +1946,12 @@ class StrategyCriticModel(nn.Module):
         if td_weight > 0.0 and td_norm_obs is not None and td_next_norm_obs is not None and td_norm_obs.numel() > 0:
             q_td = self.forward_state_q_from_readout(readout, td_norm_obs, td_act_norm, target=False)  # [B, M_td, K]
             with torch.no_grad():
-                next_a = batched_policy_action_dist(flat_params, self.graph_spec, td_next_norm_obs, self.state_action_type)
+                if td_next_act_dist is not None:
+                    next_a = td_next_act_dist
+                else:
+                    assert flat_params is not None
+                    active_spec = self.graph_spec if spec is None else spec
+                    next_a = batched_policy_action_dist(flat_params, active_spec, td_next_norm_obs, self.state_action_type)
                 if self.state_action_type == "continuous":
                     noise = (0.10 * torch.randn_like(next_a)).clamp(-0.25, 0.25)
                     next_a = (next_a + noise).clamp(-1.0, 1.0)
@@ -1724,13 +2086,21 @@ class StrategyCriticEnsemble(nn.Module):
         for c in self.critics:
             c.soft_update_state_target(tau=tau)
 
-    def forward_all(self, flat_params: torch.Tensor) -> torch.Tensor:
+    def forward_all(
+        self,
+        flat_params: torch.Tensor,
+        spec: PolicyGraphSpec | None = None,
+    ) -> torch.Tensor:
         """Return predictions across all ensemble members and value heads [M * K, B]."""
-        blocks = [c.forward_heads(flat_params)[0].transpose(0, 1) for c in self.critics]
+        blocks = [c.forward_heads(flat_params, spec=spec)[0].transpose(0, 1) for c in self.critics]
         return torch.cat(blocks, dim=0)
 
-    def forward_mean_std(self, flat_params: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        preds = self.forward_all(flat_params)  # [M * K, B]
+    def forward_mean_std(
+        self,
+        flat_params: torch.Tensor,
+        spec: PolicyGraphSpec | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        preds = self.forward_all(flat_params, spec=spec)  # [M * K, B]
         mean = preds.mean(dim=0)
         if preds.shape[0] <= 1:
             std = torch.zeros_like(mean)
@@ -1738,46 +2108,56 @@ class StrategyCriticEnsemble(nn.Module):
             std = torch.sqrt(preds.var(dim=0, unbiased=False) + 1e-6)
         return mean, std
 
-    def forward_all_and_embed(self, flat_params: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward_all_and_embed(
+        self,
+        flat_params: torch.Tensor,
+        spec: PolicyGraphSpec | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return (all head predictions [M * K, B], concatenated unit-hypersphere embedding [B, D])."""
         preds_list = []
         embeds_list = []
         for c in self.critics:
-            pk, z = c.forward_heads(flat_params)  # [B, K], [B, D]
+            pk, z = c.forward_heads(flat_params, spec=spec)  # [B, K], [B, D]
             preds_list.append(pk.transpose(0, 1))
             embeds_list.append(z)
         preds = torch.cat(preds_list, dim=0)  # [M * K, B]
         z_cat = F.normalize(torch.cat(embeds_list, dim=-1), p=2, dim=-1, eps=1e-6)
         return preds, z_cat
 
-    def forward_mean_std_embed(self, flat_params: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def forward_mean_std_embed(
+        self,
+        flat_params: torch.Tensor,
+        spec: PolicyGraphSpec | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return (mean_pred [B], epistemic_std [B], concatenated unit-hypersphere embedding [B, D])."""
-        preds, z_cat = self.forward_all_and_embed(flat_params)
+        preds, z_cat = self.forward_all_and_embed(flat_params, spec=spec)
         mean = preds.mean(dim=0)
         std = torch.zeros_like(mean) if preds.shape[0] <= 1 else torch.sqrt(preds.var(dim=0, unbiased=False) + 1e-6)
         return mean, std, z_cat
 
-    def encode_policy_readouts(self, flat_params: torch.Tensor) -> list[torch.Tensor]:
-        """Precompute Graph Transformer policy readouts [B, D_ro] once per ensemble member for fast repeated state queries."""
-        return [c.encode_policy(flat_params) for c in self.critics]
-
-    def forward_state_v_lcb_from_readout(
+    def encode_policy_readouts(
         self,
-        readouts: list[torch.Tensor],
         flat_params: torch.Tensor,
-        norm_obs: torch.Tensor,
+        spec: PolicyGraphSpec | None = None,
+    ) -> list[torch.Tensor]:
+        """Precompute Graph Transformer policy readouts [B, D_ro] once per ensemble member for fast repeated state queries."""
+        return [c.encode_policy(flat_params, spec=spec) for c in self.critics]
+
+    def encode_policy_readouts_hetero(
+        self,
+        specs: Sequence[PolicyGraphSpec],
+        flat_params_list: Sequence[torch.Tensor],
+    ) -> list[torch.Tensor]:
+        """Precompute Graph Transformer readouts [B, D_ro] across a mixed-architecture batch via bucket-batching."""
+        return [c.encode_policy_hetero(specs, flat_params_list) for c in self.critics]
+
+    def _reduce_state_q_blocks(
+        self,
+        q_blocks: list[torch.Tensor],
         lcb_beta: float = 0.5,
-        target: bool = False,
         per_policy_betas: torch.Tensor | None = None,
         thompson_head_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Fast V_psi(s, theta) = Q_psi(s, pi_theta(s), theta) reusing precomputed GT readouts (skips GNN pass!)."""
-        obs_3d = norm_obs.unsqueeze(0).expand(flat_params.shape[0], -1, -1) if norm_obs.ndim == 2 else norm_obs
-        act_dist = batched_policy_action_dist(flat_params, self.graph_spec, obs_3d, self.critics[0].state_action_type)
-        q_blocks = [
-            c.forward_state_v_heads_from_readout(ro, obs_3d, act_dist, target=target)
-            for c, ro in zip(self.critics, readouts)
-        ]
         q_all = torch.cat(q_blocks, dim=-1)  # [B, M, M_ens * K]
         q_mean = q_all.mean(dim=-1)
         q_std = torch.zeros_like(q_mean) if q_all.shape[-1] <= 1 else torch.sqrt(q_all.var(dim=-1, unbiased=False) + 1e-6)
@@ -1799,6 +2179,36 @@ class StrategyCriticEnsemble(nn.Module):
                     q_obj[ts_mask] = q_all[b_idx, :, h_idx]
         return q_mean, q_std, q_obj
 
+    def forward_state_v_lcb_from_readout(
+        self,
+        readouts: list[torch.Tensor],
+        flat_params: torch.Tensor | None,
+        norm_obs: torch.Tensor,
+        lcb_beta: float = 0.5,
+        target: bool = False,
+        per_policy_betas: torch.Tensor | None = None,
+        thompson_head_ids: torch.Tensor | None = None,
+        spec: PolicyGraphSpec | None = None,
+        act_dist: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Fast V_psi(s, theta) = Q_psi(s, pi_theta(s), theta) reusing precomputed GT readouts (skips GNN pass!)."""
+        b_size = readouts[0].shape[0]
+        obs_3d = norm_obs.unsqueeze(0).expand(b_size, -1, -1) if norm_obs.ndim == 2 else norm_obs
+        if act_dist is None:
+            assert flat_params is not None
+            active_spec = self.graph_spec if spec is None else spec
+            act_dist = batched_policy_action_dist(flat_params, active_spec, obs_3d, self.critics[0].state_action_type)
+        q_blocks = [
+            c.forward_state_v_heads_from_readout(ro, obs_3d, act_dist, target=target)
+            for c, ro in zip(self.critics, readouts)
+        ]
+        return self._reduce_state_q_blocks(
+            q_blocks,
+            lcb_beta=lcb_beta,
+            per_policy_betas=per_policy_betas,
+            thompson_head_ids=thompson_head_ids,
+        )
+
     def forward_state_v_lcb(
         self,
         flat_params: torch.Tensor,
@@ -1807,9 +2217,10 @@ class StrategyCriticEnsemble(nn.Module):
         target: bool = False,
         per_policy_betas: torch.Tensor | None = None,
         thompson_head_ids: torch.Tensor | None = None,
+        spec: PolicyGraphSpec | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Unified live V_psi(s, theta) = Q_psi(s, pi_theta(s), theta) across all ensemble members & heads."""
-        readouts = self.encode_policy_readouts(flat_params)
+        readouts = self.encode_policy_readouts(flat_params, spec=spec)
         return self.forward_state_v_lcb_from_readout(
             readouts=readouts,
             flat_params=flat_params,
@@ -1818,7 +2229,51 @@ class StrategyCriticEnsemble(nn.Module):
             target=target,
             per_policy_betas=per_policy_betas,
             thompson_head_ids=thompson_head_ids,
+            spec=spec,
         )
+
+    def forward_mean_std_hetero(
+        self,
+        specs: Sequence[PolicyGraphSpec],
+        flat_params_list: Sequence[torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Evaluate anchor initial-state value mean and epistemic std across mixed architectures."""
+        if not flat_params_list:
+            dev = next(self.parameters()).device
+            z = torch.zeros((0,), dtype=torch.float32, device=dev)
+            return z, z
+        readouts = self.encode_policy_readouts_hetero(specs, flat_params_list)
+        if self.critics[0].state_q_head is not None:
+            obs_2d = self.critics[0].anchor_init_obs
+            n = len(flat_params_list)
+            act_slots: list[torch.Tensor | None] = [None] * n
+            buckets: dict[tuple, tuple[PolicyGraphSpec, list[int], list[torch.Tensor]]] = {}
+            for i, (sp, fp) in enumerate(zip(specs, flat_params_list)):
+                key = sp.arch_key
+                if key not in buckets:
+                    buckets[key] = (sp, [], [])
+                buckets[key][1].append(i)
+                buckets[key][2].append(fp.reshape(-1))
+            act_type = self.critics[0].state_action_type
+            for sp, idxs, plist in buckets.values():
+                p_b = torch.stack(plist, dim=0)
+                o_b = obs_2d.unsqueeze(0).expand(len(idxs), -1, -1)
+                a_b = batched_policy_action_dist(p_b, sp, o_b, act_type)
+                for j, orig_i in enumerate(idxs):
+                    act_slots[orig_i] = a_b[j]
+            act_all = torch.stack(act_slots, dim=0)  # type: ignore[arg-type]
+            obs_3d = obs_2d.unsqueeze(0).expand(n, -1, -1)
+            q_blocks = [
+                c.forward_state_v_heads_from_readout(ro, obs_3d, act_all, target=False).mean(dim=1)
+                for c, ro in zip(self.critics, readouts)
+            ]
+            preds = torch.cat(q_blocks, dim=-1).transpose(0, 1)  # [M * K, B]
+        else:
+            blocks = [c.forward_heads_from_readout(ro)[0].transpose(0, 1) for c, ro in zip(self.critics, readouts)]
+            preds = torch.cat(blocks, dim=0)
+        mean = preds.mean(dim=0)
+        std = torch.zeros_like(mean) if preds.shape[0] <= 1 else torch.sqrt(preds.var(dim=0, unbiased=False) + 1e-6)
+        return mean, std
 
     def forward(self, flat_params: torch.Tensor, lcb_beta: float = 0.0) -> torch.Tensor:
         mean, std = self.forward_mean_std(flat_params)

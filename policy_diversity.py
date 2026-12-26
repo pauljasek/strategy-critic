@@ -913,12 +913,46 @@ def generate_constant_energy_subset_mutations(
     return torch.stack(out, dim=0)
 
 
+@torch.no_grad()
+def compute_action_signatures_hetero(
+    specs: Sequence,
+    flat_params_list: Sequence[torch.Tensor],
+    ref_obs: torch.Tensor,
+    action_type: str,
+    obs_mean: np.ndarray | None = None,
+    obs_std: np.ndarray | None = None,
+) -> torch.Tensor:
+    """Architecture-agnostic behavioral signatures [N, M * A] on shared ref_obs via architecture bucketing."""
+    from policy_nas import group_by_arch
+    from strategy_critic_model import batched_policy_action_dist
+
+    n = len(flat_params_list)
+    if n == 0 or ref_obs.numel() == 0:
+        return torch.zeros((n, 1), dtype=torch.float32)
+    x = ref_obs.detach().cpu().float()
+    if obs_mean is not None and obs_std is not None:
+        m = torch.as_tensor(obs_mean, dtype=torch.float32)
+        s = torch.as_tensor(obs_std, dtype=torch.float32).clamp(min=1e-6)
+        x = ((x - m) / s).clamp(-5.0, 5.0)
+    m_states = int(x.shape[0])
+    act_dim = int(specs[0].layer_dims[-1])
+    out = torch.empty((n, m_states * act_dim), dtype=torch.float32)
+    for b_spec, idxs in group_by_arch(specs):
+        sub_p = torch.stack([flat_params_list[i].detach().cpu().float() for i in idxs], dim=0)
+        acts = batched_policy_action_dist(sub_p, b_spec, x, action_type)  # [B, M, A]
+        acts_flat = acts.reshape(len(idxs), m_states * act_dim)
+        for loc_i, orig_i in enumerate(idxs):
+            out[orig_i] = acts_flat[loc_i]
+    return out
+
+
 class DiverseElitePopulation:
     """Simple Top-K functionally diverse elite population for unified off-policy pool search.
 
     Maintains up to `max_size` highest-return policies from history that are behaviorally distinct
-    on shared reference observations (immune to hidden-neuron permutation symmetries). Serves as
-    the single persistent parent pool for both continuum VP-SDE mutations and Off-Policy Population GPI.
+    on shared reference observations (immune to hidden-neuron permutation symmetries AND invariant
+    to differing NAS architectures). Serves as the single persistent parent pool for continuum
+    weight mutations, function-preserving NAS structural mutations, and Off-Policy Population GPI.
     """
 
     def __init__(self, max_size: int = 12, min_sig_dist: float = 0.08):
@@ -932,23 +966,25 @@ class DiverseElitePopulation:
     @torch.no_grad()
     def add_batch(
         self,
-        flat_params: torch.Tensor,
+        flat_params: torch.Tensor | Sequence[torch.Tensor],
         returns: torch.Tensor,
         signatures: torch.Tensor | None = None,
+        arch_dicts: Sequence[dict | None] | None = None,
     ) -> int:
         """Insert a batch of evaluated policies, keeping the best policy per behavioral niche up to max_size."""
-        if flat_params.shape[0] == 0:
+        n_pols = int(flat_params.shape[0]) if isinstance(flat_params, torch.Tensor) else len(flat_params)
+        if n_pols == 0:
             return 0
-        p_cpu = flat_params.detach().cpu().float()
         r_cpu = returns.detach().cpu().float().reshape(-1)
         s_cpu = None if signatures is None else signatures.detach().cpu().float()
 
         order = torch.argsort(r_cpu, descending=True).tolist()
         added = 0
         for idx in order:
-            p = p_cpu[idx].clone()
+            p = flat_params[idx].detach().cpu().float().clone()
             r = float(r_cpu[idx].item())
             sig = None if s_cpu is None else s_cpu[idx].reshape(-1).clone()
+            ad = None if (arch_dicts is None or idx >= len(arch_dicts) or arch_dicts[idx] is None) else dict(arch_dicts[idx])
 
             match_i = -1
             best_d = float("inf")
@@ -962,12 +998,15 @@ class DiverseElitePopulation:
                         best_d = d
                         match_i = mi
 
+            entry = {"params": p, "ret": r, "sig": sig}
+            if ad is not None:
+                entry["arch_dict"] = ad
             if match_i >= 0 and best_d < self.min_sig_dist:
                 if r > float(self.members[match_i]["ret"]):
-                    self.members[match_i] = {"params": p, "ret": r, "sig": sig}
+                    self.members[match_i] = entry
                     added += 1
             else:
-                self.members.append({"params": p, "ret": r, "sig": sig})
+                self.members.append(entry)
                 added += 1
 
         self.members.sort(key=lambda m: float(m["ret"]), reverse=True)
@@ -983,7 +1022,7 @@ class DiverseElitePopulation:
             out.append(inc.clone())
         for m in self.members:
             mp = m["params"]
-            if inc is not None and float((mp - inc).abs().max().item()) < 1e-6:
+            if inc is not None and mp.shape == inc.shape and float((mp - inc).abs().max().item()) < 1e-6:
                 continue
             out.append(mp.clone())
             if len(out) >= self.max_size:
@@ -992,18 +1031,49 @@ class DiverseElitePopulation:
             return torch.zeros((0, 0), dtype=torch.float32)
         return torch.stack(out, dim=0)
 
+    def get_members_hetero(
+        self,
+        incumbent_theta: torch.Tensor | None = None,
+        incumbent_arch_dict: dict | None = None,
+    ) -> tuple[list[torch.Tensor], list[dict | None]]:
+        """Return `(params_list, arch_dicts_list)` for variable-architecture NAS populations."""
+        p_out: list[torch.Tensor] = []
+        a_out: list[dict | None] = []
+        inc = None if incumbent_theta is None else incumbent_theta.detach().cpu().float()
+        if inc is not None:
+            p_out.append(inc.clone())
+            a_out.append(None if incumbent_arch_dict is None else dict(incumbent_arch_dict))
+        for m in self.members:
+            mp = m["params"]
+            mad = m.get("arch_dict")
+            if (
+                inc is not None
+                and mp.shape == inc.shape
+                and mad == incumbent_arch_dict
+                and float((mp - inc).abs().max().item()) < 1e-6
+            ):
+                continue
+            p_out.append(mp.clone())
+            a_out.append(None if mad is None else dict(mad))
+            if len(p_out) >= self.max_size:
+                break
+        return p_out, a_out
+
     def state_dict(self) -> dict:
+        members_sd = []
+        for m in self.members:
+            item = {
+                "params": m["params"].clone(),
+                "ret": float(m["ret"]),
+                "sig": None if m["sig"] is None else m["sig"].clone(),
+            }
+            if m.get("arch_dict") is not None:
+                item["arch_dict"] = dict(m["arch_dict"])
+            members_sd.append(item)
         return {
             "max_size": self.max_size,
             "min_sig_dist": self.min_sig_dist,
-            "members": [
-                {
-                    "params": m["params"].clone(),
-                    "ret": float(m["ret"]),
-                    "sig": None if m["sig"] is None else m["sig"].clone(),
-                }
-                for m in self.members
-            ],
+            "members": members_sd,
         }
 
     def load_state_dict(self, state: dict) -> None:
@@ -1011,13 +1081,14 @@ class DiverseElitePopulation:
         self.min_sig_dist = float(state.get("min_sig_dist", self.min_sig_dist))
         self.members = []
         for m in state.get("members", []):
-            self.members.append(
-                {
-                    "params": m["params"].detach().cpu().float().clone(),
-                    "ret": float(m["ret"]),
-                    "sig": None if m.get("sig") is None else m["sig"].detach().cpu().float().clone(),
-                }
-            )
+            item = {
+                "params": m["params"].detach().cpu().float().clone(),
+                "ret": float(m["ret"]),
+                "sig": None if m.get("sig") is None else m["sig"].detach().cpu().float().clone(),
+            }
+            if m.get("arch_dict") is not None:
+                item["arch_dict"] = dict(m["arch_dict"])
+            self.members.append(item)
 
 
 

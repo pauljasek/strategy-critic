@@ -35,6 +35,8 @@ def batched_policy_logits(
     b_size = flat_params.shape[0]
     h = norm_obs.unsqueeze(0).expand(b_size, -1, -1) if norm_obs.ndim == 2 else norm_obs
     num_w = len(spatial_blocks)
+    skips = getattr(graph_spec, "incoming_skips", None)
+    h_cache = [h] if skips else None
     for l_idx, w4 in enumerate(spatial_blocks):
         w = w4.squeeze(-1)  # [B, out, in]
         ls, le = graph_spec.layer_offsets[l_idx + 1]
@@ -42,6 +44,13 @@ def batched_policy_logits(
         h = torch.einsum("boi,bmi->bmo", w, h) + bias
         if l_idx < num_w - 1:
             h = _apply_policy_activation(h, graph_spec.activation)
+            if h_cache is not None:
+                srcs = skips.get(l_idx + 1)
+                if srcs:
+                    for s_l in srcs:
+                        h = h + h_cache[s_l]
+        if h_cache is not None:
+            h_cache.append(h)
     return h
 
 
@@ -121,6 +130,7 @@ def _forward_state_q_with_grad_control(
     lcb_beta: float = 0.5,
     use_param_grad: bool = True,
     head_indices: torch.Tensor | None = None,
+    spec: PolicyGraphSpec | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Evaluate unified Q_psi(s, a, theta) with optional stop-grad on encode_policy(theta) for R20c ablation.
 
@@ -136,7 +146,7 @@ def _forward_state_q_with_grad_control(
         (q_mean [B, M], q_std [B, M], q_obj [B, M])
     """
     params_for_enc = flat_params if use_param_grad else flat_params.detach()
-    readouts = [member.encode_policy(params_for_enc) for member in critic.critics]
+    readouts = [member.encode_policy(params_for_enc, spec=spec) for member in critic.critics]
     return _forward_state_q_from_readouts(
         critic=critic,
         readouts=readouts,
@@ -788,6 +798,7 @@ def compute_switched_return_targets(
     switch_lambda: float = 1.0,
     cached_pool_readouts: Sequence[torch.Tensor] | None = None,
     oracle_v_fn=None,
+    pool_spec: PolicyGraphSpec | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, list[tuple[int, int, int]]]:
     """Compute exact return targets for a mid-episode switched trajectory.
 
@@ -880,7 +891,7 @@ def compute_switched_return_targets(
             else:
                 # Deduplicate policy GNN encoding across repeated policies in high-frequency switched trajectories
                 uniq_pids, inv_idx = torch.unique(idx_both, return_inverse=True)
-                uniq_ro = critic.encode_policy_readouts(pool_params[uniq_pids].to(device))
+                uniq_ro = critic.encode_policy_readouts(pool_params[uniq_pids].to(device), spec=pool_spec)
                 inv_dev = inv_idx.to(device)
                 ro_both = [ro[inv_dev] for ro in uniq_ro]
             v_norm, std_norm, _ = critic.forward_state_v_lcb_from_readout(
@@ -889,6 +900,7 @@ def compute_switched_return_targets(
                 norm_obs=o_both,
                 lcb_beta=0.0,
                 target=True,
+                spec=pool_spec,
             )
             v_raw_both = critic.denormalize_return(v_norm.squeeze(1)).cpu().float()
             std_norm_both = std_norm.squeeze(1).cpu().float()
@@ -933,9 +945,17 @@ def ingest_switched_trajectories(
     bootstrap_mode: str = "blend",
     gamma: float = 0.99,
     switch_lambda: float = 1.0,
+    pool_spec: PolicyGraphSpec | None = None,
 ) -> int:
     """Reconstruct switched return targets and ingest each policy-pure segment into SequenceTrajectoryBuffer."""
+    from policy_nas import arch_dict_from_spec
+
     total_added = 0
+    pool_arch_dicts = (
+        [arch_dict_from_spec(pool_spec)] * int(pool_params.shape[0])
+        if pool_spec is not None
+        else None
+    )
     # Pre-encode the entire pool ONCE for the whole batch of switched trajectories (huge speedup for 20-40 switches/ep!)
     cached_pool_ro = None
     if critic is not None and critic.has_state_critic and bootstrap_mode != "none" and len(switched_trajs) > 0:
@@ -943,7 +963,7 @@ def ingest_switched_trajectories(
         critic.eval()
         try:
             with torch.no_grad():
-                cached_pool_ro = critic.encode_policy_readouts(pool_params.to(device))
+                cached_pool_ro = critic.encode_policy_readouts(pool_params.to(device), spec=pool_spec)
         finally:
             critic.train(was_training)
 
@@ -974,6 +994,7 @@ def ingest_switched_trajectories(
             gamma=gamma,
             switch_lambda=switch_lambda,
             cached_pool_readouts=cached_pool_ro,
+            pool_spec=pool_spec,
         )
         seg_dicts = []
         for s_start, s_end, pid in segments:
@@ -996,7 +1017,7 @@ def ingest_switched_trajectories(
                 }
             )
         if seg_dicts:
-            total_added += buffer.add_trajectories(seg_dicts, pool_params)
+            total_added += buffer.add_trajectories(seg_dicts, pool_params, arch_dicts=pool_arch_dicts)
     return total_added
 
 
@@ -1016,8 +1037,10 @@ def distill_switched_trajectories(
     q_refine_weight: float = 0.05,
     max_rel_radius: float = 0.35,
     param_scale: torch.Tensor | None = None,
+    target_spec: PolicyGraphSpec | None = None,
 ) -> torch.Tensor:
     """R21c: Distill high-return switched GPI trajectories into a SINGLE deployable policy theta_distill."""
+    active_spec = critic.graph_spec if target_spec is None else target_spec
     obs_list, act_list = [], []
     for tr in winning_trajs:
         if not tr or "obs" not in tr:
@@ -1060,7 +1083,7 @@ def distill_switched_trajectories(
             o_mb = obs_all[idx]
             a_mb = act_all[idx]
             flat_b = p_var.unsqueeze(0)
-            logits = batched_policy_logits(flat_b, critic.graph_spec, o_mb.unsqueeze(0)).squeeze(0)
+            logits = batched_policy_logits(flat_b, active_spec, o_mb.unsqueeze(0)).squeeze(0)
             if action_type == "discrete":
                 bc_loss = F.cross_entropy(logits, a_mb)
             else:
@@ -1070,7 +1093,9 @@ def distill_switched_trajectories(
             if q_refine_weight > 0.0 and critic.has_state_critic:
                 q_obs = o_mb[: min(16, mb)].unsqueeze(0)
                 q_act = torch.tanh(logits[: min(16, mb)]).unsqueeze(0) if action_type == "continuous" else F.softmax(logits[: min(16, mb)], dim=-1).unsqueeze(0)
-                _, _, q_lcb = _forward_state_q_with_grad_control(critic, flat_b, q_obs, q_act, lcb_beta=0.5, use_param_grad=True)
+                _, _, q_lcb = _forward_state_q_with_grad_control(
+                    critic, flat_b, q_obs, q_act, lcb_beta=0.5, use_param_grad=True, spec=active_spec
+                )
                 loss = loss - q_refine_weight * q_lcb.mean()
 
             opt.zero_grad()
@@ -1097,7 +1122,7 @@ def distill_switched_trajectories(
 
 def distill_population_gpi(
     init_theta: torch.Tensor,
-    pop_params: torch.Tensor,
+    pop_params: torch.Tensor | Sequence[torch.Tensor],
     critic: StrategyCriticEnsemble,
     buffer: SequenceTrajectoryBuffer,
     obs_mean: np.ndarray | None,
@@ -1110,14 +1135,18 @@ def distill_population_gpi(
     lcb_beta: float = 0.5,
     max_rel_radius: float = 0.35,
     param_scale: torch.Tensor | None = None,
+    pop_specs: Sequence[PolicyGraphSpec] | None = None,
+    target_spec: PolicyGraphSpec | None = None,
 ) -> torch.Tensor:
     """Pure Off-Policy Population GPI Stitching across a diverse elite population (discrete & continuous unified).
 
     For M states sampled from the off-policy buffer, evaluates V_psi^LCB(s, theta_k) across all K elites in one
     vectorized pass, selects the state-wise best specialist theta*(s) = argmax_k V_psi^LCB(s, theta_k), and distills
-    pi_{theta*(s)}(s) into a single deployable candidate policy in function space (immune to neuron permutations).
+    pi_{theta*(s)}(s) into a single deployable candidate policy in function space (immune to neuron permutations
+    and seamlessly bridging heterogeneous NAS architectures when `pop_specs` is provided).
     """
-    if pop_params.shape[0] < 2 or len(buffer) == 0 or not critic.has_state_critic:
+    k_pop = int(pop_params.shape[0]) if isinstance(pop_params, torch.Tensor) else len(pop_params)
+    if k_pop < 2 or len(buffer) == 0 or not critic.has_state_critic:
         return init_theta.detach().cpu().clone()
 
     was_training = critic.training
@@ -1126,6 +1155,8 @@ def distill_population_gpi(
     for p in critic.parameters():
         p.requires_grad_(False)
 
+    active_target_spec = critic.graph_spec if target_spec is None else target_spec
+
     try:
         with torch.no_grad():
             raw_s = buffer.sample_states(num_states, device=device, init_frac=0.25)
@@ -1133,18 +1164,35 @@ def distill_population_gpi(
                 return init_theta.detach().cpu().clone()
             norm_s = normalize_obs_tensor(raw_s, obs_mean, obs_std)  # [M, D_obs]
             m_states = int(norm_s.shape[0])
-            pop_dev = pop_params.detach().to(device=device, dtype=torch.float32)  # [K, P]
-            k_pop = int(pop_dev.shape[0])
+            obs_km = norm_s.unsqueeze(0).expand(k_pop, -1, -1)
 
-            # Single vectorized pass over all K elites and M buffer states
-            ro_pop = critic.encode_policy_readouts(pop_dev)
-            _, _, v_lcb = critic.forward_state_v_lcb_from_readout(
-                readouts=ro_pop,
-                flat_params=pop_dev,
-                norm_obs=norm_s,
-                lcb_beta=lcb_beta,
-                target=False,
-            )  # [K, M]
+            if pop_specs is not None:
+                from rssm_world_model import _compute_hetero_action_dist
+
+                pop_list_dev = [p.detach().to(device=device, dtype=torch.float32) for p in pop_params]
+                ro_pop = critic.encode_policy_readouts_hetero(pop_specs, pop_list_dev)
+                pop_acts = _compute_hetero_action_dist(pop_specs, pop_list_dev, obs_km, action_type)  # [K, M, A]
+                _, _, v_lcb = critic.forward_state_v_lcb_from_readout(
+                    readouts=ro_pop,
+                    flat_params=None,
+                    norm_obs=norm_s,
+                    lcb_beta=lcb_beta,
+                    target=False,
+                    act_dist=pop_acts,
+                )  # [K, M]
+            else:
+                pop_dev = pop_params.detach().to(device=device, dtype=torch.float32)  # [K, P]
+                ro_pop = critic.encode_policy_readouts(pop_dev, spec=active_target_spec)
+                pop_acts = batched_policy_action_dist(pop_dev, active_target_spec, obs_km, action_type)  # [K, M, A]
+                _, _, v_lcb = critic.forward_state_v_lcb_from_readout(
+                    readouts=ro_pop,
+                    flat_params=pop_dev,
+                    norm_obs=norm_s,
+                    lcb_beta=lcb_beta,
+                    target=False,
+                    spec=active_target_spec,
+                    act_dist=pop_acts,
+                )  # [K, M]
             best_k = v_lcb.argmax(dim=0)  # [M]
             m_idx = torch.arange(m_states, device=device)
 
@@ -1154,8 +1202,6 @@ def distill_population_gpi(
             state_w = 1.0 + gain / (gain.mean().clamp(min=0.1))  # [M]
             state_w = state_w / state_w.mean().clamp(min=1e-6)
 
-            obs_km = norm_s.unsqueeze(0).expand(k_pop, -1, -1)
-            pop_acts = batched_policy_action_dist(pop_dev, critic.graph_spec, obs_km, action_type)  # [K, M, A]
             target_acts = pop_acts[best_k, m_idx].detach()  # [M, A]
 
         anchor = init_theta.detach().to(device=device, dtype=torch.float32)
@@ -1172,7 +1218,7 @@ def distill_population_gpi(
             o_mb = norm_s[idx]
             t_mb = target_acts[idx]
             w_mb = state_w[idx]
-            logits = batched_policy_logits(p_var.unsqueeze(0), critic.graph_spec, o_mb.unsqueeze(0)).squeeze(0)
+            logits = batched_policy_logits(p_var.unsqueeze(0), active_target_spec, o_mb.unsqueeze(0)).squeeze(0)
             if action_type == "discrete":
                 per_s = -(t_mb * F.log_softmax(logits, dim=-1)).sum(dim=-1)
             else:

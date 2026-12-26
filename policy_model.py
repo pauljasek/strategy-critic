@@ -24,6 +24,7 @@ class PolicyModel(nn.Module):
         orthogonal_init: bool = True,
         hidden_init_gain: float | None = None,
         output_init_gain: float = 1.0,
+        skip_connections: Sequence[tuple[int, int]] = (),
     ):
         super().__init__()
         if activation not in ACTIVATIONS:
@@ -37,6 +38,27 @@ class PolicyModel(nn.Module):
         self.activation_name = activation
         self.layer_dims = (self.input_dim, *self.hidden_dims, self.action_dim)
         self.edge_specs = tuple((1, 1, "linear") for _ in range(len(self.layer_dims) - 1))
+
+        # Validate & canonicalize hidden-to-hidden equal-width identity residual skip connections (src -> dst)
+        num_layers = len(self.layer_dims)
+        clean_skips: list[tuple[int, int]] = []
+        for s_raw, d_raw in skip_connections:
+            src, dst = int(s_raw), int(d_raw)
+            if not (0 < src < dst < num_layers - 1):
+                raise ValueError(
+                    f"Residual skip ({src}, {dst}) must satisfy 0 < src < dst < {num_layers - 1} (hidden-to-hidden)."
+                )
+            if self.layer_dims[src] != self.layer_dims[dst]:
+                raise ValueError(
+                    f"Residual skip ({src}, {dst}) requires equal widths, got {self.layer_dims[src]} vs {self.layer_dims[dst]}."
+                )
+            if (src, dst) not in clean_skips:
+                clean_skips.append((src, dst))
+        clean_skips.sort()
+        self.skip_connections = tuple(clean_skips)
+        self._incoming_skips: dict[int, tuple[int, ...]] = {}
+        for src, dst in self.skip_connections:
+            self._incoming_skips[dst] = self._incoming_skips.get(dst, ()) + (src,)
 
         act_cls = ACTIVATIONS[activation]
         self.layers = nn.ModuleList()
@@ -67,10 +89,23 @@ class PolicyModel(nn.Module):
 
     def forward(self, state: torch.Tensor) -> torch.Tensor:
         x = state
+        if not self.skip_connections:
+            for idx, layer in enumerate(self.layers):
+                x = layer(x)
+                if idx < len(self.activations):
+                    x = self.activations[idx](x)
+            return x
+        h_cache: list[torch.Tensor] = [x]
         for idx, layer in enumerate(self.layers):
             x = layer(x)
+            dst_layer = idx + 1
             if idx < len(self.activations):
                 x = self.activations[idx](x)
+                srcs = self._incoming_skips.get(dst_layer)
+                if srcs:
+                    for s_l in srcs:
+                        x = x + h_cache[s_l]
+            h_cache.append(x)
         return x
 
     def flatten_parameters(self) -> torch.Tensor:
