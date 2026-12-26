@@ -656,7 +656,7 @@ def parse_args(argv=None):
     parser.add_argument("--unified-pool", action="store_true", help="R23 Unified 5-step Policy-Pool mode: Top-K Diverse Elites + single (parent, sigma0, T, head) generator + Off-Policy Population GPI + multi_probe + Paired-LCB CRN (zero ARS / RL actors / legacy clutter)")
     parser.add_argument("--unified-pool-size", type=int, default=28, help="Number of unified (parent, sigma0, T, head) candidates generated per iteration in --unified-pool mode")
     parser.add_argument("--elite-pop-size", type=int, default=12, help="Size of Top-K functionally diverse elite population in --unified-pool mode")
-    parser.add_argument("--elite-critic-blend", type=float, default=0.50, help="Weight on critic LCB z-score when ranking/pruning DiverseElitePopulation (0=raw empirical only)")
+    parser.add_argument("--elite-critic-blend", type=float, default=0.0, help="Optional weight on critic LCB z-score when ranking/pruning DiverseElitePopulation (default: 0.0, raw empirical)")
     parser.add_argument("--pop-gpi-stitch", action="store_true", help="Add pure off-policy Population GPI stitched candidate every iteration (auto-enabled by --unified-pool)")
 
     # R21: Mid-episode policy switching + telescoping return bootstrap + single-policy GPI distillation
