@@ -177,13 +177,13 @@ def _build_epistemic_spectrum(
     total_heads: int,
     lcb_beta: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Assign alternating Thompson-sampled single heads and acquisition-beta spectrum [-b, 0, +b, +3b]."""
+    """Assign alternating Thompson-sampled single heads and optimistic-to-conservative beta spectrum [-2b, -b, 0, +b]."""
     ts_ids = torch.full((num_candidates,), -1, dtype=torch.long)
     betas = torch.full((num_candidates,), float(lcb_beta), dtype=torch.float32)
     if total_heads <= 1 or num_candidates <= 0:
         return ts_ids, betas
     b = max(float(lcb_beta), 0.25)
-    beta_cycle = (-b, 0.0, b, 3.0 * b)
+    beta_cycle = (-2.0 * b, -b, 0.0, b)
     for i in range(num_candidates):
         if i % 2 == 0:
             ts_ids[i] = (i // 2) % total_heads
@@ -621,7 +621,7 @@ def parse_args(argv=None):
     parser.add_argument("--traj-hidden-dim", type=int, default=128, help="Hidden width of unified state-action head and RSSM")
     parser.add_argument("--traj-joint-updates", type=int, default=6, help="Joint GT+state-Q gradient updates per iteration")
     parser.add_argument("--traj-head-updates", type=int, default=96, help="High-UTD cached-readout state-Q head updates per iteration")
-    parser.add_argument("--traj-wm-updates", type=int, default=24, help="Dreamer-v3 RSSM contiguous sequence updates per iteration")
+    parser.add_argument("--traj-wm-updates", type=int, default=64, help="Dreamer-v3 RSSM contiguous sequence updates per iteration")
     parser.add_argument("--traj-wm-horizon", type=int, default=6, help="Differentiable RSSM imagination horizon H")
     parser.add_argument("--traj-actor-lr", type=float, default=1e-3, help="Actor gradient ascent lr for unified PAVF/RSSM optimization")
     parser.add_argument("--traj-max-steps-per-ep", type=int, default=256, help="Max contiguous steps kept per episode (after full-episode RTG calculation)")
@@ -654,8 +654,8 @@ def parse_args(argv=None):
     parser.add_argument("--crn-verify-topk", type=int, default=0, help="Number of top candidates verified in CRN against incumbent (0=auto: 2 in --unified-pool, 1 otherwise)")
     parser.add_argument("--dueling-state-head", action="store_true", help="Opt-in Dueling Q=V+A decomposition inside StateActionQHead (default: False, clean single-stream head)")
     parser.add_argument("--unified-pool", action="store_true", help="R23 Unified 5-step Policy-Pool mode: Top-K Diverse Elites + single (parent, sigma0, T, head) generator + Off-Policy Population GPI + multi_probe + Paired-LCB CRN (zero ARS / RL actors / legacy clutter)")
-    parser.add_argument("--unified-pool-size", type=int, default=28, help="Number of unified (parent, sigma0, T, head) candidates generated per iteration in --unified-pool mode")
-    parser.add_argument("--elite-pop-size", type=int, default=12, help="Size of Top-K functionally diverse elite population in --unified-pool mode")
+    parser.add_argument("--unified-pool-size", type=int, default=40, help="Number of unified (parent, sigma0, T, head) candidates generated per iteration in --unified-pool mode")
+    parser.add_argument("--elite-pop-size", type=int, default=24, help="Size of Top-K functionally diverse elite population in --unified-pool mode")
     parser.add_argument("--pop-gpi-stitch", action="store_true", help="Add pure off-policy Population GPI stitched candidate every iteration (auto-enabled by --unified-pool)")
 
     # R21: Mid-episode policy switching + telescoping return bootstrap + single-policy GPI distillation
@@ -2073,10 +2073,11 @@ def train(argv=None):
 
             # R21: Mid-episode policy switching (kept strictly separate from un-switched global J(theta)!)
             if use_switch and (not is_warmup) and encoder_cpu is None and traj_buffer is not None and args.switch_episodes > 0:
+                max_carriers = min(16, max(10, int(args.elite_pop_size) // 2))
                 sw_pool_list = [theta.clone()]
                 if len(elite_pop) > 0:
                     ep_mat = elite_pop.get_params_tensor(incumbent_theta=theta)
-                    for k_e in range(1, min(ep_mat.shape[0], 10)):
+                    for k_e in range(1, min(ep_mat.shape[0], max_carriers)):
                         sw_pool_list.append(ep_mat[k_e].clone())
                 if rl_pop is not None:
                     rl_cur = rl_pop.get_params_cpu()
@@ -2089,9 +2090,9 @@ def train(argv=None):
                             sw_pool_list.append(sp[1].clone())
                 top_k_cand = torch.topk(returns_tensor, k=min(3, returns_tensor.shape[0])).indices.tolist()
                 for ci in top_k_cand:
-                    if len(sw_pool_list) < 10:
+                    if len(sw_pool_list) < max_carriers:
                         sw_pool_list.append(candidate_params[int(ci)].clone())
-                sw_pool_list = sw_pool_list[:10]
+                sw_pool_list = sw_pool_list[:max_carriers]
                 carrier_count = len(sw_pool_list)
 
                 # In 'multi_probe' mode, expand pool to args.switch_pool_size with extra fresh random +

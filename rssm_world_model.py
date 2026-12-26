@@ -999,13 +999,13 @@ def optimize_policies_via_rssm(
     lcb_beta: float = 0.5,
     max_step_radii: torch.Tensor | None = None,
     param_scale: torch.Tensor | None = None,
-    batch_contexts: int = 16,
+    batch_contexts: int = 20,
     ctx_len: int = 4,
     grad_clip: float = 2.0,
     per_policy_steps: torch.Tensor | None = None,
     per_policy_betas: torch.Tensor | None = None,
     thompson_head_ids: torch.Tensor | None = None,
-    ctx_refresh_every: int = 4,
+    ctx_refresh_every: int = 1,
     discrete_stochastic: bool = True,
 ) -> torch.Tensor:
     """Path B (Dreamer RSSM H=6 + Live V_psi(s_H, theta)): Differentiable short-horizon imagined policy ascent.
