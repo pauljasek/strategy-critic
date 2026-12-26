@@ -219,7 +219,12 @@ class SequenceTrajectoryBuffer:
                 else act_t
             )
             is_sw = int(traj.get("is_switched_seg", 0))
-            ep_sg = int(traj.get("seed_group", seed_group))
+            if "seed_group" in traj:
+                ep_sg = int(torch.as_tensor(traj["seed_group"]).item())
+            elif int(seed_group) >= 0 and "ep_idx" in traj:
+                ep_sg = int(seed_group) * 100 + int(torch.as_tensor(traj["ep_idx"]).item())
+            else:
+                ep_sg = int(seed_group)
             entry = {
                 "obs": obs_store,
                 "next_obs": nobs_store,
@@ -809,11 +814,13 @@ class DreamerRSSM(nn.Module):
         lcb_beta: float = 0.5,
         per_policy_betas: torch.Tensor | None = None,
         thompson_head_ids: torch.Tensor | None = None,
+        discrete_stochastic: bool = True,
     ) -> torch.Tensor:
         """Unroll B policies over M posterior latent start states for H differentiable RSSM steps + live V_psi(s_H, theta).
 
-        Uses Straight-Through one-hot categorical actions for discrete envs so prior_step always receives
-        in-distribution one-hot actions while preserving exact smooth gradients through softmax probabilities.
+        Uses Straight-Through one-hot categorical actions for discrete envs (sampled via Categorical when
+        discrete_stochastic=True to match stochastic rollouts, or argmax when False) so prior_step always
+        receives in-distribution one-hot actions while preserving smooth gradients through softmax probabilities.
         """
         b_size = flat_params.shape[0]
         m_states = h0.shape[0]
@@ -828,7 +835,11 @@ class DreamerRSSM(nn.Module):
         for _ in range(horizon):
             act = batched_policy_action_dist(flat_params, critic.graph_spec, s_obs, self.action_type)  # [B, M, A]
             if self.action_type == "discrete":
-                one_hot = F.one_hot(act.argmax(dim=-1), num_classes=self.action_dim).to(dtype=act.dtype)
+                if discrete_stochastic:
+                    a_idx = torch.distributions.Categorical(probs=act.clamp(min=1e-6)).sample()
+                else:
+                    a_idx = act.argmax(dim=-1)
+                one_hot = F.one_hot(a_idx, num_classes=self.action_dim).to(dtype=act.dtype)
                 act_in = act + (one_hot - act).detach()
             else:
                 act_in = act
@@ -995,6 +1006,7 @@ def optimize_policies_via_rssm(
     per_policy_betas: torch.Tensor | None = None,
     thompson_head_ids: torch.Tensor | None = None,
     ctx_refresh_every: int = 4,
+    discrete_stochastic: bool = True,
 ) -> torch.Tensor:
     """Path B (Dreamer RSSM H=6 + Live V_psi(s_H, theta)): Differentiable short-horizon imagined policy ascent.
 
@@ -1068,6 +1080,7 @@ def optimize_policies_via_rssm(
                 lcb_beta=lcb_beta,
                 per_policy_betas=betas_act,
                 thompson_head_ids=ts_act,
+                discrete_stochastic=discrete_stochastic,
             )
             loss = -imag_vals.sum()
             optimizer.zero_grad()
@@ -1298,6 +1311,7 @@ def score_policies_unified(
     horizon: int = 6,
     lcb_beta: float = 0.0,
     gamma: float = 0.99,
+    discrete_stochastic: bool = True,
 ) -> torch.Tensor:
     """Out-of-sample evaluation of candidate policies using unified V_psi(s_0, theta) or Dreamer RSSM + live V_psi(s_H, theta)."""
     critic.eval()
@@ -1316,6 +1330,7 @@ def score_policies_unified(
                 horizon=horizon,
                 gamma=gamma,
                 lcb_beta=lcb_beta,
+                discrete_stochastic=discrete_stochastic,
             ).cpu()
     raw_s = buffer.sample_init_obs(24, device=device)
     norm_s = normalize_obs_tensor(raw_s, obs_mean, obs_std)

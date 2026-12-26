@@ -651,10 +651,12 @@ def parse_args(argv=None):
     parser.add_argument("--rl-max-delta-rms", type=float, default=0.25, help="Max per-iteration scale-normalized RMS parameter step for PeVFA-RL actors (0 disables)")
     parser.add_argument("--crn-verify-episodes", type=int, default=8, help="Paired CRN verification episodes before promoting a candidate policy to incumbent")
     parser.add_argument("--crn-lcb-z", type=float, default=1.0, help="Paired-difference LCB z-threshold (mean_d - z*SE_d > 0) for variance-safe CRN promotion (0 disables LCB check)")
+    parser.add_argument("--crn-verify-topk", type=int, default=0, help="Number of top candidates verified in CRN against incumbent (0=auto: 2 in --unified-pool, 1 otherwise)")
     parser.add_argument("--dueling-state-head", action="store_true", help="Opt-in Dueling Q=V+A decomposition inside StateActionQHead (default: False, clean single-stream head)")
     parser.add_argument("--unified-pool", action="store_true", help="R23 Unified 5-step Policy-Pool mode: Top-K Diverse Elites + single (parent, sigma0, T, head) generator + Off-Policy Population GPI + multi_probe + Paired-LCB CRN (zero ARS / RL actors / legacy clutter)")
     parser.add_argument("--unified-pool-size", type=int, default=28, help="Number of unified (parent, sigma0, T, head) candidates generated per iteration in --unified-pool mode")
     parser.add_argument("--elite-pop-size", type=int, default=12, help="Size of Top-K functionally diverse elite population in --unified-pool mode")
+    parser.add_argument("--elite-critic-blend", type=float, default=0.50, help="Weight on critic LCB z-score when ranking/pruning DiverseElitePopulation (0=raw empirical only)")
     parser.add_argument("--pop-gpi-stitch", action="store_true", help="Add pure off-policy Population GPI stitched candidate every iteration (auto-enabled by --unified-pool)")
 
     # R21: Mid-episode policy switching + telescoping return bootstrap + single-policy GPI distillation
@@ -795,11 +797,6 @@ def train(argv=None):
     set_seed(args.seed)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    if device.type == "cpu":
-        if int(args.torch_threads) > 0:
-            torch.set_num_threads(int(args.torch_threads))
-        elif int(args.torch_threads) == 0 and int(args.num_rollout_workers) >= 2:
-            torch.set_num_threads(min(4, max(1, os.cpu_count() or 1)))
     env_info = inspect_env(args.env_id)
     preset = ENV_PRESETS.get(args.env_id, {})
 
@@ -808,23 +805,18 @@ def train(argv=None):
     ars_sigma = float(args.ars_sigma)
     ars_lr = float(args.ars_lr)
     use_qd_explorer = not bool(args.no_qd_explorer)
-    if args.stochastic_rollouts:
+    if args.deterministic_rollouts:
+        deterministic = True
+    elif args.stochastic_rollouts:
         deterministic = False
     else:
-        deterministic = True
+        # Discrete policies optimize E_{a ~ softmax}[Q(s, a, theta)]; categorical rollouts match the critic exactly.
+        deterministic = env_info["action_type"] != "discrete"
 
     obs_dim = env_info["obs_dim"]
     action_dim = env_info["action_dim"]
     is_cnn = (env_info.get("obs_type") == "image") or (preset.get("policy_type") == "cnn")
     nov_str = "auto" if args.qd_novelty_weight is None else f"{args.qd_novelty_weight:.2f}"
-    print(
-        f"Device: {device} (threads={torch.get_num_threads()}) | Env: {args.env_id} (obs={env_info['obs_type']}:{obs_dim}, "
-        f"{env_info['action_type']}({action_dim})) | det={deterministic} | solve>={solve_return:.1f} "
-        f"| sigma={ars_sigma} lr={ars_lr} lw_scale={not args.no_layerwise_scale} shaping={args.ars_shaping} "
-        f"div_w={args.diversity_weight} qd={use_qd_explorer}({nov_str}) simple_pevf={args.simple_pevf} "
-        f"unified_pool={args.unified_pool}({args.traj_critic_mode}) dueling={args.dueling_state_head} | Workers: {args.num_rollout_workers}",
-        flush=True,
-    )
 
     world_model = None
     world_model_optimizer = None
@@ -868,6 +860,17 @@ def train(argv=None):
 
     template_policy = policy_cls(**policy_kwargs, hidden_init_gain=1.0, output_init_gain=0.1)
     graph_spec = PolicyGraphSpec.from_policy_model(template_policy)
+    if device.type == "cpu":
+        torch.set_num_threads(int(args.torch_threads) if int(args.torch_threads) > 0 else 1)
+
+    print(
+        f"Device: {device} (threads={torch.get_num_threads()}) | Env: {args.env_id} (obs={env_info['obs_type']}:{obs_dim}, "
+        f"{env_info['action_type']}({action_dim})) | det={deterministic} | solve>={solve_return:.1f} "
+        f"| sigma={ars_sigma} lr={ars_lr} lw_scale={not args.no_layerwise_scale} shaping={args.ars_shaping} "
+        f"div_w={args.diversity_weight} qd={use_qd_explorer}({nov_str}) simple_pevf={args.simple_pevf} "
+        f"unified_pool={args.unified_pool}({args.traj_critic_mode}) dueling={args.dueling_state_head} | Workers: {args.num_rollout_workers}",
+        flush=True,
+    )
     print(
         f"{policy_cls.__name__} layers={graph_spec.layer_dims} edges={graph_spec.edge_specs} "
         f"act={graph_spec.activation} params={graph_spec.total_params} "
@@ -1474,6 +1477,7 @@ def train(argv=None):
                             per_policy_steps=u_steps,
                             per_policy_betas=u_betas,
                             thompson_head_ids=u_ts_ids,
+                            discrete_stochastic=not deterministic,
                         )
                     else:
                         pool_pols = optimize_policies_via_state_critic(
@@ -1833,6 +1837,7 @@ def train(argv=None):
                             lcb_beta=args.lcb_beta,
                             max_step_radii=tj_radii,
                             param_scale=param_scale,
+                            discrete_stochastic=not deterministic,
                         )
                     else:
                         traj_pols = optimize_policies_via_state_critic(
@@ -2032,6 +2037,7 @@ def train(argv=None):
                     rssm=rssm_wm,
                     horizon=args.traj_wm_horizon,
                     gamma=args.gamma,
+                    discrete_stochastic=not deterministic,
                 )
                 tj_r = pearson_corr(tj_scores, critic.transform_return(disc_returns_tensor[:tj_eval_n]))
 
@@ -2064,7 +2070,26 @@ def train(argv=None):
                     if (ref_obs.shape[0] > 0 and world_model is None)
                     else None
                 )
-                elite_pop.add_batch(candidate_params[:ep_n], returns_tensor[:ep_n], signatures=ep_sigs)
+                use_critic_denoise = (
+                    (not is_warmup)
+                    and float(args.elite_critic_blend) > 0.0
+                    and math.isfinite(ema_oos_r)
+                    and ema_oos_r >= 0.25
+                )
+                elite_pop.add_batch(
+                    candidate_params[:ep_n],
+                    returns_tensor[:ep_n],
+                    signatures=ep_sigs,
+                    prune=not use_critic_denoise,
+                )
+                if use_critic_denoise and len(elite_pop) > 0:
+                    ep_all = torch.stack([m["params"] for m in elite_pop.members], dim=0).to(device)
+                    critic.eval()
+                    with torch.no_grad():
+                        c_mean, c_std = critic.forward_mean_std(ep_all)
+                        c_lcb = (c_mean - float(args.lcb_beta) * c_std).cpu()
+                    critic.train()
+                    elite_pop.rescore_and_prune(c_lcb, blend=float(args.elite_critic_blend))
 
             # R21: Mid-episode policy switching (kept strictly separate from un-switched global J(theta)!)
             if use_switch and (not is_warmup) and encoder_cpu is None and traj_buffer is not None and args.switch_episodes > 0:
@@ -2362,22 +2387,30 @@ def train(argv=None):
                     gt_end = idx_anchor
                     if gt_end > gt_start:
                         gt_block = returns_tensor[gt_start:gt_end]
-                        best_gt_rel = int(torch.argmax(gt_block).item())
-                        best_gt_ret = float(gt_block[best_gt_rel].item())
                         pair_mean_r = (
                             float(returns_tensor[: 2 * n_main_pairs].mean().item())
                             if n_main_pairs > 0
                             else -float("inf")
                         )
                         margin = max(0.15, 0.02 * abs(anc_ret))
-                        if best_gt_ret > max(anc_ret, pair_mean_r) + margin:
-                            win_abs_idx = gt_start + best_gt_rel
+                        thresh_r = max(anc_ret, pair_mean_r) + margin
+                        crn_topk = int(args.crn_verify_topk) if int(args.crn_verify_topk) > 0 else (2 if args.unified_pool else 1)
+                        crn_topk = max(1, min(crn_topk, int(gt_block.shape[0])))
+                        top_vals, top_rels = torch.topk(gt_block, k=crn_topk)
+                        cand_abs_indices = [
+                            gt_start + int(top_rels[ci].item())
+                            for ci in range(crn_topk)
+                            if float(top_vals[ci].item()) > thresh_r
+                        ]
+                        if cand_abs_indices:
+                            crn_eps = max(1, int(args.crn_verify_episodes))
+                            win_abs_idx = cand_abs_indices[0]
                             cand_theta = candidate_params[win_abs_idx].clone()
                             confirmed = True
-                            crn_eps = max(1, int(args.crn_verify_episodes))
                             if args.episodes_per_policy < crn_eps and encoder_cpu is None:
+                                cand_stack = [candidate_params[idx_c].clone() for idx_c in cand_abs_indices] + [theta]
                                 _, ver_rets, ver_ep_rets = rollout_manager.rollout_flat(
-                                    flat_params_cpu=torch.stack([cand_theta, theta], dim=0),
+                                    flat_params_cpu=torch.stack(cand_stack, dim=0),
                                     layer_dims=None if cnn_kwargs is not None else graph_spec.layer_dims,
                                     activation=graph_spec.activation,
                                     deterministic=deterministic,
@@ -2394,19 +2427,36 @@ def train(argv=None):
                                     obs_mean=obs_mean,
                                     obs_std=obs_std,
                                 )
-                                if (
-                                    float(args.crn_lcb_z) > 0.0
-                                    and len(ver_ep_rets) == 2
-                                    and len(ver_ep_rets[0]) == len(ver_ep_rets[1])
-                                    and len(ver_ep_rets[0]) >= 2
-                                ):
-                                    diffs = np.asarray(ver_ep_rets[0], dtype=np.float64) - np.asarray(ver_ep_rets[1], dtype=np.float64)
-                                    mean_d = float(diffs.mean())
-                                    se_d = float(diffs.std(ddof=1) / math.sqrt(len(diffs)))
-                                    min_gain = max(0.05, 0.005 * abs(float(ver_rets[1])))
-                                    confirmed = (mean_d > min_gain) and ((mean_d - float(args.crn_lcb_z) * se_d) > 0.0)
-                                else:
-                                    confirmed = ver_rets[0] > ver_rets[1] + margin
+                                inc_slot = len(cand_abs_indices)
+                                inc_ver_ret = float(ver_rets[inc_slot])
+                                best_score = -float("inf")
+                                confirmed = False
+                                for c_slot, abs_i in enumerate(cand_abs_indices):
+                                    if (
+                                        float(args.crn_lcb_z) > 0.0
+                                        and len(ver_ep_rets) == inc_slot + 1
+                                        and len(ver_ep_rets[c_slot]) == len(ver_ep_rets[inc_slot])
+                                        and len(ver_ep_rets[c_slot]) >= 2
+                                    ):
+                                        diffs = np.asarray(ver_ep_rets[c_slot], dtype=np.float64) - np.asarray(
+                                            ver_ep_rets[inc_slot], dtype=np.float64
+                                        )
+                                        mean_d = float(diffs.mean())
+                                        se_d = float(diffs.std(ddof=1) / math.sqrt(len(diffs)))
+                                        min_gain = max(0.05, 0.005 * abs(inc_ver_ret))
+                                        lcb_d = mean_d - float(args.crn_lcb_z) * se_d
+                                        if (mean_d > min_gain) and (lcb_d > 0.0) and (lcb_d > best_score):
+                                            best_score = lcb_d
+                                            win_abs_idx = abs_i
+                                            cand_theta = candidate_params[abs_i].clone()
+                                            confirmed = True
+                                    else:
+                                        gain = float(ver_rets[c_slot]) - inc_ver_ret
+                                        if gain > margin and gain > best_score:
+                                            best_score = gain
+                                            win_abs_idx = abs_i
+                                            cand_theta = candidate_params[abs_i].clone()
+                                            confirmed = True
                             if confirmed:
                                 theta = cand_theta
                                 v_mom.mul_(0.5)

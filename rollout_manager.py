@@ -416,6 +416,7 @@ def rollout_worker_fn(args):
                 "init_action": np.asarray(steps[0][2], dtype=np.float32),
                 "init_rtg": np.array(rtgs[0], dtype=np.float32),
                 "policy_idx": np.array(int(cfg.get("policy_idx", -1)) if has_cfg else -1, dtype=np.int64),
+                "ep_idx": np.array(ep, dtype=np.int64),
             }
             trajectories.append(traj)
 

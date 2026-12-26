@@ -2395,6 +2395,117 @@ def test_r23_unified_pool_rssm_pop_gpi_same_seed_and_resume(tmp_path):
     assert len(c_full["elite_pop_state"]["members"]) == len(c_res["elite_pop_state"]["members"])
 
 
+def test_r24_discrete_stochastic_elite_denoise_and_multi_ep_seed_groups(tmp_path):
+    """Verify R24 critic-denoised elite pruning, ST-Categorical discrete RSSM gradients, multi-ep seed_group tagging, and CartPole 3-ep stochastic run."""
+    import numpy as np
+    from policy_diversity import DiverseElitePopulation
+    from rssm_world_model import DreamerRSSM, SequenceTrajectoryBuffer
+    from train import train
+
+    torch.manual_seed(41)
+
+    # 1. DiverseElitePopulation critic-denoised rescore_and_prune flushes a high-1ep fluke below stronger consistent elites
+    pop = DiverseElitePopulation(max_size=3, min_sig_dist=0.05)
+    params = torch.eye(5)
+    sigs = torch.eye(5)
+    # Member 0 has high lucky 1-ep return (+100) but terrible critic LCB (-50); members 1..3 have solid returns + high critic LCB
+    rets = torch.tensor([100.0, 80.0, 75.0, 70.0, 10.0])
+    pop.add_batch(params, rets, signatures=sigs, prune=False)
+    assert len(pop) == 5
+    critic_scores = torch.tensor([-50.0, 90.0, 85.0, 80.0, 0.0])
+    pop.rescore_and_prune(critic_scores, blend=0.5)
+    assert len(pop) == 3
+    kept_rets = [round(m["ret"], 1) for m in pop.members]
+    assert 100.0 not in kept_rets, f"Expected fluke (ret=100, critic=-50) to be evicted, got {kept_rets}"
+    assert set(kept_rets) == {80.0, 75.0, 70.0}
+
+    # 2. Exact per-ep_idx seed_group tagging for episodes_per_policy > 1
+    buf = SequenceTrajectoryBuffer(param_dim=5, obs_dim=4, action_dim=2, action_type="discrete", max_episodes=20)
+    trajs = []
+    for p_i in range(2):
+        for ep_i in range(3):
+            trajs.append({
+                "obs": np.zeros((4, 4), dtype=np.float32),
+                "next_obs": np.zeros((4, 4), dtype=np.float32),
+                "action": np.zeros((4,), dtype=np.float32),
+                "reward": np.ones((4,), dtype=np.float32),
+                "terminated": np.zeros((4,), dtype=np.float32),
+                "rtg": np.ones((4,), dtype=np.float32),
+                "policy_idx": p_i,
+                "ep_idx": ep_i,
+            })
+    buf.add_trajectories(trajs, params[:2], seed_group=7)
+    sgs = sorted(int(ep["seed_group"].item()) for ep in buf.episodes)
+    assert sgs == [700, 700, 701, 701, 702, 702], f"Expected exact per-(iter,ep_idx) seed_groups, got {sgs}"
+
+    # 3. Discrete ST-Categorical RSSM imagination preserves smooth gradients wrt policy params
+    pol = PolicyModel(4, (8, 8), 2, activation="tanh")
+    spec = PolicyGraphSpec.from_policy_model(pol)
+    crit = StrategyCriticEnsemble(
+        spec,
+        num_critics=1,
+        critic_arch="hier_gt",
+        d_model=16,
+        num_layers=2,
+        num_heads=4,
+        num_value_heads=2,
+        enable_state_critic=True,
+        state_obs_dim=4,
+        state_action_dim=2,
+        state_action_type="discrete",
+        state_hidden_dim=32,
+    )
+    rssm = DreamerRSSM(obs_dim=4, action_dim=2, action_type="discrete", hidden_dim=32, deter_dim=32, num_cats=4, num_classes=4)
+    p_var = torch.randn(2, spec.total_params, requires_grad=True)
+    h0, z0 = rssm.init_state(4, torch.device("cpu"))
+    s0 = torch.randn(4, 4)
+    vals = rssm.imagine_return_with_live_critic(
+        flat_params=p_var, critic=crit, h0=h0, z0=z0, s0_obs=s0, horizon=3, discrete_stochastic=True
+    )
+    vals.sum().backward()
+    assert p_var.grad is not None and torch.isfinite(p_var.grad).all() and float(p_var.grad.abs().sum().item()) > 0.0
+
+    # 4. End-to-end smoke test: discrete CartPole-v1 with default stochastic rollouts, episodes_per_policy=3, Top-2 CRN, and critic-denoised elites
+    run_dir = tmp_path / "r24_cartpole"
+    train([
+        "--env-id", "CartPole-v1",
+        "--hidden-dims", "8", "8",
+        "--critic-arch", "hier_gt",
+        "--critic-d-model", "16",
+        "--critic-num-layers", "2",
+        "--critic-num-heads", "4",
+        "--critic-value-heads", "2",
+        "--unified-pool",
+        "--unified-pool-size", "8",
+        "--elite-pop-size", "6",
+        "--elite-critic-blend", "0.5",
+        "--traj-critic-mode", "rssm",
+        "--traj-wm-horizon", "3",
+        "--traj-wm-updates", "2",
+        "--switch-mode", "multi_probe",
+        "--switch-episodes", "2",
+        "--switch-pool-size", "12",
+        "--episodes-per-policy", "3",
+        "--crn-verify-episodes", "4",
+        "--crn-verify-topk", "2",
+        "--crn-lcb-z", "0.5",
+        "--traj-max-episodes", "80",
+        "--traj-hidden-dim", "32",
+        "--traj-joint-updates", "1",
+        "--traj-head-updates", "4",
+        "--traj-max-steps-per-ep", "32",
+        "--warmup-iters", "1",
+        "--iters", "2",
+        "--eval-every", "2",
+        "--eval-episodes", "2",
+        "--num-rollout-workers", "1",
+        "--seed", "42",
+        "--save-dir", str(run_dir),
+    ])
+    assert (run_dir / "latest_checkpoint.pt").exists()
+
+
+
 
 
 
