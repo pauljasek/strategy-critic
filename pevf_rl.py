@@ -1093,3 +1093,109 @@ def distill_switched_trajectories(
         for p, req in zip(critic.parameters(), prev_req):
             p.requires_grad_(req)
         critic.train(was_training)
+
+
+def distill_population_gpi(
+    init_theta: torch.Tensor,
+    pop_params: torch.Tensor,
+    critic: StrategyCriticEnsemble,
+    buffer: SequenceTrajectoryBuffer,
+    obs_mean: np.ndarray | None,
+    obs_std: np.ndarray | None,
+    action_type: str,
+    device: torch.device,
+    num_states: int = 256,
+    num_steps: int = 32,
+    lr: float = 3e-3,
+    lcb_beta: float = 0.5,
+    max_rel_radius: float = 0.35,
+    param_scale: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Pure Off-Policy Population GPI Stitching across a diverse elite population (discrete & continuous unified).
+
+    For M states sampled from the off-policy buffer, evaluates V_psi^LCB(s, theta_k) across all K elites in one
+    vectorized pass, selects the state-wise best specialist theta*(s) = argmax_k V_psi^LCB(s, theta_k), and distills
+    pi_{theta*(s)}(s) into a single deployable candidate policy in function space (immune to neuron permutations).
+    """
+    if pop_params.shape[0] < 2 or len(buffer) == 0 or not critic.has_state_critic:
+        return init_theta.detach().cpu().clone()
+
+    was_training = critic.training
+    prev_req = [p.requires_grad for p in critic.parameters()]
+    critic.eval()
+    for p in critic.parameters():
+        p.requires_grad_(False)
+
+    try:
+        with torch.no_grad():
+            raw_s = buffer.sample_states(num_states, device=device, init_frac=0.25)
+            if raw_s.shape[0] < 4:
+                return init_theta.detach().cpu().clone()
+            norm_s = normalize_obs_tensor(raw_s, obs_mean, obs_std)  # [M, D_obs]
+            m_states = int(norm_s.shape[0])
+            pop_dev = pop_params.detach().to(device=device, dtype=torch.float32)  # [K, P]
+            k_pop = int(pop_dev.shape[0])
+
+            # Single vectorized pass over all K elites and M buffer states
+            ro_pop = critic.encode_policy_readouts(pop_dev)
+            _, _, v_lcb = critic.forward_state_v_lcb_from_readout(
+                readouts=ro_pop,
+                flat_params=pop_dev,
+                norm_obs=norm_s,
+                lcb_beta=lcb_beta,
+                target=False,
+            )  # [K, M]
+            best_k = v_lcb.argmax(dim=0)  # [M]
+            m_idx = torch.arange(m_states, device=device)
+
+            # Emphasize states where another specialist beats incumbent (index 0) while preserving full state coverage
+            best_v = v_lcb[best_k, m_idx]
+            gain = (best_v - v_lcb[0]).clamp(min=0.0)
+            state_w = 1.0 + gain / (gain.mean().clamp(min=0.1))  # [M]
+            state_w = state_w / state_w.mean().clamp(min=1e-6)
+
+            obs_km = norm_s.unsqueeze(0).expand(k_pop, -1, -1)
+            pop_acts = batched_policy_action_dist(pop_dev, critic.graph_spec, obs_km, action_type)  # [K, M, A]
+            target_acts = pop_acts[best_k, m_idx].detach()  # [M, A]
+
+        anchor = init_theta.detach().to(device=device, dtype=torch.float32)
+        p_var = anchor.clone().requires_grad_(True)
+        opt = torch.optim.Adam([p_var], lr=lr)
+        scale_dev = None if param_scale is None else param_scale.detach().to(device=device, dtype=torch.float32)
+        safe_scale = None if scale_dev is None else scale_dev.clamp(min=1e-3)
+        rel_scale = None if safe_scale is None else (safe_scale / safe_scale.mean().clamp(min=1e-6))
+        max_r = max_rel_radius * max(float(anchor.norm().item()), 1.0)
+        mb = min(64, m_states)
+
+        for _ in range(num_steps):
+            idx = torch.randint(0, m_states, (mb,), device=device)
+            o_mb = norm_s[idx]
+            t_mb = target_acts[idx]
+            w_mb = state_w[idx]
+            logits = batched_policy_logits(p_var.unsqueeze(0), critic.graph_spec, o_mb.unsqueeze(0)).squeeze(0)
+            if action_type == "discrete":
+                per_s = -(t_mb * F.log_softmax(logits, dim=-1)).sum(dim=-1)
+            else:
+                per_s = F.smooth_l1_loss(torch.tanh(logits), t_mb, beta=0.5, reduction="none").mean(dim=-1)
+            loss = (per_s * w_mb).mean()
+
+            opt.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_([p_var], 2.0)
+            prev_p = p_var.detach().clone()
+            opt.step()
+            if rel_scale is not None:
+                with torch.no_grad():
+                    p_var.copy_(prev_p + (p_var - prev_p) * rel_scale)
+            with torch.no_grad():
+                delta = p_var - anchor
+                norm = delta.norm().clamp(min=1e-8)
+                if float(norm.item()) > max_r:
+                    p_var.copy_(anchor + delta * (max_r / norm))
+
+        return p_var.detach().cpu()
+    finally:
+        for p, req in zip(critic.parameters(), prev_req):
+            p.requires_grad_(req)
+        critic.train(was_training)
+

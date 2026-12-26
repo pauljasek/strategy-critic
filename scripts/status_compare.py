@@ -141,7 +141,7 @@ def fmt_delta(v: float | None, base: float | None, env: str) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--prefixes", nargs="*", default=["r20_", "r21_v2_", "r21_v3_", "r21_v4_", "r21_v5_", "r22_"])
+    parser.add_argument("--prefixes", nargs="*", default=["r20_", "r21_v2_", "r21_v3_", "r21_v4_", "r21_v5_", "r22_", "r23_"])
     parser.add_argument("--out-json", type=str, default="checkpoints/r21_comparison_summary.json")
     args = parser.parse_args()
 

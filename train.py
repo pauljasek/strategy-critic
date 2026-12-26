@@ -10,6 +10,7 @@ from tqdm import tqdm
 from batch_utils import create_batch, shuffle_batch, create_minibatches
 from policy import Policy
 from policy_diversity import (
+    DiverseElitePopulation,
     GuidedESSubspace,
     MAPElitesArchive,
     MultiNicheEmitterPool,
@@ -36,6 +37,7 @@ from rssm_world_model import (
 )
 from pevf_rl import (
     PeVFActorPopulation,
+    distill_population_gpi,
     distill_switched_trajectories,
     ingest_switched_trajectories,
 )
@@ -648,6 +650,11 @@ def parse_args(argv=None):
     parser.add_argument("--rl-max-delta-rms", type=float, default=0.25, help="Max per-iteration scale-normalized RMS parameter step for PeVFA-RL actors (0 disables)")
     parser.add_argument("--crn-verify-episodes", type=int, default=8, help="Paired CRN verification episodes before promoting a candidate policy to incumbent")
     parser.add_argument("--crn-lcb-z", type=float, default=1.0, help="Paired-difference LCB z-threshold (mean_d - z*SE_d > 0) for variance-safe CRN promotion (0 disables LCB check)")
+    parser.add_argument("--dueling-state-head", action="store_true", help="Opt-in Dueling Q=V+A decomposition inside StateActionQHead (default: False, clean single-stream head)")
+    parser.add_argument("--unified-pool", action="store_true", help="R23 Unified 5-step Policy-Pool mode: Top-K Diverse Elites + single (parent, sigma0, T, head) generator + Off-Policy Population GPI + multi_probe + Paired-LCB CRN (zero ARS / RL actors / legacy clutter)")
+    parser.add_argument("--unified-pool-size", type=int, default=28, help="Number of unified (parent, sigma0, T, head) candidates generated per iteration in --unified-pool mode")
+    parser.add_argument("--elite-pop-size", type=int, default=12, help="Size of Top-K functionally diverse elite population in --unified-pool mode")
+    parser.add_argument("--pop-gpi-stitch", action="store_true", help="Add pure off-policy Population GPI stitched candidate every iteration (auto-enabled by --unified-pool)")
 
     # R21: Mid-episode policy switching + telescoping return bootstrap + single-policy GPI distillation
     parser.add_argument("--switch-mode", type=str, default="none", choices=["none", "explore", "gpi", "multi_probe"], help="Mid-episode policy switching mode: none, explore, gpi, or multi_probe (high-frequency random-timestep off-policy probing across a large policy pool)")
@@ -768,6 +775,22 @@ def train(argv=None):
             args.rl_algo = "td3"
         if args.traj_max_episodes == 400:
             args.traj_max_episodes = 2400
+    if args.unified_pool:
+        # R23 Unified 5-Step Policy-Pool preset: pure off-policy population search powered by
+        # single-stream state+parameter critic (+ optional H=6 Dreamer RSSM), zero ARS/RL/legacy clutter.
+        args.rl_algo = "none"
+        args.rl_pure = False
+        args.no_map_elites = True
+        args.no_qd_explorer = True
+        args.diverse_dual_pool = False
+        args.diversity_weight = 0.0
+        args.guided_es = False
+        args.ars_line_search = False
+        args.pop_gpi_stitch = True
+        if args.traj_critic_mode == "none":
+            args.traj_critic_mode = "rssm"
+        if args.traj_max_episodes == 400:
+            args.traj_max_episodes = 2400
     set_seed(args.seed)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -792,7 +815,8 @@ def train(argv=None):
         f"Device: {device} | Env: {args.env_id} (obs={env_info['obs_type']}:{obs_dim}, "
         f"{env_info['action_type']}({action_dim})) | det={deterministic} | solve>={solve_return:.1f} "
         f"| sigma={ars_sigma} lr={ars_lr} lw_scale={not args.no_layerwise_scale} shaping={args.ars_shaping} "
-        f"div_w={args.diversity_weight} qd={use_qd_explorer}({nov_str}) simple_pevf={args.simple_pevf} | Workers: {args.num_rollout_workers}",
+        f"div_w={args.diversity_weight} qd={use_qd_explorer}({nov_str}) simple_pevf={args.simple_pevf} "
+        f"unified_pool={args.unified_pool}({args.traj_critic_mode}) dueling={args.dueling_state_head} | Workers: {args.num_rollout_workers}",
         flush=True,
     )
 
@@ -870,6 +894,7 @@ def train(argv=None):
         state_action_dim=action_dim if use_traj_state else 0,
         state_action_type=env_info["action_type"],
         state_hidden_dim=args.traj_hidden_dim,
+        dueling_state_head=args.dueling_state_head,
     )
     critic = StrategyCriticEnsemble(
         graph_spec=graph_spec,
@@ -909,6 +934,7 @@ def train(argv=None):
     map_archive = MAPElitesArchive()
     guided_subspace = GuidedESSubspace(max_k=args.guided_es_k)
     emitter_pool = MultiNicheEmitterPool(num_emitters=args.num_emitters, stall_limit=12)
+    elite_pop = DiverseElitePopulation(max_size=args.elite_pop_size)
 
     traj_buffer: SequenceTrajectoryBuffer | None = None
     rssm_wm: DreamerRSSM | None = None
@@ -1065,6 +1091,8 @@ def train(argv=None):
             rssm_wm.load_extra_state_dict(ckpt["rssm_state"])
         if rl_pop is not None and ckpt.get("rl_pop_state") is not None:
             rl_pop.load_state_dict(ckpt["rl_pop_state"])
+        if ckpt.get("elite_pop_state") is not None:
+            elite_pop.load_state_dict(ckpt["elite_pop_state"])
         if ckpt.get("emitter_pool_state") is not None:
             emitter_pool.load_state_dict(ckpt["emitter_pool_state"])
         else:
@@ -1233,6 +1261,7 @@ def train(argv=None):
                 "map_archive_state": map_archive.state_dict(),
                 "guided_subspace_state": guided_subspace.state_dict(),
                 "emitter_pool_state": emitter_pool.state_dict(),
+                "elite_pop_state": elite_pop.state_dict(),
                 "traj_buffer_state": None if traj_buffer is None else traj_buffer.state_dict(),
                 "rssm_state": None if rssm_wm is None else rssm_wm.extra_state_dict(),
                 "rl_pop_state": None if rl_pop is None else rl_pop.state_dict(),
@@ -1314,6 +1343,186 @@ def train(argv=None):
                     )
                 else:
                     candidate_params = pool
+            elif args.unified_pool:
+                # R23 Unified 5-Step Policy-Pool:
+                #   1. ONE single-parent generator (parent in P, sigma0 in [0, 1], T in {0, 4, 12, 24}, head)
+                #   2. ONE multi-parent recombination operator (Off-Policy Population GPI Stitch over P)
+                n_pairs = 0
+                n_exp_pairs = 0
+                n_main_pairs = 0
+                n_global_fresh = 0
+                parts = []
+                cursor = 0
+
+                pop_mat = elite_pop.get_params_tensor(incumbent_theta=theta)  # [K, P], incumbent at 0
+                k_pop = int(pop_mat.shape[0])
+                n_u = max(8, int(args.unified_pool_size))
+                s_lo = 0.02 if args.subset_sigma_min is None else float(args.subset_sigma_min)
+                s_hi = 0.95 if args.subset_sigma_max is None else float(args.subset_sigma_max)
+
+                def _rand_pols(cnt: int) -> torch.Tensor:
+                    return make_random_policy_params(
+                        cnt,
+                        policy_kwargs,
+                        gains=(0.8, 1.0, math.sqrt(2.0)),
+                        output_gains=(0.05, 0.1, 0.25),
+                        output_bias_stds=(0.0, 0.05, 0.25, 0.5),
+                        policy_cls=policy_cls,
+                    )
+
+                def _mut_pols(cnt: int, lo: float, hi: float) -> torch.Tensor:
+                    return generate_constant_energy_subset_mutations(
+                        parents=pop_mat,
+                        num_mutations=cnt,
+                        graph_spec=graph_spec,
+                        sigma0=args.subset_mutation_sigma,
+                        param_scale=param_scale,
+                        p_min=1.0 if args.no_subset_mutations else None,
+                        sigma_min=lo,
+                        sigma_max=hi,
+                    )
+
+                tier_depths = (0, 4, 12, 24)
+                tier_counts = [n_u // 4 + (1 if ti < (n_u % 4) else 0) for ti in range(4)]
+                u_inits_l: list[torch.Tensor] = []
+                u_steps_l: list[int] = []
+                u_radii_l: list[float] = []
+
+                for t_idx, (t_depth, n_t) in enumerate(zip(tier_depths, tier_counts)):
+                    if n_t <= 0:
+                        continue
+                    if t_depth == 0:
+                        # Unbiased T=0 exploration: pure random (sigma0=1) + full continuum subset mutations
+                        n_r = max(1, int(round(n_t * 0.30)))
+                        n_m = max(0, n_t - n_r)
+                        if n_r > 0:
+                            rp = _rand_pols(n_r)
+                            for j in range(n_r):
+                                u_inits_l.append(rp[j])
+                                u_steps_l.append(0)
+                                u_radii_l.append(0.0)
+                        if n_m > 0:
+                            mp = _mut_pols(n_m, s_lo, s_hi)
+                            for j in range(n_m):
+                                u_inits_l.append(mp[j])
+                                u_steps_l.append(0)
+                                u_radii_l.append(0.0)
+                    else:
+                        # Refined tiers T in {4, 12, 24}: exact elites (sigma0=0) + continuum seeds (+ 1 pure random in deep tier)
+                        n_r = 1 if (t_depth >= 24 and n_t >= 4) else 0
+                        n_exact = max(1, (n_t - n_r) // 2)
+                        n_mut = max(0, n_t - n_r - n_exact)
+                        r_inc = 0.06 if t_depth == 4 else (0.16 if t_depth == 12 else 0.28)
+                        r_el = 0.12 if t_depth == 4 else (0.25 if t_depth == 12 else 0.38)
+                        m_lo, m_hi = (
+                            (s_lo, min(0.45, s_hi))
+                            if t_depth == 4
+                            else ((max(0.05, s_lo), min(0.70, s_hi)) if t_depth == 12 else (max(0.20, s_lo), s_hi))
+                        )
+                        for j in range(n_exact):
+                            src = pop_mat[j % k_pop].clone()
+                            u_inits_l.append(src)
+                            u_steps_l.append(t_depth)
+                            u_radii_l.append((r_inc if j == 0 else r_el) * max(float(src.norm().item()), 1.0))
+                        if n_mut > 0:
+                            mp = _mut_pols(n_mut, m_lo, m_hi)
+                            for j in range(n_mut):
+                                u_inits_l.append(mp[j])
+                                u_steps_l.append(t_depth)
+                                u_radii_l.append(r_el * max(float(mp[j].norm().item()), 1.0))
+                        if n_r > 0:
+                            rp = _rand_pols(n_r)
+                            for j in range(n_r):
+                                u_inits_l.append(rp[j])
+                                u_steps_l.append(t_depth)
+                                u_radii_l.append(0.45 * max(float(rp[j].norm().item()), 1.0))
+
+                u_inits = torch.stack(u_inits_l, dim=0)
+                u_steps = torch.tensor(u_steps_l, dtype=torch.long)
+                u_radii = torch.tensor(u_radii_l, dtype=torch.float32)
+                u_ts_ids, u_betas = (
+                    _build_epistemic_spectrum(u_inits.shape[0], critic.total_heads, args.lcb_beta)
+                    if critic.total_heads > 1
+                    else (None, None)
+                )
+
+                if use_traj_state and traj_buffer is not None and len(traj_buffer) >= 4:
+                    if rssm_wm is not None:
+                        pool_pols = optimize_policies_via_rssm(
+                            rssm=rssm_wm,
+                            critic=critic,
+                            init_params=u_inits,
+                            buffer=traj_buffer,
+                            obs_mean=obs_mean,
+                            obs_std=obs_std,
+                            action_low=env_info["action_low"],
+                            action_high=env_info["action_high"],
+                            device=device,
+                            num_steps=int(u_steps.max().item()),
+                            lr=args.traj_actor_lr,
+                            horizon=args.traj_wm_horizon,
+                            gamma=args.gamma,
+                            lcb_beta=args.lcb_beta,
+                            max_step_radii=u_radii,
+                            param_scale=param_scale,
+                            per_policy_steps=u_steps,
+                            per_policy_betas=u_betas,
+                            thompson_head_ids=u_ts_ids,
+                        )
+                    else:
+                        pool_pols = optimize_policies_via_state_critic(
+                            critic=critic,
+                            init_params=u_inits,
+                            buffer=traj_buffer,
+                            obs_mean=obs_mean,
+                            obs_std=obs_std,
+                            device=device,
+                            num_steps=int(u_steps.max().item()),
+                            lr=args.traj_actor_lr,
+                            lcb_beta=args.lcb_beta,
+                            max_step_radii=u_radii,
+                            param_scale=param_scale,
+                            per_policy_steps=u_steps,
+                            per_policy_betas=u_betas,
+                            thompson_head_ids=u_ts_ids,
+                        )
+                else:
+                    pool_pols = u_inits
+
+                n_t0 = int(tier_counts[0])
+                fresh_slice = (cursor, cursor + n_t0)
+                traj_slice = (cursor + n_t0, cursor + pool_pols.shape[0])
+                parts.append(pool_pols)
+                cursor += int(pool_pols.shape[0])
+
+                # Multi-parent recombination: Off-Policy Population GPI Stitch (+ optional winning switch distill)
+                distill_cands: list[torch.Tensor] = []
+                if args.pop_gpi_stitch and k_pop >= 2 and traj_buffer is not None and len(traj_buffer) >= 4:
+                    gpi_pol = distill_population_gpi(
+                        init_theta=theta,
+                        pop_params=pop_mat,
+                        critic=critic,
+                        buffer=traj_buffer,
+                        obs_mean=obs_mean,
+                        obs_std=obs_std,
+                        action_type=env_info["action_type"],
+                        device=device,
+                        lcb_beta=args.lcb_beta,
+                        param_scale=param_scale,
+                    )
+                    distill_cands.append(gpi_pol)
+                if pending_distill_theta is not None:
+                    distill_cands.append(pending_distill_theta)
+                if distill_cands:
+                    d_mat = torch.stack(distill_cands, dim=0)
+                    distill_slice = (cursor, cursor + d_mat.shape[0])
+                    parts.append(d_mat)
+                    cursor += int(d_mat.shape[0])
+
+                idx_anchor = cursor
+                parts.append(theta.unsqueeze(0))
+                cursor += 1
+                candidate_params = torch.cat(parts, dim=0)
             else:
                 parts = []
                 # Cosine decay (1.0 -> 0.45 on sigma, 1.0 -> 0.25 on lr): bold early exploration, rock-solid late stability.
@@ -1821,7 +2030,7 @@ def train(argv=None):
                 tj_r = pearson_corr(tj_scores, critic.transform_return(disc_returns_tensor[:tj_eval_n]))
 
             if collect_traj_transitions and traj_buffer is not None and trajectories:
-                traj_buffer.add_trajectories(trajectories, candidate_params)
+                traj_buffer.add_trajectories(trajectories, candidate_params, seed_group=iter_num)
                 if len(traj_buffer) >= 4:
                     init_raw = traj_buffer.sample_init_obs(16, device=device)
                     if init_raw.shape[0] > 0:
@@ -1834,9 +2043,30 @@ def train(argv=None):
                     probe_raw = traj_buffer.sample_states(16, device=device, init_frac=0.25)
                     critic.set_probe_obs(normalize_obs_tensor(probe_raw, obs_mean, obs_std))
 
+            if args.unified_pool or args.pop_gpi_stitch:
+                ep_n = rl_stoch_slice[0] if rl_stoch_slice[1] > rl_stoch_slice[0] else int(candidate_params.shape[0])
+                ep_sigs = (
+                    compute_action_signatures(
+                        candidate_params[:ep_n],
+                        ref_obs,
+                        policy_cls,
+                        policy_kwargs,
+                        env_info["action_type"],
+                        obs_mean,
+                        obs_std,
+                    )
+                    if (ref_obs.shape[0] > 0 and world_model is None)
+                    else None
+                )
+                elite_pop.add_batch(candidate_params[:ep_n], returns_tensor[:ep_n], signatures=ep_sigs)
+
             # R21: Mid-episode policy switching (kept strictly separate from un-switched global J(theta)!)
             if use_switch and (not is_warmup) and encoder_cpu is None and traj_buffer is not None and args.switch_episodes > 0:
                 sw_pool_list = [theta.clone()]
+                if len(elite_pop) > 0:
+                    ep_mat = elite_pop.get_params_tensor(incumbent_theta=theta)
+                    for k_e in range(1, min(ep_mat.shape[0], 10)):
+                        sw_pool_list.append(ep_mat[k_e].clone())
                 if rl_pop is not None:
                     rl_cur = rl_pop.get_params_cpu()
                     for k_r in range(rl_cur.shape[0]):

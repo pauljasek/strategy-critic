@@ -181,8 +181,9 @@ class SequenceTrajectoryBuffer:
         self,
         trajectories: Sequence[dict],
         candidate_params: torch.Tensor,
+        seed_group: int = -1,
     ) -> int:
-        """Ingest contiguous trajectory dicts tagged with policy_idx into the off-policy buffer."""
+        """Ingest contiguous trajectory dicts tagged with policy_idx (and optional CRN seed_group) into the off-policy buffer."""
         added = 0
         for traj in trajectories:
             if not traj or "obs" not in traj:
@@ -218,6 +219,7 @@ class SequenceTrajectoryBuffer:
                 else act_t
             )
             is_sw = int(traj.get("is_switched_seg", 0))
+            ep_sg = int(traj.get("seed_group", seed_group))
             entry = {
                 "obs": obs_store,
                 "next_obs": nobs_store,
@@ -234,6 +236,7 @@ class SequenceTrajectoryBuffer:
                 "init_action": init_act,
                 "init_rtg": init_rtg,
                 "is_switched_seg": torch.tensor(is_sw, dtype=torch.int64),
+                "seed_group": torch.tensor(ep_sg, dtype=torch.int64),
                 "params": candidate_params[p_idx].detach().cpu().float().clone(),
             }
             if self.buffer_mode == "fifo":
@@ -397,7 +400,7 @@ class SequenceTrajectoryBuffer:
         ep_ids = self.sample_episode_indices(b_size)
 
         params_list = []
-        init_obs_l, init_act_l, init_rtg_l = [], [], []
+        init_obs_l, init_act_l, init_rtg_l, sg_l = [], [], [], []
         mc_obs_l, mc_act_l, mc_rtg_l, mc_mask_l = [], [], [], []
         td_obs_l, td_act_l, td_rew_l, td_nobs_l, td_term_l = [], [], [], [], []
 
@@ -407,6 +410,8 @@ class SequenceTrajectoryBuffer:
             init_obs_l.append(ep["init_obs"].float())
             init_act_l.append(ep.get("init_action", ep["action"][0]).float())
             init_rtg_l.append(ep.get("init_rtg", ep["rtg"][0]).float())
+            sg_val = ep.get("seed_group")
+            sg_l.append(int(sg_val.item()) if sg_val is not None else -1)
             n_t = ep["obs"].shape[0]
             mc_idx = torch.randint(0, n_t, (mc_states_per_pol,))
             mc_obs_l.append(ep["obs"][mc_idx].float())
@@ -436,6 +441,7 @@ class SequenceTrajectoryBuffer:
         init_obs = normalize_obs_tensor(torch.stack(init_obs_l, dim=0).to(device), obs_mean, obs_std)
         init_act = normalize_action_tensor(torch.stack(init_act_l, dim=0).to(device), self.action_type, self.action_dim, action_low, action_high)
         init_rtg = torch.stack(init_rtg_l, dim=0).to(device)
+        seed_groups = torch.tensor(sg_l, dtype=torch.long, device=device)
 
         mc_obs = normalize_obs_tensor(torch.stack(mc_obs_l, dim=0).to(device), obs_mean, obs_std)
         mc_act = normalize_action_tensor(torch.stack(mc_act_l, dim=0).to(device), self.action_type, self.action_dim, action_low, action_high)
@@ -453,6 +459,7 @@ class SequenceTrajectoryBuffer:
             "init_obs": init_obs,
             "init_act": init_act,
             "init_rtg": init_rtg,
+            "seed_groups": seed_groups,
             "mc_obs": mc_obs,
             "mc_act": mc_act,
             "mc_rtg": mc_rtg,
@@ -800,15 +807,13 @@ class DreamerRSSM(nn.Module):
         horizon: int = 6,
         gamma: float = 0.99,
         lcb_beta: float = 0.5,
+        per_policy_betas: torch.Tensor | None = None,
+        thompson_head_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Unroll B policies over M posterior latent start states for H differentiable RSSM steps + live V_psi(s_H, theta).
 
-        Args:
-            flat_params: [B, P] candidate policies (may require grad).
-            critic: Unified StrategyCriticEnsemble with state-conditioned head enabled.
-            h0: [M, D_h], z0: [M, D_z], s0_obs: [M, D_obs] grounded posterior context states.
-        Returns:
-            imagined_norm_val: [B] mean normalized imagined return per policy (differentiable in flat_params!).
+        Uses Straight-Through one-hot categorical actions for discrete envs so prior_step always receives
+        in-distribution one-hot actions while preserving exact smooth gradients through softmax probabilities.
         """
         b_size = flat_params.shape[0]
         m_states = h0.shape[0]
@@ -822,7 +827,12 @@ class DreamerRSSM(nn.Module):
 
         for _ in range(horizon):
             act = batched_policy_action_dist(flat_params, critic.graph_spec, s_obs, self.action_type)  # [B, M, A]
-            act_flat = act.reshape(b_size * m_states, self.action_dim)
+            if self.action_type == "discrete":
+                one_hot = F.one_hot(act.argmax(dim=-1), num_classes=self.action_dim).to(dtype=act.dtype)
+                act_in = act + (one_hot - act).detach()
+            else:
+                act_in = act
+            act_flat = act_in.reshape(b_size * m_states, self.action_dim)
             h, z, _ = self.prior_step(h, z, act_flat)
             feat = torch.cat([h, z], dim=-1)
 
@@ -836,7 +846,14 @@ class DreamerRSSM(nn.Module):
             disc *= gamma
 
         # LIVE parameter-and-state-conditioned Strategy Critic terminal bootstrap V_psi(s_H, theta)!
-        _, _, v_term_norm = critic.forward_state_v_lcb(flat_params, s_obs, lcb_beta=lcb_beta, target=False)
+        _, _, v_term_norm = critic.forward_state_v_lcb(
+            flat_params,
+            s_obs,
+            lcb_beta=lcb_beta,
+            target=False,
+            per_policy_betas=per_policy_betas,
+            thompson_head_ids=thompson_head_ids,
+        )
         v_term_raw = critic.denormalize_return(v_term_norm)
         total_raw = total_raw + disc * alive * v_term_raw
         # Return in smooth normalized symlog space for stable, scale-free gradients across all envs!
@@ -868,9 +885,21 @@ def optimize_policies_via_state_critic(
     param_scale: torch.Tensor | None = None,
     batch_states: int = 32,
     grad_clip: float = 2.0,
+    per_policy_steps: torch.Tensor | None = None,
+    per_policy_betas: torch.Tensor | None = None,
+    thompson_head_ids: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Path A (PAVF): Optimize B policies simultaneously via unified 2-term gradient d/d(theta) E_s[Q_LCB(s, pi_theta(s), theta)]."""
+    """Path A (Model-Free H=0): Optimize B policies via unified 2-term gradient d/d(theta) E_s[V_psi(s, theta)].
+
+    Supports per-policy ascent depths T_i (T_i=0 stays untouched), post-Adam normalized layerwise fan-in scaling,
+    and Batch Thompson / epistemic spectrum across heads.
+    """
     if init_params.shape[0] == 0 or len(buffer) == 0 or num_steps <= 0:
+        return init_params.detach().cpu().clone()
+
+    steps_vec = None if per_policy_steps is None else per_policy_steps.detach().to(device=device, dtype=torch.long)
+    max_steps = int(steps_vec.max().item()) if steps_vec is not None else int(num_steps)
+    if max_steps <= 0:
         return init_params.detach().cpu().clone()
 
     was_training = critic.training
@@ -883,24 +912,49 @@ def optimize_policies_via_state_critic(
         anchor = init_params.detach().to(device)
         params_var = anchor.clone().requires_grad_(True)
         radii_dev = None if max_step_radii is None else max_step_radii.detach().to(device=device, dtype=torch.float32)
-        scale_dev = None if param_scale is None else param_scale.detach().to(device=device, dtype=torch.float32).unsqueeze(0)
+        scale_dev = None if param_scale is None else param_scale.detach().to(device=device, dtype=torch.float32).clamp(min=1e-3)
+        rel_scale = None if scale_dev is None else (scale_dev / scale_dev.mean().clamp(min=1e-6)).unsqueeze(0)
+        betas_dev = None if per_policy_betas is None else per_policy_betas.detach().to(device=device, dtype=torch.float32)
+        ts_dev = None if thompson_head_ids is None else thompson_head_ids.detach().to(device=device, dtype=torch.long)
         optimizer = torch.optim.Adam([params_var], lr=lr)
 
-        for _ in range(num_steps):
+        for step_idx in range(max_steps):
             raw_s = buffer.sample_states(batch_states, device=device, init_frac=0.30)
             norm_s = normalize_obs_tensor(raw_s, obs_mean, obs_std)
-            _, _, v_lcb = critic.forward_state_v_lcb(params_var, norm_s, lcb_beta=lcb_beta, target=False)
-            loss = -v_lcb.mean(dim=-1).sum()
+            _, _, v_obj = critic.forward_state_v_lcb(
+                params_var,
+                norm_s,
+                lcb_beta=lcb_beta,
+                target=False,
+                per_policy_betas=betas_dev,
+                thompson_head_ids=ts_dev,
+            )
+            pol_vals = v_obj.mean(dim=-1)  # [B]
+            if steps_vec is not None:
+                active = (steps_vec > step_idx).to(dtype=pol_vals.dtype)
+                if float(active.sum().item()) <= 0.0:
+                    break
+                loss = -(pol_vals * active).sum()
+            else:
+                active = None
+                loss = -pol_vals.sum()
             optimizer.zero_grad()
             loss.backward()
-            if scale_dev is not None and params_var.grad is not None:
-                params_var.grad.mul_(scale_dev)
+            if active is not None and params_var.grad is not None:
+                params_var.grad.mul_(active.unsqueeze(-1))
             if grad_clip > 0.0:
                 torch.nn.utils.clip_grad_norm_([params_var], grad_clip)
+            prev_p = params_var.detach().clone()
             optimizer.step()
-
-            if radii_dev is not None:
-                with torch.no_grad():
+            # Post-Adam layerwise fan-in scaling + exact freezing of finished/0-step policies
+            with torch.no_grad():
+                step_delta = params_var - prev_p
+                if rel_scale is not None:
+                    step_delta = step_delta * rel_scale
+                if active is not None:
+                    step_delta = step_delta * active.unsqueeze(-1)
+                params_var.copy_(prev_p + step_delta)
+                if radii_dev is not None:
                     delta = params_var - anchor
                     norms = delta.norm(dim=-1, keepdim=True).clamp(min=1e-8)
                     max_r = radii_dev.unsqueeze(-1)
@@ -933,9 +987,21 @@ def optimize_policies_via_rssm(
     batch_contexts: int = 16,
     ctx_len: int = 4,
     grad_clip: float = 2.0,
+    per_policy_steps: torch.Tensor | None = None,
+    per_policy_betas: torch.Tensor | None = None,
+    thompson_head_ids: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Path B (Dreamer RSSM + Live V_psi(s_H, theta)): Differentiable H-step imagined trajectory optimization."""
+    """Path B (Dreamer RSSM H=6 + Live V_psi(s_H, theta)): Differentiable short-horizon imagined policy ascent.
+
+    Supports per-policy ascent depths T_i (T_i=0 stays untouched), post-Adam normalized layerwise fan-in scaling,
+    and Batch Thompson / epistemic spectrum across heads.
+    """
     if init_params.shape[0] == 0 or len(buffer) == 0 or num_steps <= 0:
+        return init_params.detach().cpu().clone()
+
+    steps_vec = None if per_policy_steps is None else per_policy_steps.detach().to(device=device, dtype=torch.long)
+    max_steps = int(steps_vec.max().item()) if steps_vec is not None else int(num_steps)
+    if max_steps <= 0:
         return init_params.detach().cpu().clone()
 
     was_c_train = critic.training
@@ -953,10 +1019,13 @@ def optimize_policies_via_rssm(
         anchor = init_params.detach().to(device)
         params_var = anchor.clone().requires_grad_(True)
         radii_dev = None if max_step_radii is None else max_step_radii.detach().to(device=device, dtype=torch.float32)
-        scale_dev = None if param_scale is None else param_scale.detach().to(device=device, dtype=torch.float32).unsqueeze(0)
+        scale_dev = None if param_scale is None else param_scale.detach().to(device=device, dtype=torch.float32).clamp(min=1e-3)
+        rel_scale = None if scale_dev is None else (scale_dev / scale_dev.mean().clamp(min=1e-6)).unsqueeze(0)
+        betas_dev = None if per_policy_betas is None else per_policy_betas.detach().to(device=device, dtype=torch.float32)
+        ts_dev = None if thompson_head_ids is None else thompson_head_ids.detach().to(device=device, dtype=torch.long)
         optimizer = torch.optim.Adam([params_var], lr=lr)
 
-        for _ in range(num_steps):
+        for step_idx in range(max_steps):
             seq = buffer.sample_sequences(batch_contexts, ctx_len, obs_mean, obs_std, action_low, action_high, device)
             if seq is None:
                 break
@@ -974,18 +1043,34 @@ def optimize_policies_via_rssm(
                 horizon=horizon,
                 gamma=gamma,
                 lcb_beta=lcb_beta,
+                per_policy_betas=betas_dev,
+                thompson_head_ids=ts_dev,
             )
-            loss = -imag_vals.sum()
+            if steps_vec is not None:
+                active = (steps_vec > step_idx).to(dtype=imag_vals.dtype)
+                if float(active.sum().item()) <= 0.0:
+                    break
+                loss = -(imag_vals * active).sum()
+            else:
+                active = None
+                loss = -imag_vals.sum()
             optimizer.zero_grad()
             loss.backward()
-            if scale_dev is not None and params_var.grad is not None:
-                params_var.grad.mul_(scale_dev)
+            if active is not None and params_var.grad is not None:
+                params_var.grad.mul_(active.unsqueeze(-1))
             if grad_clip > 0.0:
                 torch.nn.utils.clip_grad_norm_([params_var], grad_clip)
+            prev_p = params_var.detach().clone()
             optimizer.step()
-
-            if radii_dev is not None:
-                with torch.no_grad():
+            # Post-Adam layerwise fan-in scaling + exact freezing of finished/0-step policies
+            with torch.no_grad():
+                step_delta = params_var - prev_p
+                if rel_scale is not None:
+                    step_delta = step_delta * rel_scale
+                if active is not None:
+                    step_delta = step_delta * active.unsqueeze(-1)
+                params_var.copy_(prev_p + step_delta)
+                if radii_dev is not None:
                     delta = params_var - anchor
                     norms = delta.norm(dim=-1, keepdim=True).clamp(min=1e-8)
                     max_r = radii_dev.unsqueeze(-1)
@@ -1023,7 +1108,7 @@ def train_unified_state_critic_steps(
 ) -> dict[str, float]:
     """High-UTD training for the unified single-head state-conditioned StrategyCriticEnsemble.
 
-    Phase 1: Joint Graph Transformer + state-Q updates (Initial-state RankNet+Huber + MC RTG + cross-policy TD).
+    Phase 1: Joint Graph Transformer + state-Q updates (Initial-state counterfactual RankNet+Huber + MC RTG + TD).
     Phase 2: Fast state-head-only updates over cached policy embeddings (achieving ~50k transition updates/iter on CPU).
     """
     if len(buffer) < 4 or not critic.has_state_critic:
@@ -1065,6 +1150,7 @@ def train_unified_state_critic_steps(
                 init_act_norm=batch.get("init_act"),
                 init_raw_rtg=batch.get("init_rtg"),
                 rank_loss_weight=rank_loss_weight,
+                seed_groups=batch.get("seed_groups"),
             )
             loss.backward()
             if grad_clip > 0.0:
@@ -1091,7 +1177,7 @@ def train_unified_state_critic_steps(
             sub_eids = [cache_eids[int(k)] for k in sub_idx.tolist()]
             flat_p = cache_params[sub_idx]
 
-            init_obs_l, init_act_l, init_rtg_l = [], [], []
+            init_obs_l, init_act_l, init_rtg_l, sg_l = [], [], [], []
             mc_obs_l, mc_act_l, mc_rtg_l, mc_mask_l = [], [], [], []
             td_obs_l, td_act_l, td_rew_l, td_nobs_l, td_term_l = [], [], [], [], []
             for eid in sub_eids:
@@ -1099,6 +1185,8 @@ def train_unified_state_critic_steps(
                 init_obs_l.append(ep["init_obs"].float())
                 init_act_l.append(ep.get("init_action", ep["action"][0]).float())
                 init_rtg_l.append(ep.get("init_rtg", ep["rtg"][0]).float())
+                sg_val = ep.get("seed_group")
+                sg_l.append(int(sg_val.item()) if sg_val is not None else -1)
                 n_t = ep["obs"].shape[0]
                 mi = torch.randint(0, n_t, (mc_states_per_pol,))
                 mc_obs_l.append(ep["obs"][mi].float())
@@ -1128,6 +1216,7 @@ def train_unified_state_critic_steps(
                 torch.stack(init_act_l, dim=0).to(device), buffer.action_type, buffer.action_dim, action_low, action_high
             )
             init_rtg = torch.stack(init_rtg_l, dim=0).to(device)
+            seed_groups = torch.tensor(sg_l, dtype=torch.long, device=device)
             mc_obs = normalize_obs_tensor(torch.stack(mc_obs_l, dim=0).to(device), obs_mean, obs_std)
             mc_act = normalize_action_tensor(
                 torch.stack(mc_act_l, dim=0).to(device), buffer.action_type, buffer.action_dim, action_low, action_high
@@ -1162,6 +1251,7 @@ def train_unified_state_critic_steps(
                     init_act_norm=init_act,
                     init_raw_rtg=init_rtg,
                     rank_loss_weight=rank_loss_weight,
+                    seed_groups=seed_groups,
                 )
                 loss.backward()
                 if grad_clip > 0.0 and member.state_q_head is not None:

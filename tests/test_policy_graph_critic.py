@@ -2209,6 +2209,193 @@ def test_dueling_head_fixed_sac_and_pevf_mpo_discrete_continuous(tmp_path):
         assert torch.allclose(p_f, p_r, atol=1e-6), "R22 MPO resume actor mismatch"
 
 
+def test_r23_unified_pool_rssm_pop_gpi_same_seed_and_resume(tmp_path):
+    """Verify R23 unified 5-step pool: single-stream default vs opt-in Dueling, DiverseElitePopulation, Off-Policy Population GPI, ST discrete RSSM multi-depth ascent, and bit-for-bit resume."""
+    import torch.nn.functional as F
+    from pevf_rl import distill_population_gpi
+    from policy_diversity import DiverseElitePopulation
+    from rssm_world_model import DreamerRSSM, SequenceTrajectoryBuffer, optimize_policies_via_rssm
+    from train import train
+
+    torch.manual_seed(203)
+
+    # 1. DiverseElitePopulation niche dedup + checkpoint round-trip
+    pop = DiverseElitePopulation(max_size=3, min_sig_dist=0.10)
+    p_batch = torch.randn(5, 10)
+    r_batch = torch.tensor([1.0, 5.0, 3.0, 4.0, 2.0])
+    # Policies 0 and 1 have nearly identical signatures -> policy 1 (ret=5.0) should replace policy 0
+    sigs = torch.tensor([[0.0, 0.0], [0.02, 0.01], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
+    pop.add_batch(p_batch, r_batch, sigs)
+    assert len(pop) == 3
+    assert abs(pop.members[0]["ret"] - 5.0) < 1e-6
+    pop2 = DiverseElitePopulation(max_size=3, min_sig_dist=0.10)
+    pop2.load_state_dict(pop.state_dict())
+    assert len(pop2) == 3 and torch.allclose(pop2.get_params_tensor(), pop.get_params_tensor())
+
+    # 2. Single-stream default (dueling=False) & opt-in (dueling=True) exact discrete Q + ST discrete RSSM + per_policy_steps + Pop GPI
+    for dueling_flag in (False, True):
+        p_kwargs = {"input_dim": 4, "hidden_dims": (8,), "action_dim": 3, "activation": "tanh"}
+        spec = PolicyGraphSpec.from_policy_model(PolicyModel(**p_kwargs))
+        ens = StrategyCriticEnsemble(
+            spec,
+            num_critics=1,
+            critic_arch="hier_gt",
+            d_model=12,
+            num_layers=1,
+            num_heads=2,
+            num_value_heads=4,
+            enable_state_critic=True,
+            state_obs_dim=4,
+            state_action_dim=3,
+            state_action_type="discrete",
+            state_hidden_dim=16,
+            dueling_state_head=dueling_flag,
+        )
+        assert ens.critics[0].state_q_head.dueling is dueling_flag
+        ens.eval()
+        pols = torch.stack([PolicyModel(**p_kwargs).flatten_parameters().detach() for _ in range(4)], dim=0)
+        obs = torch.randn(4, 5, 4)
+        ro = ens.critics[0].encode_policy(pols)
+        q_all = ens.critics[0].forward_discrete_all_q_from_readout(ro, obs)
+        probs = F.softmax(torch.randn(4, 5, 3), dim=-1)
+        assert torch.allclose(
+            ens.critics[0].forward_state_v_heads_from_readout(ro, obs, probs),
+            (probs.unsqueeze(-1) * q_all).sum(dim=2),
+            atol=1e-6,
+        )
+
+    # ST discrete RSSM multi-depth ascent (T=0 frozen, T>0 updated) + Off-Policy Population GPI (discrete + continuous)
+    for action_type, a_dim in (("discrete", 3), ("continuous", 2)):
+        p_kwargs = {"input_dim": 4, "hidden_dims": (8,), "action_dim": a_dim, "activation": "tanh"}
+        spec = PolicyGraphSpec.from_policy_model(PolicyModel(**p_kwargs))
+        ens = StrategyCriticEnsemble(
+            spec,
+            num_critics=1,
+            critic_arch="hier_gt",
+            d_model=12,
+            num_layers=1,
+            num_heads=2,
+            num_value_heads=4,
+            enable_state_critic=True,
+            state_obs_dim=4,
+            state_action_dim=a_dim,
+            state_action_type=action_type,
+            state_hidden_dim=16,
+            dueling_state_head=False,
+        )
+        rssm = DreamerRSSM(obs_dim=4, action_dim=a_dim, action_type=action_type, deter_dim=16, hidden_dim=32)
+        pols = torch.stack([PolicyModel(**p_kwargs).flatten_parameters().detach() for _ in range(4)], dim=0)
+        buf = SequenceTrajectoryBuffer(obs_dim=4, action_dim=a_dim, action_type=action_type, param_dim=spec.total_params, max_episodes=32)
+        trajs = []
+        for pid in range(4):
+            act = (
+                torch.randint(0, a_dim, (8, 1), dtype=torch.float32)
+                if action_type == "discrete"
+                else torch.randn(8, a_dim).clamp(-1.0, 1.0)
+            )
+            trajs.append(
+                {
+                    "obs": torch.randn(8, 4),
+                    "next_obs": torch.randn(8, 4),
+                    "action": act,
+                    "reward": torch.randn(8),
+                    "terminated": torch.zeros(8),
+                    "rtg": torch.randn(8),
+                    "init_obs": torch.randn(4),
+                    "init_action": act[0],
+                    "init_rtg": torch.tensor(float(pid)),
+                    "policy_idx": pid,
+                }
+            )
+        buf.add_trajectories(trajs, pols, seed_group=7)
+        steps_vec = torch.tensor([0, 2, 3, 0], dtype=torch.long)
+        opt_p = optimize_policies_via_rssm(
+            rssm=rssm,
+            critic=ens,
+            init_params=pols,
+            buffer=buf,
+            obs_mean=None,
+            obs_std=None,
+            action_low=None,
+            action_high=None,
+            device=torch.device("cpu"),
+            num_steps=3,
+            lr=1e-2,
+            horizon=3,
+            per_policy_steps=steps_vec,
+        )
+        assert torch.allclose(opt_p[0], pols[0], atol=0.0) and torch.allclose(opt_p[3], pols[3], atol=0.0)
+        assert not torch.allclose(opt_p[1], pols[1]) and not torch.allclose(opt_p[2], pols[2])
+        gpi_p = distill_population_gpi(
+            init_theta=pols[0],
+            pop_params=pols,
+            critic=ens,
+            buffer=buf,
+            obs_mean=None,
+            obs_std=None,
+            action_type=action_type,
+            device=torch.device("cpu"),
+            num_states=16,
+            num_steps=4,
+            lr=1e-2,
+        )
+        assert gpi_p.shape == pols[0].shape and torch.isfinite(gpi_p).all()
+
+    # 3. End-to-end bit-for-bit resume for R23 --unified-pool --traj-critic-mode rssm --switch-mode multi_probe
+    full_dir = tmp_path / "r23_full"
+    s1_dir = tmp_path / "r23_s1"
+    s2_dir = tmp_path / "r23_s2"
+    common = [
+        "--env-id", "CartPole-v1",
+        "--hidden-dims", "8", "8",
+        "--critic-arch", "hier_gt",
+        "--critic-d-model", "16",
+        "--critic-num-layers", "2",
+        "--critic-num-heads", "4",
+        "--critic-value-heads", "2",
+        "--num-pairs", "6",
+        "--unified-pool",
+        "--unified-pool-size", "8",
+        "--elite-pop-size", "6",
+        "--traj-critic-mode", "rssm",
+        "--traj-wm-horizon", "4",
+        "--traj-wm-updates", "2",
+        "--switch-mode", "multi_probe",
+        "--switch-episodes", "2",
+        "--switch-min-len", "8",
+        "--switch-max-len", "16",
+        "--switch-max-count", "16",
+        "--switch-pool-size", "16",
+        "--switch-lambda", "0.85",
+        "--switch-bootstrap", "blend",
+        "--switch-distill",
+        "--subset-sigma-min", "0.02",
+        "--subset-sigma-max", "0.95",
+        "--crn-verify-episodes", "4",
+        "--crn-lcb-z", "1.0",
+        "--traj-max-episodes", "80",
+        "--traj-buffer-mode", "stratified",
+        "--traj-hidden-dim", "32",
+        "--traj-joint-updates", "1",
+        "--traj-head-updates", "4",
+        "--traj-max-steps-per-ep", "32",
+        "--episodes-per-policy", "1",
+        "--eval-every", "2",
+        "--eval-episodes", "2",
+        "--num-rollout-workers", "1",
+        "--seed", "131",
+    ]
+    train(common + ["--warmup-iters", "1", "--iters", "3", "--schedule-iters", "3", "--save-dir", str(full_dir)])
+    train(common + ["--warmup-iters", "1", "--iters", "1", "--schedule-iters", "3", "--save-dir", str(s1_dir)])
+    train(common + ["--resume-from", str(s1_dir / "latest_checkpoint.pt"), "--iters", "2", "--schedule-iters", "3", "--save-dir", str(s2_dir)])
+    c_full = torch.load(full_dir / "latest_checkpoint.pt", map_location="cpu", weights_only=False)
+    c_res = torch.load(s2_dir / "latest_checkpoint.pt", map_location="cpu", weights_only=False)
+    assert torch.allclose(c_full["theta"], c_res["theta"], atol=1e-6), "R23 unified-pool resume theta mismatch"
+    assert len(c_full["elite_pop_state"]["members"]) > 0
+    assert len(c_full["elite_pop_state"]["members"]) == len(c_res["elite_pop_state"]["members"])
+
+
+
 
 
 

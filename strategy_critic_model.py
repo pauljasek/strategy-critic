@@ -100,6 +100,7 @@ def pairwise_ranking_loss(
     targets: torch.Tensor,
     margin_eps: float = 0.05,
     temperature: float = 4.0,
+    pair_weight_mat: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Scale-invariant RankNet pairwise ranking loss normalized by within-batch target spread."""
     if preds.numel() < 2:
@@ -112,6 +113,8 @@ def pairwise_ranking_loss(
         return preds.new_tensor(0.0)
     diff_p = preds.unsqueeze(1) - preds.unsqueeze(0)
     weights = diff_t[mask].clamp(max=2.0)
+    if pair_weight_mat is not None:
+        weights = weights * pair_weight_mat[mask]
     losses = F.softplus(-temperature * diff_p[mask])
     return (losses * weights).sum() / weights.sum().clamp(min=1e-8)
 
@@ -788,15 +791,12 @@ class HierarchicalGraphTransformerBlock(nn.Module):
 
 
 class StateActionQHead(nn.Module):
-    """Unified Dueling multi-head state-action readout Q_psi(s, a, theta) = V_psi(s, theta) + A_psi(s, a, theta).
+    """Unified multi-head state-action readout Q_psi(s, a, theta) conditioned on StrategyCriticModel's policy readout.
 
     Uses K epistemic heads + fixed randomized priors on top of the shared Graph Transformer embedding (NO separate Twin-Q):
-    - Value stream V_k(s, theta): depends ONLY on (s, theta), anchored to E_{a~pi_theta}[Q(s, a, theta)].
-    - Advantage stream A_k(s, a, theta):
-      * Discrete: predicts all A action advantages in a single pass with exact zero-mean centering;
-        Q_k(s, e_a, theta) = 12 * tanh((V_k + A_k - mean_a A_k) / 12), and expected Q over any pi(a|s) is exact.
-      * Continuous: fuses [s, a] with policy readout to predict A_k(s, a, theta);
-        Q_k(s, a, theta) = 12 * tanh((V_k + A_k) / 12).
+    - Default (`dueling=False`): clean single-stream MLP fusing policy readout with [s, a] (continuous) or s (discrete,
+      outputting all A exact action values Q_k(s, e_a, theta) = 12 * tanh(raw_k / 12) in a single pass and dotting with pi(a|s)).
+    - Opt-in (`dueling=True`): Dueling Q_psi(s, a, theta) = V_psi(s, theta) + A_psi(s, a, theta) decomposition.
     """
 
     def __init__(
@@ -808,6 +808,7 @@ class StateActionQHead(nn.Module):
         hidden_dim: int = 128,
         num_value_heads: int = 8,
         prior_scale: float = 0.25,
+        dueling: bool = False,
     ):
         super().__init__()
         self.obs_dim = int(obs_dim)
@@ -816,64 +817,74 @@ class StateActionQHead(nn.Module):
         self.hidden_dim = int(hidden_dim)
         self.num_value_heads = max(1, int(num_value_heads))
         self.prior_scale = float(prior_scale)
+        self.dueling = bool(dueling)
 
         self.policy_proj = nn.Sequential(
             nn.Linear(readout_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
             nn.SiLU(),
         )
-        # Pure state-policy value stream V(s, theta)
-        self.state_proj = nn.Sequential(
-            nn.Linear(self.obs_dim, hidden_dim),
-            nn.LayerNorm(hidden_dim),
-            nn.SiLU(),
-        )
-        self.v_fusion = nn.Sequential(
-            nn.Linear(3 * hidden_dim, hidden_dim),
-            nn.LayerNorm(hidden_dim),
-            nn.SiLU(),
-        )
-        self.v_heads = nn.ModuleList(
-            [
-                nn.Sequential(
-                    nn.Linear(hidden_dim, hidden_dim // 2),
-                    nn.SiLU(),
-                    nn.Linear(hidden_dim // 2, 1),
-                )
-                for _ in range(self.num_value_heads)
-            ]
-        )
-        # Action-advantage stream A(s, a, theta)
-        if self.action_type == "continuous":
+        if not self.dueling:
+            in_sa = (self.obs_dim + self.action_dim) if self.action_type == "continuous" else self.obs_dim
             self.sa_proj = nn.Sequential(
-                nn.Linear(self.obs_dim + self.action_dim, hidden_dim),
+                nn.Linear(in_sa, hidden_dim),
                 nn.LayerNorm(hidden_dim),
                 nn.SiLU(),
             )
-            self.a_fusion = nn.Sequential(
+            self.fusion = nn.Sequential(
                 nn.Linear(3 * hidden_dim, hidden_dim),
                 nn.LayerNorm(hidden_dim),
                 nn.SiLU(),
             )
-            adv_out_dim = 1
-        else:
-            self.sa_proj = None
-            self.a_fusion = None
-            adv_out_dim = self.action_dim
-
-        self.adv_heads = nn.ModuleList(
-            [
-                nn.Sequential(
-                    nn.Linear(hidden_dim, hidden_dim // 2),
-                    nn.SiLU(),
-                    nn.Linear(hidden_dim // 2, adv_out_dim),
+            out_dim = 1 if self.action_type == "continuous" else self.action_dim
+            self.heads = nn.ModuleList(
+                [
+                    nn.Sequential(
+                        nn.Linear(hidden_dim, hidden_dim // 2),
+                        nn.SiLU(),
+                        nn.Linear(hidden_dim // 2, out_dim),
+                    )
+                    for _ in range(self.num_value_heads)
+                ]
+            )
+            if self.num_value_heads > 1 and self.prior_scale > 0.0:
+                self.prior_heads = nn.ModuleList(
+                    [
+                        nn.Sequential(
+                            nn.Linear(hidden_dim, hidden_dim // 2),
+                            nn.SiLU(),
+                            nn.Linear(hidden_dim // 2, out_dim),
+                        )
+                        for _ in range(self.num_value_heads)
+                    ]
                 )
-                for _ in range(self.num_value_heads)
-            ]
-        )
-
-        if self.num_value_heads > 1 and self.prior_scale > 0.0:
-            self.v_prior_heads = nn.ModuleList(
+                for p in self.prior_heads.parameters():
+                    p.requires_grad_(False)
+            else:
+                self.prior_heads = None
+            self.state_proj = None
+            self.v_fusion = None
+            self.v_heads = None
+            self.a_fusion = None
+            self.adv_heads = None
+            self.v_prior_heads = None
+            self.adv_prior_heads = None
+        else:
+            self.fusion = None
+            self.heads = None
+            self.prior_heads = None
+            # Pure state-policy value stream V(s, theta)
+            self.state_proj = nn.Sequential(
+                nn.Linear(self.obs_dim, hidden_dim),
+                nn.LayerNorm(hidden_dim),
+                nn.SiLU(),
+            )
+            self.v_fusion = nn.Sequential(
+                nn.Linear(3 * hidden_dim, hidden_dim),
+                nn.LayerNorm(hidden_dim),
+                nn.SiLU(),
+            )
+            self.v_heads = nn.ModuleList(
                 [
                     nn.Sequential(
                         nn.Linear(hidden_dim, hidden_dim // 2),
@@ -883,7 +894,24 @@ class StateActionQHead(nn.Module):
                     for _ in range(self.num_value_heads)
                 ]
             )
-            self.adv_prior_heads = nn.ModuleList(
+            if self.action_type == "continuous":
+                self.sa_proj = nn.Sequential(
+                    nn.Linear(self.obs_dim + self.action_dim, hidden_dim),
+                    nn.LayerNorm(hidden_dim),
+                    nn.SiLU(),
+                )
+                self.a_fusion = nn.Sequential(
+                    nn.Linear(3 * hidden_dim, hidden_dim),
+                    nn.LayerNorm(hidden_dim),
+                    nn.SiLU(),
+                )
+                adv_out_dim = 1
+            else:
+                self.sa_proj = None
+                self.a_fusion = None
+                adv_out_dim = self.action_dim
+
+            self.adv_heads = nn.ModuleList(
                 [
                     nn.Sequential(
                         nn.Linear(hidden_dim, hidden_dim // 2),
@@ -893,13 +921,34 @@ class StateActionQHead(nn.Module):
                     for _ in range(self.num_value_heads)
                 ]
             )
-            for p in self.v_prior_heads.parameters():
-                p.requires_grad_(False)
-            for p in self.adv_prior_heads.parameters():
-                p.requires_grad_(False)
-        else:
-            self.v_prior_heads = None
-            self.adv_prior_heads = None
+            if self.num_value_heads > 1 and self.prior_scale > 0.0:
+                self.v_prior_heads = nn.ModuleList(
+                    [
+                        nn.Sequential(
+                            nn.Linear(hidden_dim, hidden_dim // 2),
+                            nn.SiLU(),
+                            nn.Linear(hidden_dim // 2, 1),
+                        )
+                        for _ in range(self.num_value_heads)
+                    ]
+                )
+                self.adv_prior_heads = nn.ModuleList(
+                    [
+                        nn.Sequential(
+                            nn.Linear(hidden_dim, hidden_dim // 2),
+                            nn.SiLU(),
+                            nn.Linear(hidden_dim // 2, adv_out_dim),
+                        )
+                        for _ in range(self.num_value_heads)
+                    ]
+                )
+                for p in self.v_prior_heads.parameters():
+                    p.requires_grad_(False)
+                for p in self.adv_prior_heads.parameters():
+                    p.requires_grad_(False)
+            else:
+                self.v_prior_heads = None
+                self.adv_prior_heads = None
 
     def _encode_state_policy(self, readout: torch.Tensor, norm_obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         b_size, m_states, _ = norm_obs.shape
@@ -918,15 +967,37 @@ class StateActionQHead(nn.Module):
         return v_list
 
     def forward_v_only(self, readout: torch.Tensor, norm_obs: torch.Tensor) -> torch.Tensor:
-        """Compute pure state-policy value stream V_psi(s, theta) [B, M, K] (no action input)."""
-        _, h_v = self._encode_state_policy(readout, norm_obs)
-        outs = [12.0 * torch.tanh(v_k.squeeze(-1) / 12.0) for v_k in self._raw_v_heads(h_v)]
-        return torch.stack(outs, dim=-1)  # [B, M, K]
+        """Compute state-policy value V_psi(s, theta) [B, M, K] (exact Dueling stream when dueling=True)."""
+        if self.dueling:
+            _, h_v = self._encode_state_policy(readout, norm_obs)
+            outs = [12.0 * torch.tanh(v_k.squeeze(-1) / 12.0) for v_k in self._raw_v_heads(h_v)]
+            return torch.stack(outs, dim=-1)  # [B, M, K]
+        if self.action_type != "continuous":
+            return self.forward_discrete_all_q(readout, norm_obs).mean(dim=2)
+        zero_act = torch.zeros(
+            (norm_obs.shape[0], norm_obs.shape[1], self.action_dim),
+            dtype=norm_obs.dtype,
+            device=norm_obs.device,
+        )
+        return self.forward(readout, norm_obs, zero_act)
 
     def forward_discrete_all_q(self, readout: torch.Tensor, norm_obs: torch.Tensor) -> torch.Tensor:
-        """Compute exact Dueling Q_k(s, e_a, theta) for ALL A discrete actions in one pass -> [B, M, A, K]."""
+        """Compute exact Q_k(s, e_a, theta) for ALL A discrete actions in one pass -> [B, M, A, K]."""
         if self.action_type != "discrete":
             raise RuntimeError("forward_discrete_all_q is only valid for discrete action spaces.")
+        if not self.dueling:
+            b_size, m_states, _ = norm_obs.shape
+            z_pol = self.policy_proj(readout).unsqueeze(1).expand(b_size, m_states, -1)
+            z_sa = self.sa_proj(norm_obs)
+            h = self.fusion(torch.cat([z_pol, z_sa, z_pol * z_sa], dim=-1))
+            outs = []
+            for idx, head in enumerate(self.heads):
+                raw_k = head(h)  # [B, M, A]
+                if self.prior_heads is not None:
+                    raw_k = raw_k + self.prior_scale * self.prior_heads[idx](h)
+                outs.append(12.0 * torch.tanh(raw_k / 12.0))
+            return torch.stack(outs, dim=-1)  # [B, M, A, K]
+
         _, h_v = self._encode_state_policy(readout, norm_obs)
         v_list = self._raw_v_heads(h_v)
         outs = []
@@ -953,6 +1024,20 @@ class StateActionQHead(nn.Module):
         if self.action_type != "continuous":
             q_all = self.forward_discrete_all_q(readout, norm_obs)  # [B, M, A, K]
             return (act_dist.unsqueeze(-1) * q_all).sum(dim=2)  # [B, M, K]
+
+        if not self.dueling:
+            b_size, m_states, _ = norm_obs.shape
+            z_pol = self.policy_proj(readout).unsqueeze(1).expand(b_size, m_states, -1)
+            z_sa = self.sa_proj(torch.cat([norm_obs, act_dist], dim=-1))
+            h = self.fusion(torch.cat([z_pol, z_sa, z_pol * z_sa], dim=-1))
+            outs = []
+            for idx, head in enumerate(self.heads):
+                raw_k = head(h)
+                if self.prior_heads is not None:
+                    raw_k = raw_k + self.prior_scale * self.prior_heads[idx](h)
+                q_k = raw_k.squeeze(-1)
+                outs.append(12.0 * torch.tanh(q_k / 12.0))
+            return torch.stack(outs, dim=-1)  # [B, M, K]
 
         z_pol, h_v = self._encode_state_policy(readout, norm_obs)
         v_list = self._raw_v_heads(h_v)
@@ -1010,6 +1095,7 @@ class StrategyCriticModel(nn.Module):
         state_action_dim: int = 0,
         state_action_type: str = "continuous",
         state_hidden_dim: int = 128,
+        dueling_state_head: bool = False,
     ):
         super().__init__()
         if return_transform not in ("raw", "symlog", "log1p"):
@@ -1036,6 +1122,7 @@ class StrategyCriticModel(nn.Module):
         self.state_obs_dim = int(state_obs_dim)
         self.state_action_dim = int(state_action_dim)
         self.state_action_type = str(state_action_type)
+        self.dueling_state_head = bool(dueling_state_head)
 
         self.node_encoder = NodeEncoder(graph_spec, d_model=d_model, use_node_probes=self.use_node_probes)
         if self.use_node_probes:
@@ -1112,6 +1199,7 @@ class StrategyCriticModel(nn.Module):
                 hidden_dim=state_hidden_dim,
                 num_value_heads=self.num_value_heads,
                 prior_scale=self.prior_scale,
+                dueling=self.dueling_state_head,
             )
             self.state_q_target = copy.deepcopy(self.state_q_head)
             for p in self.state_q_target.parameters():
@@ -1428,8 +1516,9 @@ class StrategyCriticModel(nn.Module):
         rank_loss_weight: float = 0.5,
         rank_margin_eps: float = 0.05,
         v_anchor_weight: float = 0.25,
+        seed_groups: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
-        """Unified Dueling loss: Initial-state RankNet+Huber + Interior MC RTG (+ V-stream anchor) + Off-Policy Bellman TD."""
+        """Unified loss: Initial-state RankNet+Huber (with same-seed counterfactual weighting) + MC RTG + Off-Policy Bellman TD."""
         device = readout.device
         mc_loss = torch.tensor(0.0, device=device)
         v_loss = torch.tensor(0.0, device=device)
@@ -1437,21 +1526,25 @@ class StrategyCriticModel(nn.Module):
         init_loss = torch.tensor(0.0, device=device)
 
         # 1. Exact unbiased MC return-to-go supervision on generating policy's own transitions
-        #    Plus Dueling V_psi(s, theta) identifiability anchor so A_psi(s, a, theta) stays cleanly zero-centered.
+        #    (Plus optional Dueling V_psi(s, theta) identifiability anchor when --dueling-state-head is active.)
         if mc_weight > 0.0 and raw_rtg is not None and norm_obs.numel() > 0:
             q_mc = self.forward_state_q_from_readout(readout, norm_obs, act_norm, target=False)  # [B, M, K]
-            v_mc = self.forward_state_v_only_from_readout(readout, norm_obs, target=False)  # [B, M, K]
             t_mc = self.normalize_return(raw_rtg).unsqueeze(-1).expand_as(q_mc)
             if mc_mask is not None:
                 m_w = mc_mask.to(device=device, dtype=q_mc.dtype).unsqueeze(-1).expand_as(q_mc)
                 denom = m_w.sum().clamp(min=1.0)
                 mc_loss = (F.huber_loss(q_mc, t_mc, delta=2.0, reduction="none") * m_w).sum() / denom
-                v_loss = (F.huber_loss(v_mc, t_mc, delta=2.0, reduction="none") * m_w).sum() / denom
             else:
                 mc_loss = F.huber_loss(q_mc, t_mc, delta=2.0)
-                v_loss = F.huber_loss(v_mc, t_mc, delta=2.0)
+            if self.dueling_state_head and v_anchor_weight > 0.0:
+                v_mc = self.forward_state_v_only_from_readout(readout, norm_obs, target=False)  # [B, M, K]
+                if mc_mask is not None:
+                    v_loss = (F.huber_loss(v_mc, t_mc, delta=2.0, reduction="none") * m_w).sum() / denom
+                else:
+                    v_loss = F.huber_loss(v_mc, t_mc, delta=2.0)
 
         # 2. Initial-state Huber + RankNet pairwise policy ranking directly on Q_psi(s_0, a_0, theta) -> G_0!
+        #    Pairs evaluated on the exact same CRN seed_group get 3x ranking weight (cancels env seed noise).
         if (
             init_weight > 0.0
             and init_norm_obs is not None
@@ -1464,6 +1557,7 @@ class StrategyCriticModel(nn.Module):
             )[:, 0, :]  # [B, K]
             t_init = self.normalize_return(init_raw_rtg)  # [B]
             b_size, k_heads = q_init_k.shape
+            sg_dev = None if seed_groups is None else seed_groups.to(device=device, dtype=torch.long)
             use_boot = (self.bootstrap_prob < 1.0) and (b_size >= 6) and (k_heads > 1)
             p_losses, r_losses = [], []
             for k in range(k_heads):
@@ -1473,11 +1567,20 @@ class StrategyCriticModel(nn.Module):
                     if int(bmask.sum().item()) < 4:
                         bmask = torch.ones(b_size, dtype=torch.bool, device=device)
                     pk_m, tg_m = pk[bmask], t_init[bmask]
+                    sg_m = sg_dev[bmask] if sg_dev is not None else None
                 else:
                     pk_m, tg_m = pk, t_init
+                    sg_m = sg_dev
                 p_losses.append(F.huber_loss(pk_m, tg_m, delta=2.0))
                 if rank_loss_weight > 0.0:
-                    r_losses.append(pairwise_ranking_loss(pk_m, tg_m, margin_eps=rank_margin_eps))
+                    pw_mat = None
+                    if sg_m is not None and sg_m.numel() >= 2:
+                        valid_sg = (sg_m >= 0).unsqueeze(1) & (sg_m >= 0).unsqueeze(0)
+                        same_sg = valid_sg & (sg_m.unsqueeze(1) == sg_m.unsqueeze(0))
+                        pw_mat = 1.0 + 2.0 * same_sg.to(dtype=pk_m.dtype)
+                    r_losses.append(
+                        pairwise_ranking_loss(pk_m, tg_m, margin_eps=rank_margin_eps, pair_weight_mat=pw_mat)
+                    )
             init_huber = torch.stack(p_losses).mean()
             init_rank = torch.stack(r_losses).mean() if r_losses else torch.tensor(0.0, device=device)
             init_loss = init_huber + rank_loss_weight * init_rank
@@ -1665,6 +1768,8 @@ class StrategyCriticEnsemble(nn.Module):
         norm_obs: torch.Tensor,
         lcb_beta: float = 0.5,
         target: bool = False,
+        per_policy_betas: torch.Tensor | None = None,
+        thompson_head_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Fast V_psi(s, theta) = Q_psi(s, pi_theta(s), theta) reusing precomputed GT readouts (skips GNN pass!)."""
         obs_3d = norm_obs.unsqueeze(0).expand(flat_params.shape[0], -1, -1) if norm_obs.ndim == 2 else norm_obs
@@ -1676,8 +1781,23 @@ class StrategyCriticEnsemble(nn.Module):
         q_all = torch.cat(q_blocks, dim=-1)  # [B, M, M_ens * K]
         q_mean = q_all.mean(dim=-1)
         q_std = torch.zeros_like(q_mean) if q_all.shape[-1] <= 1 else torch.sqrt(q_all.var(dim=-1, unbiased=False) + 1e-6)
-        q_lcb = q_mean - lcb_beta * q_std if (lcb_beta > 0.0 and q_all.shape[-1] > 1) else q_mean
-        return q_mean, q_std, q_lcb
+        if q_all.shape[-1] <= 1:
+            q_obj = q_mean
+        else:
+            if per_policy_betas is not None:
+                betas = per_policy_betas.to(device=q_mean.device, dtype=q_mean.dtype).view(-1, 1)
+                q_obj = q_mean - betas * q_std
+            else:
+                q_obj = q_mean - lcb_beta * q_std if lcb_beta > 0.0 else q_mean
+            if thompson_head_ids is not None:
+                ts_ids = thompson_head_ids.to(device=q_all.device, dtype=torch.long)
+                ts_mask = ts_ids >= 0
+                if bool(ts_mask.any().item()):
+                    b_idx = torch.arange(q_all.shape[0], device=q_all.device)[ts_mask]
+                    h_idx = ts_ids[ts_mask].clamp(0, q_all.shape[-1] - 1)
+                    q_obj = q_obj.clone()
+                    q_obj[ts_mask] = q_all[b_idx, :, h_idx]
+        return q_mean, q_std, q_obj
 
     def forward_state_v_lcb(
         self,
@@ -1685,6 +1805,8 @@ class StrategyCriticEnsemble(nn.Module):
         norm_obs: torch.Tensor,
         lcb_beta: float = 0.5,
         target: bool = False,
+        per_policy_betas: torch.Tensor | None = None,
+        thompson_head_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Unified live V_psi(s, theta) = Q_psi(s, pi_theta(s), theta) across all ensemble members & heads."""
         readouts = self.encode_policy_readouts(flat_params)
@@ -1694,6 +1816,8 @@ class StrategyCriticEnsemble(nn.Module):
             norm_obs=norm_obs,
             lcb_beta=lcb_beta,
             target=target,
+            per_policy_betas=per_policy_betas,
+            thompson_head_ids=thompson_head_ids,
         )
 
     def forward(self, flat_params: torch.Tensor, lcb_beta: float = 0.0) -> torch.Tensor:

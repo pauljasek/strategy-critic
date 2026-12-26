@@ -913,5 +913,112 @@ def generate_constant_energy_subset_mutations(
     return torch.stack(out, dim=0)
 
 
+class DiverseElitePopulation:
+    """Simple Top-K functionally diverse elite population for unified off-policy pool search.
+
+    Maintains up to `max_size` highest-return policies from history that are behaviorally distinct
+    on shared reference observations (immune to hidden-neuron permutation symmetries). Serves as
+    the single persistent parent pool for both continuum VP-SDE mutations and Off-Policy Population GPI.
+    """
+
+    def __init__(self, max_size: int = 12, min_sig_dist: float = 0.08):
+        self.max_size = max(2, int(max_size))
+        self.min_sig_dist = float(min_sig_dist)
+        self.members: list[dict] = []
+
+    def __len__(self) -> int:
+        return len(self.members)
+
+    @torch.no_grad()
+    def add_batch(
+        self,
+        flat_params: torch.Tensor,
+        returns: torch.Tensor,
+        signatures: torch.Tensor | None = None,
+    ) -> int:
+        """Insert a batch of evaluated policies, keeping the best policy per behavioral niche up to max_size."""
+        if flat_params.shape[0] == 0:
+            return 0
+        p_cpu = flat_params.detach().cpu().float()
+        r_cpu = returns.detach().cpu().float().reshape(-1)
+        s_cpu = None if signatures is None else signatures.detach().cpu().float()
+
+        order = torch.argsort(r_cpu, descending=True).tolist()
+        added = 0
+        for idx in order:
+            p = p_cpu[idx].clone()
+            r = float(r_cpu[idx].item())
+            sig = None if s_cpu is None else s_cpu[idx].reshape(-1).clone()
+
+            match_i = -1
+            best_d = float("inf")
+            if sig is not None and len(self.members) > 0:
+                for mi, m in enumerate(self.members):
+                    msig = m.get("sig")
+                    if msig is None or msig.shape != sig.shape:
+                        continue
+                    d = float((sig - msig).abs().mean().item())
+                    if d < best_d:
+                        best_d = d
+                        match_i = mi
+
+            if match_i >= 0 and best_d < self.min_sig_dist:
+                if r > float(self.members[match_i]["ret"]):
+                    self.members[match_i] = {"params": p, "ret": r, "sig": sig}
+                    added += 1
+            else:
+                self.members.append({"params": p, "ret": r, "sig": sig})
+                added += 1
+
+        self.members.sort(key=lambda m: float(m["ret"]), reverse=True)
+        if len(self.members) > self.max_size:
+            self.members = self.members[: self.max_size]
+        return added
+
+    def get_params_tensor(self, incumbent_theta: torch.Tensor | None = None) -> torch.Tensor:
+        """Return stacked population parameters [<=K, P] on CPU, placing incumbent_theta first if provided."""
+        out: list[torch.Tensor] = []
+        inc = None if incumbent_theta is None else incumbent_theta.detach().cpu().float()
+        if inc is not None:
+            out.append(inc.clone())
+        for m in self.members:
+            mp = m["params"]
+            if inc is not None and float((mp - inc).abs().max().item()) < 1e-6:
+                continue
+            out.append(mp.clone())
+            if len(out) >= self.max_size:
+                break
+        if not out:
+            return torch.zeros((0, 0), dtype=torch.float32)
+        return torch.stack(out, dim=0)
+
+    def state_dict(self) -> dict:
+        return {
+            "max_size": self.max_size,
+            "min_sig_dist": self.min_sig_dist,
+            "members": [
+                {
+                    "params": m["params"].clone(),
+                    "ret": float(m["ret"]),
+                    "sig": None if m["sig"] is None else m["sig"].clone(),
+                }
+                for m in self.members
+            ],
+        }
+
+    def load_state_dict(self, state: dict) -> None:
+        self.max_size = max(2, int(state.get("max_size", self.max_size)))
+        self.min_sig_dist = float(state.get("min_sig_dist", self.min_sig_dist))
+        self.members = []
+        for m in state.get("members", []):
+            self.members.append(
+                {
+                    "params": m["params"].detach().cpu().float().clone(),
+                    "ret": float(m["ret"]),
+                    "sig": None if m.get("sig") is None else m["sig"].detach().cpu().float().clone(),
+                }
+            )
+
+
 
 
