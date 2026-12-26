@@ -621,10 +621,11 @@ def parse_args(argv=None):
     parser.add_argument("--traj-hidden-dim", type=int, default=128, help="Hidden width of unified state-action head and RSSM")
     parser.add_argument("--traj-joint-updates", type=int, default=6, help="Joint GT+state-Q gradient updates per iteration")
     parser.add_argument("--traj-head-updates", type=int, default=96, help="High-UTD cached-readout state-Q head updates per iteration")
-    parser.add_argument("--traj-wm-updates", type=int, default=48, help="Dreamer-v3 RSSM contiguous sequence updates per iteration")
+    parser.add_argument("--traj-wm-updates", type=int, default=24, help="Dreamer-v3 RSSM contiguous sequence updates per iteration")
     parser.add_argument("--traj-wm-horizon", type=int, default=6, help="Differentiable RSSM imagination horizon H")
     parser.add_argument("--traj-actor-lr", type=float, default=1e-3, help="Actor gradient ascent lr for unified PAVF/RSSM optimization")
     parser.add_argument("--traj-max-steps-per-ep", type=int, default=256, help="Max contiguous steps kept per episode (after full-episode RTG calculation)")
+    parser.add_argument("--torch-threads", type=int, default=0, help="Main-process CPU PyTorch threads (0=auto: use up to 4 cores when num_rollout_workers>=2)")
 
     # R20: Diverse-population PeVFA-MPO / SAC / TD3 / PPO powered directly by unified Graph-Transformer Q_psi(s,a,theta) (model-free, no RSSM required)
     parser.add_argument("--rl-algo", type=str, default="none", choices=["none", "sac", "td3", "ppo", "mpo"], help="Primary/hybrid RL actor-critic algorithm driven by unified state+parameter critic")
@@ -794,6 +795,11 @@ def train(argv=None):
     set_seed(args.seed)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cpu":
+        if int(args.torch_threads) > 0:
+            torch.set_num_threads(int(args.torch_threads))
+        elif int(args.torch_threads) == 0 and int(args.num_rollout_workers) >= 2:
+            torch.set_num_threads(min(4, max(1, os.cpu_count() or 1)))
     env_info = inspect_env(args.env_id)
     preset = ENV_PRESETS.get(args.env_id, {})
 
@@ -812,7 +818,7 @@ def train(argv=None):
     is_cnn = (env_info.get("obs_type") == "image") or (preset.get("policy_type") == "cnn")
     nov_str = "auto" if args.qd_novelty_weight is None else f"{args.qd_novelty_weight:.2f}"
     print(
-        f"Device: {device} | Env: {args.env_id} (obs={env_info['obs_type']}:{obs_dim}, "
+        f"Device: {device} (threads={torch.get_num_threads()}) | Env: {args.env_id} (obs={env_info['obs_type']}:{obs_dim}, "
         f"{env_info['action_type']}({action_dim})) | det={deterministic} | solve>={solve_return:.1f} "
         f"| sigma={ars_sigma} lr={ars_lr} lw_scale={not args.no_layerwise_scale} shaping={args.ars_shaping} "
         f"div_w={args.diversity_weight} qd={use_qd_explorer}({nov_str}) simple_pevf={args.simple_pevf} "

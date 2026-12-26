@@ -119,8 +119,6 @@ def main() -> None:
             summary = {}
 
     env = os.environ.copy()
-    env["OMP_NUM_THREADS"] = "1"
-    env["MKL_NUM_THREADS"] = "1"
 
     for env_id, iters in specs:
         run_dir = root / env_id

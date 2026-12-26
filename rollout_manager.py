@@ -1,4 +1,5 @@
 import multiprocessing
+import os
 from typing import Sequence
 import gymnasium as gym
 import numpy as np
@@ -9,7 +10,9 @@ _WORKER_CNN_MODELS: dict[tuple, object] = {}
 
 
 def _init_worker():
-    pass
+    os.environ["OMP_NUM_THREADS"] = "1"
+    os.environ["MKL_NUM_THREADS"] = "1"
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
 
 
 def _preprocess_image_obs(obs: np.ndarray, downsample: int = 2) -> np.ndarray:
