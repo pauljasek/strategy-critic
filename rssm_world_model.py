@@ -25,6 +25,7 @@ from policy_nas import get_cached_param_scales, group_by_arch, spec_from_arch_di
 from strategy_critic_model import (
     StrategyCriticEnsemble,
     batched_policy_action_dist,
+    batched_policy_action_dist_hetero,
     symlog,
     symexp,
 )
@@ -902,6 +903,71 @@ class DreamerRSSM(nn.Module):
         # Return in smooth normalized symlog space for stable, scale-free gradients across all envs!
         return critic.normalize_return(total_raw).mean(dim=-1)  # [B]
 
+    def imagine_return_with_live_critic_hetero(
+        self,
+        specs: Sequence[PolicyGraphSpec],
+        flat_params_list: Sequence[torch.Tensor],
+        critic: StrategyCriticEnsemble,
+        h0: torch.Tensor,
+        z0: torch.Tensor,
+        s0_obs: torch.Tensor,
+        horizon: int = 6,
+        gamma: float = 0.99,
+        lcb_beta: float = 0.5,
+        per_policy_betas: torch.Tensor | None = None,
+        thompson_head_ids: torch.Tensor | None = None,
+        discrete_stochastic: bool = True,
+    ) -> torch.Tensor:
+        """Jointly unroll B heterogeneous NAS policies in ONE batched RSSM pass + ONE batched live critic call."""
+        b_size = len(flat_params_list)
+        if b_size == 0:
+            return torch.zeros((0,), dtype=h0.dtype, device=h0.device)
+        m_states = h0.shape[0]
+        h = h0.unsqueeze(0).expand(b_size, -1, -1).reshape(b_size * m_states, self.deter_dim)
+        z = z0.unsqueeze(0).expand(b_size, -1, -1).reshape(b_size * m_states, self.stoch_dim)
+        s_obs = s0_obs.unsqueeze(0).expand(b_size, -1, -1)
+
+        alive = torch.ones((b_size, m_states), dtype=h0.dtype, device=h0.device)
+        disc = 1.0
+        total_raw = torch.zeros((b_size, m_states), dtype=h0.dtype, device=h0.device)
+
+        for _ in range(horizon):
+            act = batched_policy_action_dist_hetero(specs, flat_params_list, s_obs, self.action_type)  # [B, M, A]
+            if self.action_type == "discrete":
+                if discrete_stochastic:
+                    a_idx = torch.distributions.Categorical(probs=act.clamp(min=1e-6)).sample()
+                else:
+                    a_idx = act.argmax(dim=-1)
+                one_hot = F.one_hot(a_idx, num_classes=self.action_dim).to(dtype=act.dtype)
+                act_in = act + (one_hot - act).detach()
+            else:
+                act_in = act
+            act_flat = act_in.reshape(b_size * m_states, self.action_dim)
+            h, z, _ = self.prior_step(h, z, act_flat)
+            feat = torch.cat([h, z], dim=-1)
+
+            r_sym = self.rew_decoder(feat).squeeze(-1).reshape(b_size, m_states)
+            r_raw = symexp(r_sym.clamp(-8.0, 8.0))
+            cont = torch.sigmoid(self.cont_decoder(feat).squeeze(-1)).reshape(b_size, m_states)
+            s_obs = self.obs_decoder(feat).reshape(b_size, m_states, self.obs_dim).clamp(-5.0, 5.0)
+
+            total_raw = total_raw + disc * alive * r_raw
+            alive = alive * cont
+            disc *= gamma
+
+        _, _, v_term_norm = critic.forward_state_v_lcb_hetero(
+            specs=specs,
+            flat_params_list=flat_params_list,
+            norm_obs=s_obs,
+            lcb_beta=lcb_beta,
+            target=False,
+            per_policy_betas=per_policy_betas,
+            thompson_head_ids=thompson_head_ids,
+        )
+        v_term_raw = critic.denormalize_return(v_term_norm)
+        total_raw = total_raw + disc * alive * v_term_raw
+        return critic.normalize_return(total_raw).mean(dim=-1)  # [B]
+
     def extra_state_dict(self) -> dict:
         return {
             "model": self.state_dict(),
@@ -1025,22 +1091,25 @@ def optimize_policies_via_state_critic_hetero(
     obs_std: np.ndarray | None,
     device: torch.device,
     use_layerwise_scale: bool = True,
+    num_steps: int = 24,
+    lr: float = 1e-3,
+    lcb_beta: float = 0.5,
+    max_step_radii: torch.Tensor | None = None,
+    batch_states: int = 32,
+    grad_clip: float = 2.0,
+    per_policy_steps: torch.Tensor | None = None,
+    per_policy_betas: torch.Tensor | None = None,
+    thompson_head_ids: torch.Tensor | None = None,
     **kwargs,
 ) -> list[torch.Tensor]:
-    """Bucket-batched Path A (H=0) policy optimization across mixed NAS architectures."""
+    """Jointly optimize B heterogeneous NAS policies via unified V_psi(s, theta) in ONE batched state-Q loop."""
     n = len(init_params_list)
-    if n == 0:
-        return []
-    out: list[torch.Tensor | None] = [None] * n
-    max_step_radii = kwargs.pop("max_step_radii", None)
-    per_policy_steps = kwargs.pop("per_policy_steps", None)
-    per_policy_betas = kwargs.pop("per_policy_betas", None)
-    thompson_head_ids = kwargs.pop("thompson_head_ids", None)
-    kwargs.pop("param_scale", None)
-    kwargs.pop("spec", None)
-    for b_spec, idxs in group_by_arch(init_specs):
-        idx_t = torch.tensor(idxs, dtype=torch.long)
-        sub_p = torch.stack([init_params_list[i].detach().cpu().float() for i in idxs], dim=0)
+    if n == 0 or len(buffer) == 0 or num_steps <= 0:
+        return [p.detach().cpu().clone() for p in init_params_list]
+    buckets = group_by_arch(init_specs)
+    if len(buckets) == 1:
+        b_spec, _ = buckets[0]
+        sub_p = torch.stack([p.detach().cpu().float() for p in init_params_list], dim=0)
         p_scale = get_cached_param_scales(b_spec) if use_layerwise_scale else None
         opt_sub = optimize_policies_via_state_critic(
             critic=critic,
@@ -1049,17 +1118,111 @@ def optimize_policies_via_state_critic_hetero(
             obs_mean=obs_mean,
             obs_std=obs_std,
             device=device,
-            max_step_radii=None if max_step_radii is None else max_step_radii[idx_t],
+            num_steps=num_steps,
+            lr=lr,
+            lcb_beta=lcb_beta,
+            max_step_radii=max_step_radii,
             param_scale=p_scale,
-            per_policy_steps=None if per_policy_steps is None else per_policy_steps[idx_t],
-            per_policy_betas=None if per_policy_betas is None else per_policy_betas[idx_t],
-            thompson_head_ids=None if thompson_head_ids is None else thompson_head_ids[idx_t],
+            batch_states=batch_states,
+            grad_clip=grad_clip,
+            per_policy_steps=per_policy_steps,
+            per_policy_betas=per_policy_betas,
+            thompson_head_ids=thompson_head_ids,
             spec=b_spec,
-            **kwargs,
         )
-        for loc_i, orig_i in enumerate(idxs):
-            out[orig_i] = opt_sub[loc_i].clone()
-    return [t for t in out if t is not None]
+        return [opt_sub[i].clone() for i in range(n)]
+
+    steps_vec = None if per_policy_steps is None else per_policy_steps.detach().to(device=device, dtype=torch.long)
+    max_steps = int(steps_vec.max().item()) if steps_vec is not None else int(num_steps)
+    if max_steps <= 0:
+        return [p.detach().cpu().clone() for p in init_params_list]
+
+    was_training = critic.training
+    prev_req = [p.requires_grad for p in critic.parameters()]
+    critic.eval()
+    for p in critic.parameters():
+        p.requires_grad_(False)
+
+    try:
+        radii_dev = None if max_step_radii is None else max_step_radii.detach().to(device=device, dtype=torch.float32)
+        betas_dev = None if per_policy_betas is None else per_policy_betas.detach().to(device=device, dtype=torch.float32)
+        ts_dev = None if thompson_head_ids is None else thompson_head_ids.detach().to(device=device, dtype=torch.long)
+
+        b_info = []
+        b_vars = []
+        for b_spec, idxs in buckets:
+            idx_t = torch.tensor(idxs, dtype=torch.long, device=device)
+            anc = torch.stack([init_params_list[i].detach().float() for i in idxs], dim=0).to(device)
+            var = anc.clone().requires_grad_(True)
+            rel_s = None
+            if use_layerwise_scale:
+                sc = get_cached_param_scales(b_spec).to(device=device, dtype=torch.float32).clamp(min=1e-3)
+                rel_s = (sc / sc.mean().clamp(min=1e-6)).unsqueeze(0)
+            b_steps = None if steps_vec is None else steps_vec[idx_t]
+            b_rad = None if radii_dev is None else radii_dev[idx_t]
+            b_info.append((b_spec, idxs, anc, var, rel_s, b_steps, b_rad))
+            b_vars.append(var)
+
+        optimizer = torch.optim.Adam(b_vars, lr=lr)
+        for step_idx in range(max_steps):
+            act_specs: list[PolicyGraphSpec] = []
+            act_params: list[torch.Tensor] = []
+            act_orig_idx: list[int] = []
+            for b_spec, idxs, _, var, _, b_steps, _ in b_info:
+                for loc_i, orig_i in enumerate(idxs):
+                    if b_steps is None or int(b_steps[loc_i].item()) > step_idx:
+                        act_specs.append(b_spec)
+                        act_params.append(var[loc_i])
+                        act_orig_idx.append(orig_i)
+            if not act_params:
+                break
+            act_orig_t = torch.tensor(act_orig_idx, dtype=torch.long, device=device)
+            betas_act = None if betas_dev is None else betas_dev[act_orig_t]
+            ts_act = None if ts_dev is None else ts_dev[act_orig_t]
+
+            raw_s = buffer.sample_states(batch_states, device=device)
+            if raw_s.shape[0] == 0:
+                break
+            norm_s = normalize_obs_tensor(raw_s, obs_mean, obs_std)
+            _, _, v_obj = critic.forward_state_v_lcb_hetero(
+                specs=act_specs,
+                flat_params_list=act_params,
+                norm_obs=norm_s,
+                lcb_beta=lcb_beta,
+                target=False,
+                per_policy_betas=betas_act,
+                thompson_head_ids=ts_act,
+            )
+            loss = -v_obj.mean(dim=-1).sum()
+            optimizer.zero_grad()
+            loss.backward()
+            if grad_clip > 0.0:
+                torch.nn.utils.clip_grad_norm_(b_vars, grad_clip)
+            prev_list = [var.detach().clone() for var in b_vars]
+            optimizer.step()
+            with torch.no_grad():
+                for (_, _, anc, var, rel_s, b_steps, b_rad), prev_p in zip(b_info, prev_list):
+                    step_delta = var - prev_p
+                    if rel_s is not None:
+                        step_delta = step_delta * rel_s
+                    if b_steps is not None:
+                        step_delta = step_delta * (b_steps > step_idx).to(dtype=step_delta.dtype).unsqueeze(-1)
+                    var.copy_(prev_p + step_delta)
+                    if b_rad is not None:
+                        delta = var - anc
+                        norms = delta.norm(dim=-1, keepdim=True).clamp(min=1e-8)
+                        var.copy_(anc + delta * torch.clamp(b_rad.unsqueeze(-1) / norms, max=1.0))
+
+        out: list[torch.Tensor | None] = [None] * n
+        for _, idxs, _, var, _, _, _ in b_info:
+            cpu_v = var.detach().cpu()
+            for loc_i, orig_i in enumerate(idxs):
+                out[orig_i] = cpu_v[loc_i].clone()
+        return [t for t in out if t is not None]
+    finally:
+        for p, req in zip(critic.parameters(), prev_req):
+            p.requires_grad_(req)
+        critic.train(was_training)
 
 
 def optimize_policies_via_rssm(
@@ -1208,22 +1371,30 @@ def optimize_policies_via_rssm_hetero(
     action_high: np.ndarray | None,
     device: torch.device,
     use_layerwise_scale: bool = True,
+    num_steps: int = 20,
+    lr: float = 1e-3,
+    horizon: int = 6,
+    gamma: float = 0.99,
+    lcb_beta: float = 0.5,
+    max_step_radii: torch.Tensor | None = None,
+    batch_contexts: int = 20,
+    ctx_len: int = 4,
+    grad_clip: float = 2.0,
+    per_policy_steps: torch.Tensor | None = None,
+    per_policy_betas: torch.Tensor | None = None,
+    thompson_head_ids: torch.Tensor | None = None,
+    ctx_refresh_every: int = 1,
+    discrete_stochastic: bool = True,
     **kwargs,
 ) -> list[torch.Tensor]:
-    """Bucket-batched Dreamer RSSM imagined policy ascent across mixed NAS architectures."""
+    """Jointly optimize B heterogeneous NAS policies in ONE batched Dreamer RSSM imagination loop (zero redundant RSSM unrolls)."""
     n = len(init_params_list)
-    if n == 0:
-        return []
-    out: list[torch.Tensor | None] = [None] * n
-    max_step_radii = kwargs.pop("max_step_radii", None)
-    per_policy_steps = kwargs.pop("per_policy_steps", None)
-    per_policy_betas = kwargs.pop("per_policy_betas", None)
-    thompson_head_ids = kwargs.pop("thompson_head_ids", None)
-    kwargs.pop("param_scale", None)
-    kwargs.pop("spec", None)
-    for b_spec, idxs in group_by_arch(init_specs):
-        idx_t = torch.tensor(idxs, dtype=torch.long)
-        sub_p = torch.stack([init_params_list[i].detach().cpu().float() for i in idxs], dim=0)
+    if n == 0 or len(buffer) == 0 or num_steps <= 0:
+        return [p.detach().cpu().clone() for p in init_params_list]
+    buckets = group_by_arch(init_specs)
+    if len(buckets) == 1:
+        b_spec, _ = buckets[0]
+        sub_p = torch.stack([p.detach().cpu().float() for p in init_params_list], dim=0)
         p_scale = get_cached_param_scales(b_spec) if use_layerwise_scale else None
         opt_sub = optimize_policies_via_rssm(
             rssm=rssm,
@@ -1235,17 +1406,138 @@ def optimize_policies_via_rssm_hetero(
             action_low=action_low,
             action_high=action_high,
             device=device,
-            max_step_radii=None if max_step_radii is None else max_step_radii[idx_t],
+            num_steps=num_steps,
+            lr=lr,
+            horizon=horizon,
+            gamma=gamma,
+            lcb_beta=lcb_beta,
+            max_step_radii=max_step_radii,
             param_scale=p_scale,
-            per_policy_steps=None if per_policy_steps is None else per_policy_steps[idx_t],
-            per_policy_betas=None if per_policy_betas is None else per_policy_betas[idx_t],
-            thompson_head_ids=None if thompson_head_ids is None else thompson_head_ids[idx_t],
+            batch_contexts=batch_contexts,
+            ctx_len=ctx_len,
+            grad_clip=grad_clip,
+            per_policy_steps=per_policy_steps,
+            per_policy_betas=per_policy_betas,
+            thompson_head_ids=thompson_head_ids,
+            ctx_refresh_every=ctx_refresh_every,
+            discrete_stochastic=discrete_stochastic,
             spec=b_spec,
-            **kwargs,
         )
-        for loc_i, orig_i in enumerate(idxs):
-            out[orig_i] = opt_sub[loc_i].clone()
-    return [t for t in out if t is not None]
+        return [opt_sub[i].clone() for i in range(n)]
+
+    steps_vec = None if per_policy_steps is None else per_policy_steps.detach().to(device=device, dtype=torch.long)
+    max_steps = int(steps_vec.max().item()) if steps_vec is not None else int(num_steps)
+    if max_steps <= 0:
+        return [p.detach().cpu().clone() for p in init_params_list]
+
+    was_c_train = critic.training
+    was_w_train = rssm.training
+    c_req = [p.requires_grad for p in critic.parameters()]
+    w_req = [p.requires_grad for p in rssm.parameters()]
+    critic.eval()
+    rssm.eval()
+    for p in critic.parameters():
+        p.requires_grad_(False)
+    for p in rssm.parameters():
+        p.requires_grad_(False)
+
+    try:
+        radii_dev = None if max_step_radii is None else max_step_radii.detach().to(device=device, dtype=torch.float32)
+        betas_dev = None if per_policy_betas is None else per_policy_betas.detach().to(device=device, dtype=torch.float32)
+        ts_dev = None if thompson_head_ids is None else thompson_head_ids.detach().to(device=device, dtype=torch.long)
+
+        b_info = []
+        b_vars = []
+        for b_spec, idxs in buckets:
+            idx_t = torch.tensor(idxs, dtype=torch.long, device=device)
+            anc = torch.stack([init_params_list[i].detach().float() for i in idxs], dim=0).to(device)
+            var = anc.clone().requires_grad_(True)
+            rel_s = None
+            if use_layerwise_scale:
+                sc = get_cached_param_scales(b_spec).to(device=device, dtype=torch.float32).clamp(min=1e-3)
+                rel_s = (sc / sc.mean().clamp(min=1e-6)).unsqueeze(0)
+            b_steps = None if steps_vec is None else steps_vec[idx_t]
+            b_rad = None if radii_dev is None else radii_dev[idx_t]
+            b_info.append((b_spec, idxs, anc, var, rel_s, b_steps, b_rad))
+            b_vars.append(var)
+
+        optimizer = torch.optim.Adam(b_vars, lr=lr)
+        refresh_k = max(1, int(ctx_refresh_every))
+        h0 = z0 = s0_obs = None
+
+        for step_idx in range(max_steps):
+            act_specs: list[PolicyGraphSpec] = []
+            act_params: list[torch.Tensor] = []
+            act_orig_idx: list[int] = []
+            for b_spec, idxs, _, var, _, b_steps, _ in b_info:
+                for loc_i, orig_i in enumerate(idxs):
+                    if b_steps is None or int(b_steps[loc_i].item()) > step_idx:
+                        act_specs.append(b_spec)
+                        act_params.append(var[loc_i])
+                        act_orig_idx.append(orig_i)
+            if not act_params:
+                break
+            act_orig_t = torch.tensor(act_orig_idx, dtype=torch.long, device=device)
+            betas_act = None if betas_dev is None else betas_dev[act_orig_t]
+            ts_act = None if ts_dev is None else ts_dev[act_orig_t]
+
+            if h0 is None or (step_idx % refresh_k == 0):
+                seq = buffer.sample_sequences(batch_contexts, ctx_len, obs_mean, obs_std, action_low, action_high, device)
+                if seq is None:
+                    break
+                with torch.no_grad():
+                    hs, zs, _, _ = rssm.observe_sequence(seq["obs"], seq["action"])
+                    h0 = hs[:, -1].detach()
+                    z0 = zs[:, -1].detach()
+                    s0_obs = seq["obs"][:, -1].detach()
+
+            imag_vals = rssm.imagine_return_with_live_critic_hetero(
+                specs=act_specs,
+                flat_params_list=act_params,
+                critic=critic,
+                h0=h0,
+                z0=z0,
+                s0_obs=s0_obs,
+                horizon=horizon,
+                gamma=gamma,
+                lcb_beta=lcb_beta,
+                per_policy_betas=betas_act,
+                thompson_head_ids=ts_act,
+                discrete_stochastic=discrete_stochastic,
+            )
+            loss = -imag_vals.sum()
+            optimizer.zero_grad()
+            loss.backward()
+            if grad_clip > 0.0:
+                torch.nn.utils.clip_grad_norm_(b_vars, grad_clip)
+            prev_list = [var.detach().clone() for var in b_vars]
+            optimizer.step()
+            with torch.no_grad():
+                for (_, _, anc, var, rel_s, b_steps, b_rad), prev_p in zip(b_info, prev_list):
+                    step_delta = var - prev_p
+                    if rel_s is not None:
+                        step_delta = step_delta * rel_s
+                    if b_steps is not None:
+                        step_delta = step_delta * (b_steps > step_idx).to(dtype=step_delta.dtype).unsqueeze(-1)
+                    var.copy_(prev_p + step_delta)
+                    if b_rad is not None:
+                        delta = var - anc
+                        norms = delta.norm(dim=-1, keepdim=True).clamp(min=1e-8)
+                        var.copy_(anc + delta * torch.clamp(b_rad.unsqueeze(-1) / norms, max=1.0))
+
+        out: list[torch.Tensor | None] = [None] * n
+        for _, idxs, _, var, _, _, _ in b_info:
+            cpu_v = var.detach().cpu()
+            for loc_i, orig_i in enumerate(idxs):
+                out[orig_i] = cpu_v[loc_i].clone()
+        return [t for t in out if t is not None]
+    finally:
+        for p, req in zip(critic.parameters(), c_req):
+            p.requires_grad_(req)
+        for p, req in zip(rssm.parameters(), w_req):
+            p.requires_grad_(req)
+        critic.train(was_c_train)
+        rssm.train(was_w_train)
 
 
 def _compute_hetero_action_dist(
@@ -1517,40 +1809,34 @@ def score_policies_unified(
         n = len(policy_specs)
         if n == 0:
             return torch.zeros((0,), dtype=torch.float32)
-        h0 = z0 = s0_obs = norm_s = None
+        fp_dev = [flat_params_batch[i].detach().float().to(device) for i in range(n)]
         if rssm is not None:
             rssm.eval()
             seq = buffer.sample_sequences(16, 4, obs_mean, obs_std, action_low, action_high, device)
             if seq is not None:
                 hs, zs, _, _ = rssm.observe_sequence(seq["obs"], seq["action"])
-                h0, z0, s0_obs = hs[:, -1], zs[:, -1], seq["obs"][:, -1]
-        if h0 is None:
-            raw_s = buffer.sample_init_obs(24, device=device)
-            norm_s = normalize_obs_tensor(raw_s, obs_mean, obs_std)
-        scores = torch.empty((n,), dtype=torch.float32)
-        for b_spec, idxs in group_by_arch(policy_specs):
-            sub_p = torch.stack([flat_params_batch[i].detach().cpu().float() for i in idxs], dim=0).to(device)
-            if h0 is not None and rssm is not None:
-                sub_s = rssm.imagine_return_with_live_critic(
-                    flat_params=sub_p,
+                return rssm.imagine_return_with_live_critic_hetero(
+                    specs=policy_specs,
+                    flat_params_list=fp_dev,
                     critic=critic,
-                    h0=h0,
-                    z0=z0,
-                    s0_obs=s0_obs,
+                    h0=hs[:, -1],
+                    z0=zs[:, -1],
+                    s0_obs=seq["obs"][:, -1],
                     horizon=horizon,
                     gamma=gamma,
                     lcb_beta=lcb_beta,
                     discrete_stochastic=discrete_stochastic,
-                    spec=b_spec,
                 ).cpu()
-            else:
-                v_mean, _, v_lcb = critic.forward_state_v_lcb(
-                    sub_p, norm_s, lcb_beta=lcb_beta, target=False, spec=b_spec
-                )
-                sub_s = (v_lcb if lcb_beta > 0.0 else v_mean).mean(dim=-1).cpu()
-            for loc_i, orig_i in enumerate(idxs):
-                scores[orig_i] = sub_s[loc_i]
-        return scores
+        raw_s = buffer.sample_init_obs(24, device=device)
+        norm_s = normalize_obs_tensor(raw_s, obs_mean, obs_std)
+        v_mean, _, v_lcb = critic.forward_state_v_lcb_hetero(
+            specs=policy_specs,
+            flat_params_list=fp_dev,
+            norm_obs=norm_s,
+            lcb_beta=lcb_beta,
+            target=False,
+        )
+        return (v_lcb if lcb_beta > 0.0 else v_mean).mean(dim=-1).cpu()
 
     if rssm is not None:
         rssm.eval()

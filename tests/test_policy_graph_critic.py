@@ -2823,6 +2823,125 @@ def test_r26_nas_end_to_end_and_resume(tmp_path):
     assert len(unique_archs) >= 2, f"Expected NAS to populate >=2 distinct architectures, got {unique_archs}"
 
 
+def test_r26b_exact_hier_equivalence_and_hetero_switching():
+    """Verify non-NAS fast_gt == hier_gt bit-for-bit (fwd+grad), hier_gt ResNet skips, hetero switching, and NAS init diversity."""
+    import numpy as np
+    from pevf_rl import ingest_switched_trajectories
+    from policy_nas import make_policy_graph_spec, make_random_policy_params_for_spec
+    from rollout_manager import RolloutManager
+    from rssm_world_model import SequenceTrajectoryBuffer
+
+    torch.manual_seed(123)
+    spec = make_policy_graph_spec([4, 16, 16, 2], "tanh", ())
+    m_hier = StrategyCriticModel(
+        spec,
+        d_model=16,
+        num_layers=2,
+        num_heads=4,
+        num_value_heads=2,
+        critic_arch="hier_gt",
+        enable_state_critic=True,
+        state_obs_dim=4,
+        state_action_dim=2,
+        state_action_type="discrete",
+        use_node_probes=True,
+    )
+    m_fast_fixed = StrategyCriticModel(
+        spec,
+        d_model=16,
+        num_layers=2,
+        num_heads=4,
+        num_value_heads=2,
+        critic_arch="fast_gt",
+        arch_agnostic=False,
+        enable_state_critic=True,
+        state_obs_dim=4,
+        state_action_dim=2,
+        state_action_type="discrete",
+        use_node_probes=True,
+    )
+    m_fast_fixed.load_state_dict(m_hier.state_dict())
+    m_hier.eval()
+    m_fast_fixed.eval()
+
+    obs = torch.randn(8, 4)
+    m_hier.set_probe_obs(obs)
+    m_fast_fixed.set_probe_obs(obs)
+    m_hier.set_init_obs(obs)
+    m_fast_fixed.set_init_obs(obs)
+
+    fp1 = torch.randn(4, spec.total_params, requires_grad=True)
+    fp2 = fp1.detach().clone().requires_grad_(True)
+    v1, _ = m_hier.forward_heads(fp1)
+    v2, _ = m_fast_fixed.forward_heads(fp2)
+    assert torch.allclose(v1, v2, atol=1e-6), f"Value mismatch: {(v1 - v2).abs().max()}"
+    v1.sum().backward()
+    v2.sum().backward()
+    assert torch.allclose(fp1.grad, fp2.grad, atol=1e-5), f"Grad mismatch: {(fp1.grad - fp2.grad).abs().max()}"
+
+    # hier_gt with native residual skip connections + finite readout
+    spec_res = make_policy_graph_spec([4, 12, 12, 12, 2], "tanh", [(1, 2), (2, 3)])
+    m_res = StrategyCriticModel(spec_res, d_model=16, num_layers=2, num_heads=4, critic_arch="hier_gt")
+    m_res.eval()
+    p_res = torch.randn(2, spec_res.total_params)
+    ro_res = m_res.encode_policy(p_res)
+    assert ro_res.shape == (2, m_res.readout_dim) and torch.isfinite(ro_res).all()
+
+    # Heterogeneous switching across 3 distinct architectures
+    sp_a = make_policy_graph_spec([4, 8, 8, 2], "tanh", ())
+    sp_b = make_policy_graph_spec([4, 12, 12, 2], "tanh", [(1, 2)])
+    sp_c = make_policy_graph_spec([4, 8, 8, 8, 2], "tanh", [(1, 2), (2, 3)])
+    pool_specs = [sp_a, sp_b, sp_c, sp_a]
+    rng = np.random.default_rng(7)
+    pool_params = [make_random_policy_params_for_spec(sp, count=1, rng=rng)[0] for sp in pool_specs]
+    # Verify diverse random init (output bias std > 0 triggers non-zero output biases on some draws)
+    bias_draws = [
+        float(make_random_policy_params_for_spec(sp_a, count=1, output_bias_stds=(0.0, 0.5), rng=rng)[0, -2:].abs().sum())
+        for _ in range(12)
+    ]
+    assert max(bias_draws) > 1e-4, "Expected RNG-driven diverse random init biases"
+
+    crit_nas = StrategyCriticEnsemble(
+        sp_a,
+        num_critics=1,
+        critic_arch="fast_gt",
+        arch_agnostic=True,
+        d_model=16,
+        num_layers=2,
+        num_heads=4,
+        num_value_heads=2,
+        enable_state_critic=True,
+        state_obs_dim=4,
+        state_action_dim=2,
+        state_action_type="discrete",
+        state_hidden_dim=16,
+    )
+    buf = SequenceTrajectoryBuffer(obs_dim=4, action_dim=2, action_type="discrete", param_dim=sp_a.total_params, max_episodes=32)
+    with RolloutManager(num_rollout_workers=1, env_id="CartPole-v1") as rm:
+        sw_trajs, sw_rets = rm.rollout_switched(
+            pool_params_cpu=pool_params,
+            layer_dims=sp_a.layer_dims,
+            activation="tanh",
+            num_episodes=3,
+            switch_mode="multi_probe",
+            switch_min_len=3,
+            switch_max_len=6,
+            carrier_count=3,
+            critic=crit_nas,
+            critic_device=torch.device("cpu"),
+            base_seed=77,
+            action_type="discrete",
+            pool_specs=pool_specs,
+        )
+    assert len(sw_trajs) == 3 and len(sw_rets) == 3
+    added = ingest_switched_trajectories(
+        buf, sw_trajs, pool_params, crit_nas, None, None, torch.device("cpu"), bootstrap_mode="blend", pool_specs=pool_specs
+    )
+    assert added > 0
+    buf_archs = {str(ep.get("arch_dict")) for ep in buf.episodes}
+    assert len(buf_archs) >= 2, f"Expected >=2 distinct architectures ingested from hetero switching, got {buf_archs}"
+
+
 
 
 

@@ -787,7 +787,7 @@ def compute_switched_return_targets(
     reward: torch.Tensor,
     terminated: torch.Tensor,
     step_policy_idx: torch.Tensor,
-    pool_params: torch.Tensor,
+    pool_params: torch.Tensor | Sequence[torch.Tensor],
     critic: StrategyCriticEnsemble | None,
     obs_mean: np.ndarray | None,
     obs_std: np.ndarray | None,
@@ -799,6 +799,7 @@ def compute_switched_return_targets(
     cached_pool_readouts: Sequence[torch.Tensor] | None = None,
     oracle_v_fn=None,
     pool_spec: PolicyGraphSpec | None = None,
+    pool_specs: Sequence[PolicyGraphSpec] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, list[tuple[int, int, int]]]:
     """Compute exact return targets for a mid-episode switched trajectory.
 
@@ -818,7 +819,7 @@ def compute_switched_return_targets(
         reward: [T] rewards.
         terminated: [T] termination flags (0 or 1).
         step_policy_idx: [T] integer policy index active at each step t.
-        pool_params: [P, D_param] candidate pool parameters indexed by step_policy_idx.
+        pool_params: [P, D_param] tensor or length-P sequence of heterogeneous policy parameter tensors.
         critic: StrategyCriticEnsemble with state critic enabled (ignored if oracle_v_fn is provided).
         switch_lambda: optional TD(lambda)-style damping across switch boundaries (1.0 = undamped; e.g. 0.85 for 20+ switches).
         cached_pool_readouts: optional precomputed critic.encode_policy_readouts(pool_params) to skip redundant GNN passes.
@@ -883,25 +884,51 @@ def compute_switched_return_targets(
         try:
             sw_obs_norm = normalize_obs_tensor(sw_obs_raw, obs_mean, obs_std)  # [M, D_obs]
             idx_both = torch.cat([before_pids, after_pids], dim=0)  # [2M]
-            p_both = pool_params[idx_both].to(device)  # [2M, P]
             o_both = torch.cat([sw_obs_norm, sw_obs_norm], dim=0).unsqueeze(1)  # [2M, 1, D_obs]
-            if cached_pool_readouts is not None:
-                idx_dev = idx_both.to(device)
-                ro_both = [ro[idx_dev] for ro in cached_pool_readouts]
+            if pool_specs is not None:
+                idx_list = idx_both.tolist()
+                p_both_list = [pool_params[k].to(device) for k in idx_list]
+                specs_both = [pool_specs[k] for k in idx_list]
+                if cached_pool_readouts is not None:
+                    idx_dev = idx_both.to(device)
+                    ro_both = [ro[idx_dev] for ro in cached_pool_readouts]
+                else:
+                    uniq_pids, inv_idx = torch.unique(idx_both, return_inverse=True)
+                    u_list = uniq_pids.tolist()
+                    uniq_ro = critic.encode_policy_readouts_hetero(
+                        [pool_specs[k] for k in u_list],
+                        [pool_params[k].to(device) for k in u_list],
+                    )
+                    inv_dev = inv_idx.to(device)
+                    ro_both = [ro[inv_dev] for ro in uniq_ro]
+                v_norm, std_norm, _ = critic.forward_state_v_lcb_from_readout_hetero(
+                    readouts=ro_both,
+                    specs=specs_both,
+                    flat_params_list=p_both_list,
+                    norm_obs=o_both,
+                    lcb_beta=0.0,
+                    target=True,
+                )
             else:
-                # Deduplicate policy GNN encoding across repeated policies in high-frequency switched trajectories
-                uniq_pids, inv_idx = torch.unique(idx_both, return_inverse=True)
-                uniq_ro = critic.encode_policy_readouts(pool_params[uniq_pids].to(device), spec=pool_spec)
-                inv_dev = inv_idx.to(device)
-                ro_both = [ro[inv_dev] for ro in uniq_ro]
-            v_norm, std_norm, _ = critic.forward_state_v_lcb_from_readout(
-                readouts=ro_both,
-                flat_params=p_both,
-                norm_obs=o_both,
-                lcb_beta=0.0,
-                target=True,
-                spec=pool_spec,
-            )
+                assert isinstance(pool_params, torch.Tensor)
+                p_both = pool_params[idx_both].to(device)  # [2M, P]
+                if cached_pool_readouts is not None:
+                    idx_dev = idx_both.to(device)
+                    ro_both = [ro[idx_dev] for ro in cached_pool_readouts]
+                else:
+                    # Deduplicate policy GNN encoding across repeated policies in high-frequency switched trajectories
+                    uniq_pids, inv_idx = torch.unique(idx_both, return_inverse=True)
+                    uniq_ro = critic.encode_policy_readouts(pool_params[uniq_pids].to(device), spec=pool_spec)
+                    inv_dev = inv_idx.to(device)
+                    ro_both = [ro[inv_dev] for ro in uniq_ro]
+                v_norm, std_norm, _ = critic.forward_state_v_lcb_from_readout(
+                    readouts=ro_both,
+                    flat_params=p_both,
+                    norm_obs=o_both,
+                    lcb_beta=0.0,
+                    target=True,
+                    spec=pool_spec,
+                )
             v_raw_both = critic.denormalize_return(v_norm.squeeze(1)).cpu().float()
             std_norm_both = std_norm.squeeze(1).cpu().float()
             v_before = v_raw_both[:m_sw]
@@ -937,7 +964,7 @@ def compute_switched_return_targets(
 def ingest_switched_trajectories(
     buffer: SequenceTrajectoryBuffer,
     switched_trajs: Sequence[dict],
-    pool_params: torch.Tensor,
+    pool_params: torch.Tensor | Sequence[torch.Tensor],
     critic: StrategyCriticEnsemble | None,
     obs_mean: np.ndarray | None,
     obs_std: np.ndarray | None,
@@ -946,16 +973,20 @@ def ingest_switched_trajectories(
     gamma: float = 0.99,
     switch_lambda: float = 1.0,
     pool_spec: PolicyGraphSpec | None = None,
+    pool_specs: Sequence[PolicyGraphSpec] | None = None,
 ) -> int:
     """Reconstruct switched return targets and ingest each policy-pure segment into SequenceTrajectoryBuffer."""
     from policy_nas import arch_dict_from_spec
 
     total_added = 0
-    pool_arch_dicts = (
-        [arch_dict_from_spec(pool_spec)] * int(pool_params.shape[0])
-        if pool_spec is not None
-        else None
-    )
+    n_pool = len(pool_specs) if pool_specs is not None else int(pool_params.shape[0])  # type: ignore[union-attr]
+    if pool_specs is not None:
+        pool_arch_dicts = [arch_dict_from_spec(sp) for sp in pool_specs]
+    elif pool_spec is not None:
+        pool_arch_dicts = [arch_dict_from_spec(pool_spec)] * n_pool
+    else:
+        pool_arch_dicts = None
+
     # Pre-encode the entire pool ONCE for the whole batch of switched trajectories (huge speedup for 20-40 switches/ep!)
     cached_pool_ro = None
     if critic is not None and critic.has_state_critic and bootstrap_mode != "none" and len(switched_trajs) > 0:
@@ -963,7 +994,13 @@ def ingest_switched_trajectories(
         critic.eval()
         try:
             with torch.no_grad():
-                cached_pool_ro = critic.encode_policy_readouts(pool_params.to(device), spec=pool_spec)
+                if pool_specs is not None:
+                    cached_pool_ro = critic.encode_policy_readouts_hetero(
+                        pool_specs, [pool_params[i].to(device) for i in range(n_pool)]
+                    )
+                else:
+                    assert isinstance(pool_params, torch.Tensor)
+                    cached_pool_ro = critic.encode_policy_readouts(pool_params.to(device), spec=pool_spec)
         finally:
             critic.train(was_training)
 
@@ -995,10 +1032,11 @@ def ingest_switched_trajectories(
             switch_lambda=switch_lambda,
             cached_pool_readouts=cached_pool_ro,
             pool_spec=pool_spec,
+            pool_specs=pool_specs,
         )
         seg_dicts = []
         for s_start, s_end, pid in segments:
-            if s_end - s_start < 2 or pid < 0 or pid >= pool_params.shape[0]:
+            if s_end - s_start < 2 or pid < 0 or pid >= n_pool:
                 continue
             seg_dicts.append(
                 {

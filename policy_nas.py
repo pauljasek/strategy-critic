@@ -460,14 +460,20 @@ def make_random_policy_params_for_spec(
     gains: tuple[float, ...] = (0.7, 1.0, 1.3),
     output_gains: tuple[float, ...] = (0.05, 0.15, 0.35),
     output_bias_stds: tuple[float, ...] = (0.0, 0.05, 0.15),
+    rng: np.random.Generator | None = None,
 ) -> torch.Tensor:
     """Sample `count` random flat parameter vectors for an arbitrary MLP / Residual-MLP spec."""
     kwargs = policy_kwargs_from_spec(spec)
     rows = []
     for i in range(count):
-        g = gains[i % len(gains)]
-        og = output_gains[(i // len(gains)) % len(output_gains)]
-        obs_b = output_bias_stds[(i // (len(gains) * len(output_gains))) % len(output_bias_stds)]
+        if rng is not None:
+            g = gains[int(rng.integers(0, len(gains)))]
+            og = output_gains[int(rng.integers(0, len(output_gains)))]
+            obs_b = output_bias_stds[int(rng.integers(0, len(output_bias_stds)))]
+        else:
+            g = gains[i % len(gains)]
+            og = output_gains[(i // len(gains)) % len(output_gains)]
+            obs_b = output_bias_stds[(i // (len(gains) * len(output_gains))) % len(output_bias_stds)]
         model = PolicyModel(**kwargs, hidden_init_gain=g, output_init_gain=og)
         if obs_b > 0.0:
             with torch.no_grad():

@@ -939,9 +939,11 @@ def train(argv=None):
     use_switch = (args.switch_mode != "none") and (not is_cnn) and (world_model is None)
     use_traj_state = ((args.traj_critic_mode != "none") or use_rl_algo or use_switch) and (not is_cnn) and (world_model is None)
     use_node_probes = (bool(args.use_node_probes) or use_traj_state) and (not is_cnn) and (world_model is None)
+    nas_enabled_init = bool(args.nas) and (not is_cnn) and (world_model is None)
 
     critic_kwargs = dict(
         critic_arch=args.critic_arch,
+        arch_agnostic=nas_enabled_init,
         d_model=args.critic_d_model,
         d_edge=args.critic_d_edge,
         num_layers=args.critic_num_layers,
@@ -1433,7 +1435,14 @@ def train(argv=None):
                             cand_s_l.append(incumbent_spec)
                         else:
                             sp_w = nas_seed_specs[wi % len(nas_seed_specs)]
-                            rp_w = make_random_policy_params_for_spec(sp_w, count=1)[0]
+                            rp_w = make_random_policy_params_for_spec(
+                                sp_w,
+                                count=1,
+                                gains=(0.8, 1.0, math.sqrt(2.0)),
+                                output_gains=(0.05, 0.1, 0.25),
+                                output_bias_stds=(0.0, 0.05, 0.25, 0.5),
+                                rng=nas_rng,
+                            )[0]
                             cand_p_l.append(rp_w)
                             cand_s_l.append(sp_w)
                     candidate_params = cand_p_l
@@ -1489,7 +1498,17 @@ def train(argv=None):
 
                 def _rand_nas_one() -> tuple[torch.Tensor, PolicyGraphSpec]:
                     sp_r = nas_seed_specs[int(nas_rng.integers(0, len(nas_seed_specs)))]
-                    return make_random_policy_params_for_spec(sp_r, count=1)[0], sp_r
+                    return (
+                        make_random_policy_params_for_spec(
+                            sp_r,
+                            count=1,
+                            gains=(0.8, 1.0, math.sqrt(2.0)),
+                            output_gains=(0.05, 0.1, 0.25),
+                            output_bias_stds=(0.0, 0.05, 0.25, 0.5),
+                            rng=nas_rng,
+                        )[0],
+                        sp_r,
+                    )
 
                 def _mut_nas_one(lo: float, hi: float) -> tuple[torch.Tensor, PolicyGraphSpec]:
                     p_i = int(nas_rng.integers(0, k_pop))
@@ -2436,25 +2455,28 @@ def train(argv=None):
                     else param_scale
                 )
                 max_carriers = min(16, max(10, int(args.elite_pop_size) // 2))
-                sw_pool_list = [theta.clone()]
+                sw_pool_list: list[torch.Tensor] = [theta.clone()]
+                sw_pool_specs: list[PolicyGraphSpec] | None = [sw_spec] if nas_enabled else None
                 if len(elite_pop) > 0:
                     if nas_enabled:
+                        assert sw_pool_specs is not None
                         inc_ad = arch_dict_from_spec(sw_spec)
                         ep_pl, ep_adl = elite_pop.get_members_hetero(incumbent_theta=theta, incumbent_arch_dict=inc_ad)
                         for k_e in range(1, len(ep_pl)):
                             if len(sw_pool_list) >= max_carriers:
                                 break
-                            if ep_pl[k_e].shape == theta.shape and (ep_adl[k_e] is None or ep_adl[k_e] == inc_ad):
-                                sw_pool_list.append(ep_pl[k_e].clone())
+                            sp_e = sw_spec if ep_adl[k_e] is None else spec_from_arch_dict(ep_adl[k_e])
+                            sw_pool_list.append(ep_pl[k_e].clone())
+                            sw_pool_specs.append(sp_e)
                     else:
                         ep_mat = elite_pop.get_params_tensor(incumbent_theta=theta)
                         for k_e in range(1, min(ep_mat.shape[0], max_carriers)):
                             sw_pool_list.append(ep_mat[k_e].clone())
-                if rl_pop is not None:
+                if (not nas_enabled) and rl_pop is not None:
                     rl_cur = rl_pop.get_params_cpu()
                     for k_r in range(rl_cur.shape[0]):
                         sw_pool_list.append(rl_cur[k_r].clone())
-                if (not args.no_map_elites) and len(map_archive) >= 1:
+                if (not nas_enabled) and (not args.no_map_elites) and len(map_archive) >= 1:
                     for _ in range(min(4, len(map_archive))):
                         sp = map_archive.sample_stepping_stone()
                         if sp is not None:
@@ -2463,10 +2485,12 @@ def train(argv=None):
                 for ci in top_k_cand:
                     if len(sw_pool_list) >= max_carriers:
                         break
-                    if candidate_specs is not None and candidate_specs[int(ci)].arch_key != sw_spec.arch_key:
-                        continue
                     sw_pool_list.append(candidate_params[int(ci)].clone())
+                    if sw_pool_specs is not None:
+                        sw_pool_specs.append(candidate_specs[int(ci)] if candidate_specs is not None else sw_spec)
                 sw_pool_list = sw_pool_list[:max_carriers]
+                if sw_pool_specs is not None:
+                    sw_pool_specs = sw_pool_specs[:max_carriers]
                 carrier_count = len(sw_pool_list)
 
                 # In 'multi_probe' mode, expand pool to args.switch_pool_size with extra fresh random +
@@ -2479,10 +2503,22 @@ def train(argv=None):
                         n_extra_rand = max(1, min(n_extra, n_extra_rand))
                     n_extra_mut = max(0, n_extra - n_extra_rand)
                     if n_extra_rand > 0:
-                        extra_r = (
-                            make_random_policy_params_for_spec(sw_spec, count=n_extra_rand)
-                            if nas_enabled
-                            else make_random_policy_params(
+                        if nas_enabled:
+                            assert sw_pool_specs is not None
+                            for _ in range(n_extra_rand):
+                                sp_r = nas_seed_specs[int(nas_rng.integers(0, len(nas_seed_specs)))]
+                                rp_r = make_random_policy_params_for_spec(
+                                    sp_r,
+                                    count=1,
+                                    gains=(0.8, 1.0, math.sqrt(2.0)),
+                                    output_gains=(0.05, 0.1, 0.25),
+                                    output_bias_stds=(0.0, 0.05, 0.25, 0.5),
+                                    rng=nas_rng,
+                                )[0]
+                                sw_pool_list.append(rp_r)
+                                sw_pool_specs.append(sp_r)
+                        else:
+                            extra_r = make_random_policy_params(
                                 n_extra_rand,
                                 policy_kwargs,
                                 gains=(0.8, 1.0, math.sqrt(2.0)),
@@ -2490,25 +2526,44 @@ def train(argv=None):
                                 output_bias_stds=(0.0, 0.05, 0.25, 0.5),
                                 policy_cls=policy_cls,
                             )
-                        )
-                        for ei in range(extra_r.shape[0]):
-                            sw_pool_list.append(extra_r[ei])
+                            for ei in range(extra_r.shape[0]):
+                                sw_pool_list.append(extra_r[ei])
                     if n_extra_mut > 0:
-                        carrier_mat = torch.stack(sw_pool_list[:carrier_count], dim=0)
-                        mut_sw = generate_constant_energy_subset_mutations(
-                            parents=carrier_mat,
-                            num_mutations=n_extra_mut,
-                            graph_spec=sw_spec,
-                            sigma0=args.subset_mutation_sigma,
-                            param_scale=sw_pscale,
-                            p_min=1.0 if args.no_subset_mutations else None,
-                            sigma_min=args.subset_sigma_min,
-                            sigma_max=args.subset_sigma_max,
-                        )
-                        for mi_e in range(mut_sw.shape[0]):
-                            sw_pool_list.append(mut_sw[mi_e])
+                        if nas_enabled:
+                            assert sw_pool_specs is not None
+                            for mi_e in range(n_extra_mut):
+                                ci_p = mi_e % carrier_count
+                                c_p = sw_pool_list[ci_p]
+                                c_s = sw_pool_specs[ci_p]
+                                c_sc = None if args.no_layerwise_scale else get_cached_param_scales(c_s)
+                                m_p = generate_constant_energy_subset_mutations(
+                                    parents=c_p.unsqueeze(0),
+                                    num_mutations=1,
+                                    graph_spec=c_s,
+                                    sigma0=args.subset_mutation_sigma,
+                                    param_scale=c_sc,
+                                    p_min=1.0 if args.no_subset_mutations else None,
+                                    sigma_min=args.subset_sigma_min,
+                                    sigma_max=args.subset_sigma_max,
+                                )[0]
+                                sw_pool_list.append(m_p)
+                                sw_pool_specs.append(c_s)
+                        else:
+                            carrier_mat = torch.stack(sw_pool_list[:carrier_count], dim=0)
+                            mut_sw = generate_constant_energy_subset_mutations(
+                                parents=carrier_mat,
+                                num_mutations=n_extra_mut,
+                                graph_spec=sw_spec,
+                                sigma0=args.subset_mutation_sigma,
+                                param_scale=sw_pscale,
+                                p_min=1.0 if args.no_subset_mutations else None,
+                                sigma_min=args.subset_sigma_min,
+                                sigma_max=args.subset_sigma_max,
+                            )
+                            for mi_e in range(mut_sw.shape[0]):
+                                sw_pool_list.append(mut_sw[mi_e])
 
-                sw_pool = torch.stack(sw_pool_list, dim=0)
+                sw_pool = sw_pool_list if nas_enabled else torch.stack(sw_pool_list, dim=0)
                 sw_trajs, sw_rets = rollout_manager.rollout_switched(
                     pool_params_cpu=sw_pool,
                     layer_dims=sw_spec.layer_dims,
@@ -2535,7 +2590,8 @@ def train(argv=None):
                     obs_std=obs_std,
                     traj_gamma=args.gamma,
                     skip_connections=sw_spec.skip_connections,
-                    pool_spec=sw_spec if nas_enabled else None,
+                    pool_spec=None if nas_enabled else None,
+                    pool_specs=sw_pool_specs if nas_enabled else None,
                 )
                 if sw_rets:
                     last_switch_eval = float(np.mean(sw_rets))
@@ -2551,7 +2607,8 @@ def train(argv=None):
                         bootstrap_mode=args.switch_bootstrap,
                         gamma=args.gamma,
                         switch_lambda=args.switch_lambda,
-                        pool_spec=sw_spec if nas_enabled else None,
+                        pool_spec=None,
+                        pool_specs=sw_pool_specs if nas_enabled else None,
                     )
                     if args.switch_distill:
                         ref_bar = float(returns_tensor[idx_anchor].item()) if idx_anchor >= 0 else float(returns_tensor.mean().item())

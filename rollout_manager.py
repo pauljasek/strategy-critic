@@ -640,25 +640,37 @@ class RolloutManager:
         traj_gamma: float = 0.99,
         skip_connections: Sequence[tuple[int, int]] = (),
         pool_spec=None,
+        pool_specs=None,
     ) -> tuple[list[dict], list[float]]:
         """R21: Mid-episode policy switching ('explore', 'gpi', or 'multi_probe' random-timestep off-policy probing).
 
         In 'multi_probe' mode, switches happen at random timesteps (segment lengths drawn uniformly from
         [switch_min_len, switch_max_len], up to switch_max_count switches/episode) across a large pool of
         carriers + off-policy probe policies so a single episode tests dozens of policies across mid-episode states.
+        Supports heterogeneous NAS topologies when `pool_specs` is provided.
 
         Returns:
             (trajectories with step_policy_idx & switch_steps, composite_episode_returns)
         """
         import torch
 
-        arr = np.asarray(
-            pool_params_cpu.detach().cpu().numpy() if hasattr(pool_params_cpu, "detach") else pool_params_cpu,
-            dtype=np.float32,
-        )
-        if arr.ndim == 1:
-            arr = arr[None, :]
-        n_pool = int(arr.shape[0])
+        is_hetero_pool = pool_specs is not None
+        if is_hetero_pool:
+            arr_list = [
+                np.asarray(p.detach().cpu().numpy() if hasattr(p, "detach") else p, dtype=np.float32).reshape(-1)
+                for p in pool_params_cpu
+            ]
+            n_pool = len(arr_list)
+            arr = None
+        else:
+            arr = np.asarray(
+                pool_params_cpu.detach().cpu().numpy() if hasattr(pool_params_cpu, "detach") else pool_params_cpu,
+                dtype=np.float32,
+            )
+            if arr.ndim == 1:
+                arr = arr[None, :]
+            n_pool = int(arr.shape[0])
+            arr_list = None
         if n_pool < 2 or num_episodes <= 0:
             return [], []
 
@@ -680,13 +692,23 @@ class RolloutManager:
 
         # Pre-encode policy graph readouts ONCE so GPI scoring at any switch point only runs StateActionQHead (<0.3ms)!
         gpi_n = n_pool if use_gpi_global else n_carriers
-        pool_t = torch.from_numpy(arr[:gpi_n]).to(critic_device) if need_critic_cache else None
+        pool_t = None
+        pool_t_list = None
+        gpi_specs = None
         cached_ro = None
         was_training = critic.training if need_critic_cache else False
         if need_critic_cache:
             critic.eval()
             with torch.no_grad():
-                cached_ro = critic.encode_policy_readouts(pool_t, spec=pool_spec)
+                if is_hetero_pool:
+                    assert arr_list is not None and pool_specs is not None
+                    gpi_specs = list(pool_specs[:gpi_n])
+                    pool_t_list = [torch.from_numpy(arr_list[i]).to(critic_device) for i in range(gpi_n)]
+                    cached_ro = critic.encode_policy_readouts_hetero(gpi_specs, pool_t_list)
+                else:
+                    assert arr is not None
+                    pool_t = torch.from_numpy(arr[:gpi_n]).to(critic_device)
+                    cached_ro = critic.encode_policy_readouts(pool_t, spec=pool_spec)
 
         # Round-robin permutation of off-policy probe indices across episodes so every pool policy gets tested
         global_rng = np.random.default_rng(None if base_seed is None else int(base_seed) + 7919)
@@ -709,24 +731,46 @@ class RolloutManager:
             for ep in range(num_episodes):
                 ep_seed = None if base_seed is None else int(base_seed) + ep * 13 + 5
                 rng = np.random.default_rng(None if ep_seed is None else ep_seed * 31 + 11)
-                policies = [
-                    _NumpyMLPPolicy(
-                        flat_params=arr[i],
-                        layer_dims=tuple(int(d) for d in layer_dims),
-                        activation=activation,
-                        deterministic=deterministic,
-                        rng=rng,
-                        action_type=action_type,
-                        action_low=action_low,
-                        action_high=action_high,
-                        action_temperature=action_temperature,
-                        action_noise_std=action_noise_std,
-                        obs_mean=obs_mean,
-                        obs_std=obs_std,
-                        skip_connections=skip_connections,
-                    )
-                    for i in range(n_pool)
-                ]
+                if is_hetero_pool:
+                    assert arr_list is not None and pool_specs is not None
+                    policies = [
+                        _NumpyMLPPolicy(
+                            flat_params=arr_list[i],
+                            layer_dims=tuple(int(d) for d in pool_specs[i].layer_dims),
+                            activation=pool_specs[i].activation,
+                            deterministic=deterministic,
+                            rng=rng,
+                            action_type=action_type,
+                            action_low=action_low,
+                            action_high=action_high,
+                            action_temperature=action_temperature,
+                            action_noise_std=action_noise_std,
+                            obs_mean=obs_mean,
+                            obs_std=obs_std,
+                            skip_connections=pool_specs[i].skip_connections,
+                        )
+                        for i in range(n_pool)
+                    ]
+                else:
+                    assert arr is not None
+                    policies = [
+                        _NumpyMLPPolicy(
+                            flat_params=arr[i],
+                            layer_dims=tuple(int(d) for d in layer_dims),
+                            activation=activation,
+                            deterministic=deterministic,
+                            rng=rng,
+                            action_type=action_type,
+                            action_low=action_low,
+                            action_high=action_high,
+                            action_temperature=action_temperature,
+                            action_noise_std=action_noise_std,
+                            obs_mean=obs_mean,
+                            obs_std=obs_std,
+                            skip_connections=skip_connections,
+                        )
+                        for i in range(n_pool)
+                    ]
                 obs, _ = env.reset(seed=ep_seed)
                 # In multi_probe: ~1/3 episodes run random-timestep GPI over carriers (good for stitched elites/distill),
                 # ~2/3 episodes run high-frequency random-timestep off-policy multi-policy probing!
@@ -760,14 +804,24 @@ class RolloutManager:
                         with torch.no_grad():
                             # Half LCB (exploitation), half UCB (exploration) across GPI episodes
                             beta_ep = lcb_beta if ((ep // (3 if use_multi else 1)) % 2 == 0) else -abs(lcb_beta)
-                            vm, vs, _ = critic.forward_state_v_lcb_from_readout(
-                                readouts=cached_ro,
-                                flat_params=pool_t,
-                                norm_obs=s_t,
-                                lcb_beta=0.0,
-                                target=False,
-                                spec=pool_spec,
-                            )
+                            if is_hetero_pool:
+                                vm, vs, _ = critic.forward_state_v_lcb_from_readout_hetero(
+                                    readouts=cached_ro,
+                                    specs=gpi_specs,
+                                    flat_params_list=pool_t_list,
+                                    norm_obs=s_t,
+                                    lcb_beta=0.0,
+                                    target=False,
+                                )
+                            else:
+                                vm, vs, _ = critic.forward_state_v_lcb_from_readout(
+                                    readouts=cached_ro,
+                                    flat_params=pool_t,
+                                    norm_obs=s_t,
+                                    lcb_beta=0.0,
+                                    target=False,
+                                    spec=pool_spec,
+                                )
                             score = (vm - beta_ep * vs).squeeze(-1)
                             new_pid = int(torch.argmax(score).item())
                         if t > 0 and new_pid != cur_pid:
