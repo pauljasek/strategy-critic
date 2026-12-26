@@ -2395,31 +2395,16 @@ def test_r23_unified_pool_rssm_pop_gpi_same_seed_and_resume(tmp_path):
     assert len(c_full["elite_pop_state"]["members"]) == len(c_res["elite_pop_state"]["members"])
 
 
-def test_r24_discrete_stochastic_elite_denoise_and_multi_ep_seed_groups(tmp_path):
-    """Verify R24 critic-denoised elite pruning, ST-Categorical discrete RSSM gradients, multi-ep seed_group tagging, and CartPole 3-ep stochastic run."""
+def test_r24_discrete_stochastic_and_multi_ep_seed_groups(tmp_path):
+    """Verify R24 ST-Categorical discrete RSSM gradients, multi-ep seed_group tagging, and CartPole 3-ep stochastic run."""
     import numpy as np
-    from policy_diversity import DiverseElitePopulation
     from rssm_world_model import DreamerRSSM, SequenceTrajectoryBuffer
     from train import train
 
     torch.manual_seed(41)
 
-    # 1. DiverseElitePopulation critic-denoised rescore_and_prune flushes a high-1ep fluke below stronger consistent elites
-    pop = DiverseElitePopulation(max_size=3, min_sig_dist=0.05)
+    # 1. Exact per-ep_idx seed_group tagging for episodes_per_policy > 1
     params = torch.eye(5)
-    sigs = torch.eye(5)
-    # Member 0 has high lucky 1-ep return (+100) but terrible critic LCB (-50); members 1..3 have solid returns + high critic LCB
-    rets = torch.tensor([100.0, 80.0, 75.0, 70.0, 10.0])
-    pop.add_batch(params, rets, signatures=sigs, prune=False)
-    assert len(pop) == 5
-    critic_scores = torch.tensor([-50.0, 90.0, 85.0, 80.0, 0.0])
-    pop.rescore_and_prune(critic_scores, blend=0.5)
-    assert len(pop) == 3
-    kept_rets = [round(m["ret"], 1) for m in pop.members]
-    assert 100.0 not in kept_rets, f"Expected fluke (ret=100, critic=-50) to be evicted, got {kept_rets}"
-    assert set(kept_rets) == {80.0, 75.0, 70.0}
-
-    # 2. Exact per-ep_idx seed_group tagging for episodes_per_policy > 1
     buf = SequenceTrajectoryBuffer(param_dim=5, obs_dim=4, action_dim=2, action_type="discrete", max_episodes=20)
     trajs = []
     for p_i in range(2):
@@ -2438,7 +2423,7 @@ def test_r24_discrete_stochastic_elite_denoise_and_multi_ep_seed_groups(tmp_path
     sgs = sorted(int(ep["seed_group"].item()) for ep in buf.episodes)
     assert sgs == [700, 700, 701, 701, 702, 702], f"Expected exact per-(iter,ep_idx) seed_groups, got {sgs}"
 
-    # 3. Discrete ST-Categorical RSSM imagination preserves smooth gradients wrt policy params
+    # 2. Discrete ST-Categorical RSSM imagination preserves smooth gradients wrt policy params
     pol = PolicyModel(4, (8, 8), 2, activation="tanh")
     spec = PolicyGraphSpec.from_policy_model(pol)
     crit = StrategyCriticEnsemble(
@@ -2465,7 +2450,7 @@ def test_r24_discrete_stochastic_elite_denoise_and_multi_ep_seed_groups(tmp_path
     vals.sum().backward()
     assert p_var.grad is not None and torch.isfinite(p_var.grad).all() and float(p_var.grad.abs().sum().item()) > 0.0
 
-    # 4. End-to-end smoke test: discrete CartPole-v1 with default stochastic rollouts, episodes_per_policy=3, Top-2 CRN, and critic-denoised elites
+    # 3. End-to-end smoke test: discrete CartPole-v1 with default stochastic rollouts, episodes_per_policy=3, and Top-2 CRN
     run_dir = tmp_path / "r24_cartpole"
     train([
         "--env-id", "CartPole-v1",
@@ -2478,7 +2463,6 @@ def test_r24_discrete_stochastic_elite_denoise_and_multi_ep_seed_groups(tmp_path
         "--unified-pool",
         "--unified-pool-size", "8",
         "--elite-pop-size", "6",
-        "--elite-critic-blend", "0.5",
         "--traj-critic-mode", "rssm",
         "--traj-wm-horizon", "3",
         "--traj-wm-updates", "2",

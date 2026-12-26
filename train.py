@@ -656,7 +656,6 @@ def parse_args(argv=None):
     parser.add_argument("--unified-pool", action="store_true", help="R23 Unified 5-step Policy-Pool mode: Top-K Diverse Elites + single (parent, sigma0, T, head) generator + Off-Policy Population GPI + multi_probe + Paired-LCB CRN (zero ARS / RL actors / legacy clutter)")
     parser.add_argument("--unified-pool-size", type=int, default=28, help="Number of unified (parent, sigma0, T, head) candidates generated per iteration in --unified-pool mode")
     parser.add_argument("--elite-pop-size", type=int, default=12, help="Size of Top-K functionally diverse elite population in --unified-pool mode")
-    parser.add_argument("--elite-critic-blend", type=float, default=0.0, help="Optional weight on critic LCB z-score when ranking/pruning DiverseElitePopulation (default: 0.0, raw empirical)")
     parser.add_argument("--pop-gpi-stitch", action="store_true", help="Add pure off-policy Population GPI stitched candidate every iteration (auto-enabled by --unified-pool)")
 
     # R21: Mid-episode policy switching + telescoping return bootstrap + single-policy GPI distillation
@@ -2070,26 +2069,7 @@ def train(argv=None):
                     if (ref_obs.shape[0] > 0 and world_model is None)
                     else None
                 )
-                use_critic_denoise = (
-                    (not is_warmup)
-                    and float(args.elite_critic_blend) > 0.0
-                    and math.isfinite(ema_oos_r)
-                    and ema_oos_r >= 0.25
-                )
-                elite_pop.add_batch(
-                    candidate_params[:ep_n],
-                    returns_tensor[:ep_n],
-                    signatures=ep_sigs,
-                    prune=not use_critic_denoise,
-                )
-                if use_critic_denoise and len(elite_pop) > 0:
-                    ep_all = torch.stack([m["params"] for m in elite_pop.members], dim=0).to(device)
-                    critic.eval()
-                    with torch.no_grad():
-                        c_mean, c_std = critic.forward_mean_std(ep_all)
-                        c_lcb = (c_mean - float(args.lcb_beta) * c_std).cpu()
-                    critic.train()
-                    elite_pop.rescore_and_prune(c_lcb, blend=float(args.elite_critic_blend))
+                elite_pop.add_batch(candidate_params[:ep_n], returns_tensor[:ep_n], signatures=ep_sigs)
 
             # R21: Mid-episode policy switching (kept strictly separate from un-switched global J(theta)!)
             if use_switch and (not is_warmup) and encoder_cpu is None and traj_buffer is not None and args.switch_episodes > 0:

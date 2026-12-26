@@ -935,7 +935,6 @@ class DiverseElitePopulation:
         flat_params: torch.Tensor,
         returns: torch.Tensor,
         signatures: torch.Tensor | None = None,
-        prune: bool = True,
     ) -> int:
         """Insert a batch of evaluated policies, keeping the best policy per behavioral niche up to max_size."""
         if flat_params.shape[0] == 0:
@@ -971,36 +970,10 @@ class DiverseElitePopulation:
                 self.members.append({"params": p, "ret": r, "sig": sig})
                 added += 1
 
-        if prune:
-            self.members.sort(key=lambda m: float(m["ret"]), reverse=True)
-            if len(self.members) > self.max_size:
-                self.members = self.members[: self.max_size]
+        self.members.sort(key=lambda m: float(m["ret"]), reverse=True)
+        if len(self.members) > self.max_size:
+            self.members = self.members[: self.max_size]
         return added
-
-    @torch.no_grad()
-    def rescore_and_prune(self, critic_scores: torch.Tensor | None = None, blend: float = 0.5) -> None:
-        """Rank and prune members to max_size using a scale-free blend of empirical return and critic LCB.
-
-        Prevents noisy single-episode flukes from evicting genuinely stronger elites at zero rollout cost.
-        """
-        n = len(self.members)
-        if n == 0:
-            return
-        w = float(np.clip(blend, 0.0, 1.0))
-        if critic_scores is not None and critic_scores.numel() == n and n >= 3 and w > 0.0:
-            r_arr = np.array([float(m["ret"]) for m in self.members], dtype=np.float64)
-            c_arr = critic_scores.detach().cpu().float().reshape(-1).numpy().astype(np.float64)
-            r_std = float(r_arr.std())
-            c_std = float(c_arr.std())
-            r_z = (r_arr - float(r_arr.mean())) / (r_std if r_std > 1e-6 else 1.0)
-            c_z = (c_arr - float(c_arr.mean())) / (c_std if c_std > 1e-6 else 1.0)
-            combined = (1.0 - w) * r_z + w * c_z
-            order = np.argsort(-combined).tolist()
-            self.members = [self.members[i] for i in order[: self.max_size]]
-        else:
-            self.members.sort(key=lambda m: float(m["ret"]), reverse=True)
-            if n > self.max_size:
-                self.members = self.members[: self.max_size]
 
     def get_params_tensor(self, incumbent_theta: torch.Tensor | None = None) -> torch.Tensor:
         """Return stacked population parameters [<=K, P] on CPU, placing incumbent_theta first if provided."""
