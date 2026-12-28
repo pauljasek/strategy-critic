@@ -367,16 +367,17 @@ def compute_ref_iql_loss(
     z_next: torch.Tensor,
     *,
     gamma: float = 0.99,
-    iql_tau: float = 0.8,
+    iql_tau: float = 0.7,
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, float]]:
     """Policy-agnostic Scalar PopArt IQL loss on 100% of the replay buffer.
 
-    Returns (loss_ref, y_ref_real_targets, metrics).
+    Bootstraps Q_ref from conservative target V_ref_min to prevent expectile over-optimism
+    on noisy early trajectories. Returns (loss_ref, y_ref_real_targets, metrics).
     """
     s = critic.ret_popart.scale
     with torch.no_grad():
-        _, v_next_mean, _ = target_critic.ref_values(z_next, torch.zeros_like(a_t))
-        y_ref_real = r_t + gamma * c_t * v_next_mean
+        _, _, v_next_min = target_critic.ref_values(z_next, torch.zeros_like(a_t))
+        y_ref_real = r_t + gamma * c_t * v_next_min
         y_ref_norm = y_ref_real / s
 
     q_ref_norm, v_all_norm = critic.ref_values_norm(z_t, a_t)

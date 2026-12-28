@@ -569,11 +569,13 @@ def run_training(args: argparse.Namespace) -> dict:
         torch.nn.utils.clip_grad_norm_(wm.parameters(), 10.0)
         opt_wm.step()
         soft_update_ema(wm, wm_ema, tau=0.99)
+    # Hard-sync wm_ema once after cold-start warmup (no StrategyGraphs exist yet to drift)
+    wm_ema.load_state_dict(wm.state_dict())
 
-    # Brief cold-start warmup of policy-agnostic Q_ref & V_ref so early J_imag V_ref_min is calibrated
+    # Cold-start warmup of policy-agnostic Q_ref & V_ref so early J_imag V_ref_min is calibrated
     critic.train()
     wm_ema.eval()
-    for _ in range(max(10, args.critic_steps)):
+    for _ in range(max(20, args.critic_steps * 2)):
         seq_c = buf.sample_sequences(args.critic_batch_size, 8, device=device, gamma=cfg.gamma)
         with torch.no_grad():
             z_c, _, _, _, _, _, _ = wm_ema.encode_sequence(seq_c.obs, seq_c.act, seq_c.is_first)
@@ -593,12 +595,14 @@ def run_training(args: argparse.Namespace) -> dict:
             l_ref.backward()
             torch.nn.utils.clip_grad_norm_([p for p in critic.parameters() if p.requires_grad], 10.0)
             opt_critic.step()
-            soft_update_ema(critic, target_critic, tau=0.99)
+            soft_update_ema(critic, target_critic, tau=0.97)
+    target_critic.load_state_dict(critic.state_dict())
 
     elites: list[EliteEntry] = []
     awr_queue: list[AWRPair] = []
     recent_crn_eval: list[tuple[StrategyGraph, float]] = []
     unexecuted_pool: list[StrategyGraph] = []
+    oos_window: list[tuple[float, float]] = []
     next_policy_id = 1
     ema_oos_r = 0.0
     history: list[dict] = []
@@ -1155,24 +1159,33 @@ def run_training(args: argparse.Namespace) -> dict:
         elites.sort(key=lambda e: e.mean_return, reverse=True)
         elites = elites[:16]
 
-        oos_r = pearson_corr(port_critic_preds, emp_returns_all)
+        for p_pred, emp_r in zip(port_critic_preds, emp_returns_all):
+            oos_window.append((p_pred, emp_r))
+        if len(oos_window) > 24:
+            oos_window = oos_window[-24:]
+        oos_r = pearson_corr([x for x, _ in oos_window], [y for _, y in oos_window])
         if math.isfinite(oos_r):
             ema_oos_r = oos_r if it == 1 else (0.75 * ema_oos_r + 0.25 * oos_r)
 
         # Dedicated action-noisy exploration slice (substrate expansion)
+        # Mix noisy elites with occasional fresh mixed-motor exploration so action deadzones never trap the buffer
         env_exp = env_factory()
         try:
             for e_i in range(args.explore_episodes):
-                g_exp = elites[e_i % len(elites)].graph if elites else portfolio[0]
-                ep_exp = rollout_graph_episode(
-                    env_exp,
-                    wm_ema,
-                    g_exp,
-                    seed=args.seed * 50000 + it * 100 + e_i,
-                    iteration=it,
-                    device=device,
-                    action_noise_std=args.explore_noise_std,
-                )
+                exp_seed = args.seed * 50000 + it * 100 + e_i
+                if args.explore_episodes >= 2 and e_i == args.explore_episodes - 1:
+                    ep_exp = rollout_random_episode(env_exp, seed=exp_seed, iteration=it, mode="mixed")
+                else:
+                    g_exp = elites[e_i % len(elites)].graph if elites else portfolio[0]
+                    ep_exp = rollout_graph_episode(
+                        env_exp,
+                        wm_ema,
+                        g_exp,
+                        seed=exp_seed,
+                        iteration=it,
+                        device=device,
+                        action_noise_std=args.explore_noise_std,
+                    )
                 buf.add_episode(ep_exp)
 
             # R21 mid-episode switching across top elites
@@ -1319,7 +1332,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--wm-steps", type=int, default=20)
     p.add_argument("--wm-batch-size", type=int, default=32)
     p.add_argument("--wm-seq-len", type=int, default=64)
-    p.add_argument("--critic-steps", type=int, default=20)
+    p.add_argument("--critic-steps", type=int, default=25)
     p.add_argument("--critic-batch-size", type=int, default=32)
     p.add_argument("--arch-steps", type=int, default=10)
     p.add_argument("--n-opt", type=int, default=12)
@@ -1328,7 +1341,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--n-stage1", type=int, default=2)
     p.add_argument("--n-stage2", type=int, default=6)
     p.add_argument("--explore-episodes", type=int, default=2)
-    p.add_argument("--explore-noise-std", type=float, default=0.25)
+    p.add_argument("--explore-noise-std", type=float, default=0.45)
     p.add_argument("--switch-episodes", type=int, default=2)
     p.add_argument("--switch-interval", type=int, default=40)
     p.add_argument("--buffer-episodes", type=int, default=800)
@@ -1338,7 +1351,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # Optimization
     p.add_argument("--wm-lr", type=float, default=1e-3)
-    p.add_argument("--critic-lr", type=float, default=3e-4)
+    p.add_argument("--critic-lr", type=float, default=1e-3)
     p.add_argument("--arch-lr", type=float, default=3e-4)
     p.add_argument("--adam-opt-lr", type=float, default=4e-2)
 

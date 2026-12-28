@@ -641,10 +641,10 @@ def compute_world_motor_loss(
             s_rew = float(wm.rew_popart.scale.item())
         r_pred_norm = wm.rew_out(wm.rew_trunk(z[:, 1:])).squeeze(-1)
         l_rew = F.mse_loss(r_pred_norm[valid_step], rew_targets / s_rew)
-        l_cont = F.binary_cross_entropy_with_logits(
-            wm.cont_head(z[:, 1:]).squeeze(-1)[valid_step],
-            batch.cont[:, :-1][valid_step],
-        )
+        cont_targets = batch.cont[:, :-1][valid_step]
+        cont_logits = wm.cont_head(z[:, 1:]).squeeze(-1)[valid_step]
+        cont_weights = torch.where(cont_targets < 0.5, 5.0, 1.0)
+        l_cont = (F.binary_cross_entropy_with_logits(cont_logits, cont_targets, reduction="none") * cont_weights).mean()
     else:
         s_rew = float(wm.rew_popart.scale.item())
         l_rew = torch.zeros((), device=z.device, dtype=z.dtype)
