@@ -401,17 +401,70 @@ def compute_architect_context_sensitivity(
 
 
 def build_stance_batch(n: int, device: torch.device | str = "cpu") -> torch.Tensor:
-    """Generate diverse stances [beta_opt, alpha_cvar, lambda_pars] spanning safe/balanced/exploratory."""
+    """Generate diverse stances [beta_opt, alpha_cvar, lambda_pars] spanning safe/balanced/exploratory.
+
+    lambda_pars is scaled to [0.0, 0.005] so usage-entropy parsimony gently prunes redundant chains
+    without overpowering 4-step normalized J_imag gradients and collapsing graphs to 1 node.
+    """
     presets = [
-        (0.0, 1.0, 0.02),    # balanced TQC
-        (-0.25, 0.25, 0.02), # risk-averse CVaR_0.25
-        (0.35, 1.0, 0.01),   # optimistic exploration
-        (0.0, 0.5, 0.05),    # parsimonious + lower-half CVaR
-        (0.2, 1.0, 0.03),    # mild exploration + parsimony
-        (-0.15, 0.2, 0.04),  # conservative CVaR_0.2
+        (0.0, 1.0, 0.001),    # balanced TQC
+        (-0.25, 0.25, 0.002), # risk-averse CVaR_0.25
+        (0.30, 1.0, 0.0),     # optimistic exploration (no parsimony drag)
+        (0.0, 0.5, 0.005),    # parsimonious + lower-half CVaR
+        (0.15, 1.0, 0.002),   # mild exploration + light parsimony
+        (-0.15, 0.2, 0.003),  # conservative CVaR_0.2
     ]
     rows = [presets[i % len(presets)] for i in range(n)]
     return torch.tensor(rows, dtype=torch.float32, device=device)
+
+
+@torch.no_grad()
+def evaluate_critic_neutral_scores(
+    wm_ema: WorldMotorSubstrate,
+    critic: PopArtTQCStrategyCritic,
+    buf: StratifiedEpisodeBuffer,
+    candidates: list[StrategyGraph],
+    *,
+    n_init_states: int = 8,
+    device: torch.device | str = "cpu",
+    tau_r: float = 0.2,
+) -> list[float]:
+    """Compute stance-free expected return E_{s_0}[Q_mean(z_0, a_0, p_0, G)] for unbiased OOS_r calibration."""
+    if not candidates or len(buf) == 0:
+        return [0.0] * len(candidates)
+    probe_eps = buf.sample_episodes(n_init_states)
+    z0_list = []
+    for pe in probe_eps:
+        z0_p, _, _, _, _, _, _ = wm_ema.encode_sequence(
+            pe.obs[:1].to(device).unsqueeze(0),
+            pe.act[:1].to(device).unsqueeze(0),
+            pe.is_first[:1].to(device).unsqueeze(0),
+        )
+        z0_list.append(z0_p[0, 0])
+    z0_cat = torch.stack(z0_list, dim=0)  # [N_s, d_z]
+    n_s = z0_cat.shape[0]
+
+    scores: list[float] = []
+    for g in candidates:
+        g_d = g.to(device).canonicalize()
+        H_n, g_G = critic.encode_graph_nodes(g_d)
+        raw_n, g_raw_m = critic._raw_node_features(g_d)
+        g_rep = g_d.expand_batch(n_s)
+        p0 = torch.zeros(n_s, g_d.m_max, device=device)
+        u0, p_init = g_rep.route_step(z0_cat, p0, tau_r=tau_r)
+        a0, _ = wm_ema.execute_dist(z0_cat, u0)
+        _, _, q_m, _ = critic.forward_quantiles_from_encoded(
+            z0_cat,
+            a0,
+            p_init,
+            g_rep,
+            H_n.expand(n_s, -1, -1),
+            g_G.expand(n_s, -1),
+            raw_nodes=raw_n.expand(n_s, -1, -1),
+            g_raw_mean=g_raw_m.expand(n_s, -1),
+        )
+        scores.append(float(q_m.mean().item()))
+    return scores
 
 
 def run_training(args: argparse.Namespace) -> dict:
@@ -517,6 +570,31 @@ def run_training(args: argparse.Namespace) -> dict:
         opt_wm.step()
         soft_update_ema(wm, wm_ema, tau=0.99)
 
+    # Brief cold-start warmup of policy-agnostic Q_ref & V_ref so early J_imag V_ref_min is calibrated
+    critic.train()
+    wm_ema.eval()
+    for _ in range(max(10, args.critic_steps)):
+        seq_c = buf.sample_sequences(args.critic_batch_size, 8, device=device, gamma=cfg.gamma)
+        with torch.no_grad():
+            z_c, _, _, _, _, _, _ = wm_ema.encode_sequence(seq_c.obs, seq_c.act, seq_c.is_first)
+        valid_c = (1.0 - seq_c.is_first[:, 1:]) > 0.5
+        if valid_c.any():
+            l_ref, _, _ = compute_ref_iql_loss(
+                critic,
+                target_critic,
+                z_c[:, :-1][valid_c],
+                seq_c.act[:, :-1][valid_c],
+                seq_c.rew[:, :-1][valid_c],
+                seq_c.cont[:, :-1][valid_c],
+                z_c[:, 1:][valid_c],
+                gamma=cfg.gamma,
+            )
+            opt_critic.zero_grad()
+            l_ref.backward()
+            torch.nn.utils.clip_grad_norm_([p for p in critic.parameters() if p.requires_grad], 10.0)
+            opt_critic.step()
+            soft_update_ema(critic, target_critic, tau=0.99)
+
     elites: list[EliteEntry] = []
     awr_queue: list[AWRPair] = []
     recent_crn_eval: list[tuple[StrategyGraph, float]] = []
@@ -528,7 +606,8 @@ def run_training(args: argparse.Namespace) -> dict:
     print(
         f"[init] env={cfg.env_name} mode={args.mode} blame={args.blame_mode} "
         f"n_quant={args.n_quant} segs={seg_lengths} beh={args.use_beh_supervision} "
-        f"s_rew={s_rew_0:.3f} s_ret={s_ret_0:.3f} cold_eps={len(buf)}"
+        f"s_rew={s_rew_0:.3f} s_ret={s_ret_0:.3f} cold_eps={len(buf)}",
+        flush=True,
     )
 
     # ------------------------------------------------------------------
@@ -999,10 +1078,22 @@ def run_training(args: argparse.Namespace) -> dict:
         unexecuted_pool = [cand_list[i] for i in range(len(cand_list)) if i not in set(sel_indices)][:16]
 
         portfolio = [cand_list[i] for i in sel_indices]
-        port_pred_scores = [pred_scores[i] for i in sel_indices]
         port_parents = [parent_map[i] for i in sel_indices]
-        policy_ids = [next_policy_id + i for i in range(len(portfolio))]
-        next_policy_id += len(portfolio)
+        # Preserve incumbent policy_id when elites[0] is re-evaluated to update its empirical return cleanly
+        incumbent_id = elites[0].policy_id if elites else -1
+        policy_ids = []
+        for idx_sel in sel_indices:
+            if elites and idx_sel == 0:
+                policy_ids.append(incumbent_id)
+            else:
+                policy_ids.append(next_policy_id)
+                next_policy_id += 1
+
+        # Evaluate stance-free critic Q_mean BEFORE rollouts for unbiased OOS_r calibration
+        critic.eval()
+        port_critic_preds = evaluate_critic_neutral_scores(
+            wm_ema, critic, buf, portfolio, n_init_states=8, device=device
+        )
 
         # Adaptive 2-stage CRN racing (deterministic a_mu)
         crn_results = crn_panel.evaluate_portfolio(
@@ -1017,6 +1108,7 @@ def run_training(args: argparse.Namespace) -> dict:
         # Ingest all CRN episodes + update OOS critic correlation, elites, and AWR pairs
         emp_returns_all: list[float] = []
         recent_crn_eval = []
+        elite_by_id = {e.policy_id: e for e in elites}
         for idx_p, res in enumerate(crn_results):
             buf.add_episodes(res.episodes)
             emp_returns_all.append(res.mean_return)
@@ -1024,7 +1116,7 @@ def run_training(args: argparse.Namespace) -> dict:
 
             # Record real CRN promotions for AWR supervision
             par = port_parents[idx_p]
-            if par is not None and par.episodes and res.advanced_to_stage2:
+            if par is not None and par.episodes and res.advanced_to_stage2 and res.policy_id != par.policy_id:
                 adv = res.mean_return - par.mean_return
                 if adv > 0.0:
                     best_ep = max(res.episodes, key=lambda e: e.ep_return)
@@ -1041,22 +1133,29 @@ def run_training(args: argparse.Namespace) -> dict:
 
             # Consider Stage 2 evaluated candidates for the anchored elite archive
             if res.advanced_to_stage2:
-                elites.append(
-                    EliteEntry(
-                        policy_id=res.policy_id,
-                        graph=portfolio[idx_p].clone(),
-                        mean_return=res.mean_return,
-                        cvar_02=res.cvar(0.2),
-                        iteration=it,
-                        episodes=list(res.episodes[:4]),
+                if res.policy_id in elite_by_id:
+                    # Smoothly refresh re-evaluated incumbent's empirical return across seed panels
+                    existing = elite_by_id[res.policy_id]
+                    existing.mean_return = 0.5 * existing.mean_return + 0.5 * res.mean_return
+                    existing.cvar_02 = 0.5 * existing.cvar_02 + 0.5 * res.cvar(0.2)
+                    existing.episodes = list(res.episodes[:4])
+                else:
+                    elites.append(
+                        EliteEntry(
+                            policy_id=res.policy_id,
+                            graph=portfolio[idx_p].clone(),
+                            mean_return=res.mean_return,
+                            cvar_02=res.cvar(0.2),
+                            iteration=it,
+                            episodes=list(res.episodes[:4]),
+                        )
                     )
-                )
 
         # Retain top ~16 anchored elites sorted by CRN mean return
         elites.sort(key=lambda e: e.mean_return, reverse=True)
         elites = elites[:16]
 
-        oos_r = pearson_corr(port_pred_scores, emp_returns_all)
+        oos_r = pearson_corr(port_critic_preds, emp_returns_all)
         if math.isfinite(oos_r):
             ema_oos_r = oos_r if it == 1 else (0.75 * ema_oos_r + 0.25 * oos_r)
 
@@ -1155,7 +1254,8 @@ def run_training(args: argparse.Namespace) -> dict:
             f"it={it:3d} crn={row['iter_best_crn']:7.1f} cvar={row['iter_best_cvar02']:7.1f} "
             f"elite={row['elite_best_crn']:7.1f} oos_r={ema_oos_r:+.2f} aQ={alpha_q_blend:.2f} "
             f"div={portfolio_div:.3f} nll_g={row['nll_gain']:+.2f} ctx={ctx_sens:.3f} "
-            f"nodes={row['eff_nodes']:.1f} s/sw={row['steps_per_sw']:.1f} dt={row['elapsed_s']:.1f}s"
+            f"nodes={row['eff_nodes']:.1f} s/sw={row['steps_per_sw']:.1f} dt={row['elapsed_s']:.1f}s",
+            flush=True,
         )
 
     summary = {
