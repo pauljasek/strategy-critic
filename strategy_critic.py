@@ -158,7 +158,7 @@ def compute_critic_loss(
     a_next: torch.Tensor,
     *,
     gamma: float = 0.99,
-    act_noise_std: float = 0.05,
+    act_noise_std: float = 0.10,
     bootstrap_p: float = 0.8,
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, float]]:
     """Compute PopArt-TQC TD loss on Q_psi(z, a) + scalar MSE loss on V_zeta(z).
@@ -283,16 +283,21 @@ def optimize_graphs_adam(
     p_starts: torch.Tensor,
     *,
     n_steps: int = 12,
-    lr: float = 3e-2,
+    lr: float = 1e-2,
     gamma: float = 0.99,
     horizon: int = 4,
-    s_particles: int = 4,
-    alpha_cvar: float = 1.0,
+    s_particles: int = 1,
+    alpha_cvar: float = 0.85,
     lambda_pars: float = 0.005,
     tau_r: float = 0.2,
     use_linear_feedback: bool = True,
+    start_sampler=None,
 ) -> tuple[StrategyGraph, torch.Tensor]:
-    """Optimize a batch of StrategyGraph candidates on J_imag(G^(0..H)) with canonicalized Adam."""
+    """Optimize a batch of StrategyGraph candidates on J_imag(G^(0..H)) with canonicalized Adam.
+
+    When `start_sampler` is provided, resamples fresh `(e_s, h_s, z_s, p_s)` on every step to prevent
+    overfitting to a small fixed set of start states.
+    """
     if n_steps <= 0:
         with torch.no_grad():
             sc, _ = compute_imagination_objective(
@@ -326,16 +331,20 @@ def optimize_graphs_adam(
             params = [K, U, E, b]
         opt = torch.optim.Adam(params, lr=lr)
         last_scores = torch.zeros(seed_graphs.batch_size, device=seed_graphs.device)
-        for _ in range(n_steps):
+        for step_idx in range(n_steps):
             opt.zero_grad()
             cur = StrategyGraph(K=K, U=U, E=E, b=b, W=W)
+            if start_sampler is not None and step_idx > 0:
+                e_s, h_s, z_s, p_s = start_sampler(cur.detach())
+            else:
+                e_s, h_s, z_s, p_s = e_starts, h_starts, z_starts, p_starts
             scores, _ = compute_imagination_objective(
-                wm, critic, cur, e_starts, h_starts, z_starts, p_starts,
+                wm, critic, cur, e_s, h_s, z_s, p_s,
                 gamma=gamma, horizon=horizon, s_particles=s_particles,
                 alpha_cvar=alpha_cvar, lambda_pars=lambda_pars, tau_r=tau_r,
             )
             (-scores.sum()).backward()
-            torch.nn.utils.clip_grad_norm_(params, 10.0)
+            torch.nn.utils.clip_grad_norm_(params, 5.0)
             opt.step()
             with torch.no_grad():
                 c = StrategyGraph(K=K.data, U=U.data, E=E.data, b=b.data, W=W.data).canonicalize()
@@ -357,3 +366,121 @@ def optimize_graphs_adam(
             wm.train()
         if cr_was_train:
             critic.train()
+
+
+class LiveGraphActor:
+    """Persistent single-graph Adam actor for smooth cumulative improvement alongside UCB/LCB elitism."""
+
+    def __init__(
+        self,
+        init_graph: StrategyGraph,
+        *,
+        lr: float = 5e-3,
+        use_linear_feedback: bool = True,
+    ):
+        assert init_graph.batch_size == 1
+        assert init_graph.W is not None
+        self.lr = float(lr)
+        self.use_linear_feedback = bool(use_linear_feedback)
+        self.K = nn.Parameter(init_graph.K.detach().clone())
+        self.U = nn.Parameter(init_graph.U.detach().clone())
+        self.E = nn.Parameter(init_graph.E.detach().clone())
+        self.b = nn.Parameter(init_graph.b.detach().clone())
+        if self.use_linear_feedback:
+            self.W: torch.Tensor = nn.Parameter(init_graph.W.detach().clone())
+            self._params = [self.K, self.U, self.E, self.b, self.W]
+        else:
+            self.W = torch.zeros_like(init_graph.W.detach())
+            self._params = [self.K, self.U, self.E, self.b]
+        self.opt = torch.optim.Adam(self._params, lr=self.lr)
+
+    def graph(self) -> StrategyGraph:
+        return StrategyGraph(
+            K=self.K.detach(), U=self.U.detach(), E=self.E.detach(), b=self.b.detach(), W=self.W.detach()
+        ).canonicalize()
+
+    @torch.no_grad()
+    def sync_from(self, g: StrategyGraph) -> None:
+        assert g.batch_size == 1 and g.W is not None
+        gc = g.detach().to(self.K.device).canonicalize()
+        self.K.data.copy_(gc.K)
+        self.U.data.copy_(gc.U)
+        self.E.data.copy_(gc.E)
+        self.b.data.copy_(gc.b)
+        if self.use_linear_feedback:
+            self.W.data.copy_(gc.W)
+        else:
+            self.W.zero_()
+        self.opt = torch.optim.Adam(self._params, lr=self.lr)
+
+    def update(
+        self,
+        wm: WorldModel,
+        critic: PopArtTQCCritic,
+        start_sampler,
+        *,
+        n_steps: int = 24,
+        gamma: float = 0.99,
+        horizon: int = 4,
+        s_particles: int = 1,
+        alpha_cvar: float = 0.85,
+        lambda_pars: float = 0.005,
+        tau_r: float = 0.2,
+    ) -> float:
+        wm_req = [p.requires_grad for p in wm.parameters()]
+        cr_req = [p.requires_grad for p in critic.parameters()]
+        for p in wm.parameters():
+            p.requires_grad_(False)
+        for p in critic.parameters():
+            p.requires_grad_(False)
+        wm_was_train, cr_was_train = wm.training, critic.training
+        wm.eval()
+        critic.eval()
+        last_score = 0.0
+        try:
+            for _ in range(int(n_steps)):
+                cur = StrategyGraph(K=self.K, U=self.U, E=self.E, b=self.b, W=self.W)
+                e_s, h_s, z_s, p_s = start_sampler(cur.detach())
+                self.opt.zero_grad()
+                scores, _ = compute_imagination_objective(
+                    wm, critic, cur, e_s, h_s, z_s, p_s,
+                    gamma=gamma, horizon=horizon, s_particles=s_particles,
+                    alpha_cvar=alpha_cvar, lambda_pars=lambda_pars, tau_r=tau_r,
+                )
+                (-scores.mean()).backward()
+                torch.nn.utils.clip_grad_norm_(self._params, 5.0)
+                self.opt.step()
+                with torch.no_grad():
+                    c = StrategyGraph(
+                        K=self.K.data, U=self.U.data, E=self.E.data, b=self.b.data, W=self.W.data
+                    ).canonicalize()
+                    self.K.data.copy_(c.K)
+                    self.U.data.copy_(c.U)
+                    self.E.data.copy_(c.E)
+                    self.b.data.copy_(c.b)
+                    if self.use_linear_feedback:
+                        self.W.data.copy_(c.W)
+                last_score = float(scores[0].item())
+        finally:
+            for p, r in zip(wm.parameters(), wm_req):
+                p.requires_grad_(r)
+            for p, r in zip(critic.parameters(), cr_req):
+                p.requires_grad_(r)
+            if wm_was_train:
+                wm.train()
+            if cr_was_train:
+                critic.train()
+        return last_score
+
+    def state_dict(self) -> dict:
+        return {
+            "graph": self.graph().state_dict(),
+            "opt": self.opt.state_dict(),
+            "lr": self.lr,
+            "use_linear_feedback": self.use_linear_feedback,
+        }
+
+    def load_state_dict(self, d: dict) -> None:
+        g = StrategyGraph.from_state_dict(d["graph"], device=self.K.device)
+        self.sync_from(g)
+        self.opt.load_state_dict(d["opt"])

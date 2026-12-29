@@ -238,13 +238,12 @@ class StrategyArchitect(nn.Module):
         dE, lp_E = tanh_normal_sample_and_logprob(mu_E, ls_E, deterministic=deterministic)
         db, lp_b = tanh_normal_sample_and_logprob(mu_b, ls_b, deterministic=deterministic)
 
-        lp_sum = (
-            lp_K.reshape(B, -1).sum(dim=-1)
-            + lp_U.reshape(B, -1).sum(dim=-1)
-            + lp_E.reshape(B, -1).sum(dim=-1)
-            + lp_b.reshape(B, -1).sum(dim=-1)
-        )
-        n_dims = float(dK[0].numel() + dU[0].numel() + dE[0].numel() + db[0].numel())
+        lp_blocks = [
+            lp_K.reshape(B, -1).mean(dim=-1),
+            lp_U.reshape(B, -1).mean(dim=-1),
+            lp_E.reshape(B, -1).mean(dim=-1),
+            lp_b.reshape(B, -1).mean(dim=-1),
+        ]
         ls_terms = [
             ls_K.clamp(-4.0, 1.0).mean(),
             ls_U.clamp(-4.0, 1.0).mean(),
@@ -260,14 +259,13 @@ class StrategyArchitect(nn.Module):
             K_new, U_new, E_new, b_new, W_new, ov_loss = apply_graph_delta_diff(
                 g_parent, dK, dU, dE, db, gates, dW_raw=dW
             )
-            lp_sum = lp_sum + lp_W.reshape(B, -1).sum(dim=-1)
-            n_dims = n_dims + float(dW[0].numel())
+            lp_blocks.append(lp_W.reshape(B, -1).mean(dim=-1))
             ls_terms.append(ls_W.clamp(-4.0, 1.0).mean())
         else:
             K_new, U_new, E_new, b_new, ov_loss = apply_graph_delta_diff(g_parent, dK, dU, dE, db, gates)
             W_new = None
 
-        log_prob = lp_sum / max(1.0, n_dims)
+        log_prob = torch.stack(lp_blocks, dim=0).mean(dim=0)
         ls_cat_mean = sum(ls_terms) / float(len(ls_terms))
 
         return StrategyGraph(K=K_new, U=U_new, E=E_new, b=b_new, W=W_new), log_prob, ov_loss, ls_cat_mean

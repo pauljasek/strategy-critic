@@ -293,7 +293,7 @@ def apply_graph_delta_diff(
     gate: torch.Tensor | tuple[torch.Tensor, ...],
     scales: tuple[float, ...] = (0.5, 2.0, 1.5, 4.0),
     dW_raw: torch.Tensor | None = None,
-    w_scale: float = 1.5,
+    w_scale: float = 0.5,
 ):
     """Differentiable tangent-space + straight-through bounded residual update on StrategyGraph.
 

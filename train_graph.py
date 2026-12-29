@@ -42,6 +42,7 @@ from strategy_architect import (
     generate_architect_candidates,
 )
 from strategy_critic import (
+    LiveGraphActor,
     PopArtTQCCritic,
     compute_critic_loss,
     optimize_graphs_adam,
@@ -343,41 +344,28 @@ def sample_imagination_starts(
     critic: PopArtTQCCritic,
     seed_graphs: StrategyGraph,
     *,
-    m_start: int = 8,
+    m_start: int = 32,
     tau_r: float = 0.2,
     device: torch.device | str = "cpu",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Sample M_start = 4 uniform + 4 high-|A_t| start states per candidate graph (shared pool)."""
+    """Sample M_start uniform start states from StratifiedEpisodeBuffer (shared across batch B)."""
+    del critic  # Kept in signature for compatibility; buffer stratification handles return coverage.
     B = seed_graphs.batch_size
-    pool_size = max(m_start * 4, 32)
-    seq = buf.sample_sequences(pool_size, 8, device=device)
+    seq = buf.sample_sequences(m_start, 6, device=device)
     z_seq, h_seq, e_seq, _ = wm.encode_sequence(seq.obs, seq.act, seq.is_first)
 
     t_idx = 4
-    z_c = z_seq[:, t_idx]
-    a_c = seq.act[:, t_idx]
-    q_m = critic.q_mean(z_c, a_c)
-    _, v_m = critic.v_value(z_c)
-    adv_abs = (q_m - v_m).abs()
-
-    n_unif = m_start // 2
-    n_high = m_start - n_unif
-    top_idx = torch.topk(adv_abs, k=min(n_high, pool_size)).indices
-    rand_idx = torch.randperm(pool_size, device=device)[:n_unif]
-    sel = torch.cat([rand_idx, top_idx], dim=0)[:m_start]
-
-    e_s = e_seq[sel, t_idx].unsqueeze(0).expand(B, -1, -1).contiguous()
-    h_s = h_seq[sel, t_idx].unsqueeze(0).expand(B, -1, -1).contiguous()
-    z_s = z_seq[sel, t_idx].unsqueeze(0).expand(B, -1, -1).contiguous()
+    e_s = e_seq[:, t_idx].unsqueeze(0).expand(B, -1, -1).contiguous()
+    h_s = h_seq[:, t_idx].unsqueeze(0).expand(B, -1, -1).contiguous()
+    z_s = z_seq[:, t_idx].unsqueeze(0).expand(B, -1, -1).contiguous()
 
     # Warm up p_{t-1} for each candidate graph over steps 0..t_idx-1
-    z_warm = z_seq[sel, :t_idx].unsqueeze(0).expand(B, -1, -1, -1).reshape(B * m_start, t_idx, wm.d_z)
-    f_warm = seq.is_first[sel, :t_idx].unsqueeze(0).expand(B, -1, -1).reshape(B * m_start, t_idx)
+    z_warm = z_seq[:, :t_idx].unsqueeze(0).expand(B, -1, -1, -1).reshape(B * m_start, t_idx, wm.d_z)
+    f_warm = seq.is_first[:, :t_idx].unsqueeze(0).expand(B, -1, -1).reshape(B * m_start, t_idx)
     g_rep = seed_graphs.repeat_interleave(m_start)
     _, p_warm = g_rep.route_sequence(z_warm, is_first=f_warm, tau_r=tau_r)
     p_prev = p_warm[:, -1].view(B, m_start, seed_graphs.m_max)
-    # Zero p_prev if the start frame itself is an episode start
-    keep_s = (1.0 - seq.is_first[sel, t_idx]).view(1, m_start, 1)
+    keep_s = (1.0 - seq.is_first[:, t_idx]).view(1, m_start, 1)
     p_s = (p_prev * keep_s).contiguous()
     return e_s, h_s, z_s, p_s
 
@@ -535,6 +523,13 @@ def run_training(args: argparse.Namespace) -> dict:
     opt_critic = torch.optim.Adam([p for p in critic.parameters() if p.requires_grad], lr=args.critic_lr)
     buf = StratifiedEpisodeBuffer(max_episodes=args.buffer_episodes, seed=args.seed)
 
+    live_actor: LiveGraphActor | None = None
+    if not is_arch_only:
+        live_init = StrategyGraph.random_init(
+            1, m_max, wm.d_z, cfg.d_act, n_active=max(2, min(8, m_max)), use_linear_feedback=use_lin_fb, device=device
+        )
+        live_actor = LiveGraphActor(live_init, lr=args.live_lr, use_linear_feedback=use_lin_fb)
+
     elites: list[EliteEntry] = []
     contenders: list[EliteEntry] = []
     awr_queue: list[AWRPair] = []
@@ -582,6 +577,8 @@ def run_training(args: argparse.Namespace) -> dict:
             target_critic.load_state_dict(ckpt["target_critic"])
             if architect is not None and ckpt.get("architect") is not None:
                 architect.load_state_dict(ckpt["architect"])
+            if live_actor is not None and ckpt.get("live_actor") is not None:
+                live_actor.load_state_dict(ckpt["live_actor"])
             opt_wm.load_state_dict(ckpt["opt_wm"])
             opt_critic.load_state_dict(ckpt["opt_critic"])
             if opt_arch is not None and ckpt.get("opt_arch") is not None:
@@ -691,6 +688,7 @@ def run_training(args: argparse.Namespace) -> dict:
                 "critic": critic.state_dict(),
                 "target_critic": target_critic.state_dict(),
                 "architect": architect.state_dict() if architect is not None else None,
+                "live_actor": live_actor.state_dict() if live_actor is not None else None,
                 "opt_wm": opt_wm.state_dict(),
                 "opt_critic": opt_critic.state_dict(),
                 "opt_arch": opt_arch.state_dict() if opt_arch is not None else None,
@@ -749,13 +747,17 @@ def run_training(args: argparse.Namespace) -> dict:
                 torch.nn.utils.clip_grad_norm_(wm.parameters(), 10.0)
                 opt_wm.step()
 
-            # 2. Update PopArt-TQC Q_psi(z, a) + Scalar V_zeta(z) backed up strictly by elites[0]
+            # 2. Update PopArt-TQC Q_psi(z, a) + Scalar V_zeta(z) backed up by live actor / elites[0]
             wm.eval()
             critic.train()
             g_target = (
-                elites[0].graph
-                if elites
-                else StrategyGraph.random_init(1, m_max, wm.d_z, cfg.d_act, n_active=4, use_linear_feedback=use_lin_fb)
+                live_actor.graph()
+                if (live_actor is not None and not is_arch_only)
+                else (
+                    elites[0].graph
+                    if elites
+                    else StrategyGraph.random_init(1, m_max, wm.d_z, cfg.d_act, n_active=4, use_linear_feedback=use_lin_fb)
+                )
             )
             cr_m: dict[str, float] = {}
             for _ in range(args.critic_steps):
@@ -769,7 +771,7 @@ def run_training(args: argparse.Namespace) -> dict:
                 lc.backward()
                 torch.nn.utils.clip_grad_norm_([p for p in critic.parameters() if p.requires_grad], 10.0)
                 opt_critic.step()
-                soft_update_target(critic, target_critic, tau=0.99)
+                soft_update_target(critic, target_critic, tau=args.critic_tau)
                 critic.ret_popart.update(
                     y_real, critic.all_popart_layers(target_critic), sync_peers=[target_critic.ret_popart]
                 )
@@ -787,6 +789,14 @@ def run_training(args: argparse.Namespace) -> dict:
                     m_out[idx_t, :L_t] = mt[0]
                 return f_out, m_out
 
+            def _sample_starts(g_batch: StrategyGraph):
+                return sample_imagination_starts(buf, wm, critic, g_batch, m_start=args.m_start, device=device)
+
+            def _sample_explore_noise() -> float:
+                if args.explore_noise > 0.0:
+                    return float(args.explore_noise)
+                return float(10.0 ** random.uniform(args.explore_log_min, args.explore_log_max))
+
             # 3. Update A_phi (either J_imag hyper-actor in architect_only, or pure AWR in architect_polish)
             awr_loss_val = 0.0
             arch_j_m: dict[str, float] = {}
@@ -802,8 +812,12 @@ def run_training(args: argparse.Namespace) -> dict:
                     p_is_elite: list[bool] = []
                     p_eps: list[EpisodeRecord | None] = []
                     for bi in range(b_p):
-                        use_el = bool(elites) and (bi == 0 or random.random() < 0.72)
-                        if use_el:
+                        if bi > 0 and contenders and random.random() < 0.35:
+                            el = contenders[0]
+                            p_graphs.append(el.graph.to(device))
+                            p_is_elite.append(True)
+                            p_eps.append(random.choice(el.episodes) if el.episodes else None)
+                        elif bool(elites) and (bi == 0 or random.random() < 0.72):
                             el = random.choice(elites)
                             p_graphs.append(el.graph.to(device))
                             p_is_elite.append(True)
@@ -824,10 +838,8 @@ def run_training(args: argparse.Namespace) -> dict:
                         if len(elites) >= 2
                         else None
                     )
-                    # Fresh resampled M_start start states & prior particles on every A_phi gradient step
-                    e_s_a, h_s_a, z_s_a, p_s_a = sample_imagination_starts(
-                        buf, wm, critic, g_par_b, m_start=args.m_start, device=device
-                    )
+                    # Fresh resampled M_start start states on every A_phi gradient step
+                    e_s_a, h_s_a, z_s_a, p_s_a = _sample_starts(g_par_b)
                     flist, mlist = [], []
                     for bi in range(b_p):
                         if p_is_elite[bi] and p_eps[bi] is not None:
@@ -909,6 +921,7 @@ def run_training(args: argparse.Namespace) -> dict:
             cand_scores: list[float] = []
             cand_sources: list[str] = []
             cand_parents: list[EliteEntry | None] = []
+            live_cand_idx: int | None = None
 
             if is_arch_only and architect is not None:
                 # Zero post-generation Adam! Pure forward-only 1..R round stochastic drafts
@@ -918,7 +931,19 @@ def run_training(args: argparse.Namespace) -> dict:
                 gen_p_elites: list[EliteEntry | None] = []
                 gen_p_eps: list[EpisodeRecord | None] = []
                 for pi in range(n_gen_p):
-                    if elites and pi < max(1, n_gen_p - 1):
+                    if pi == 0 and elites:
+                        el = elites[0]
+                        gen_p_graphs.append(el.graph.to(device))
+                        gen_p_sources.append("arch_elite")
+                        gen_p_elites.append(el)
+                        gen_p_eps.append(random.choice(el.episodes) if el.episodes else None)
+                    elif pi == 1 and contenders and (n_gen_p >= 3 or (it % 2 == 0)):
+                        ct = contenders[0]
+                        gen_p_graphs.append(ct.graph.to(device))
+                        gen_p_sources.append("arch_elite")
+                        gen_p_elites.append(ct)
+                        gen_p_eps.append(random.choice(ct.episodes) if ct.episodes else None)
+                    elif elites and pi < max(1, n_gen_p - 1):
                         el = elites[pi % len(elites)]
                         gen_p_graphs.append(el.graph.to(device))
                         gen_p_sources.append("arch_elite")
@@ -941,9 +966,7 @@ def run_training(args: argparse.Namespace) -> dict:
                     if len(elites) >= 2
                     else None
                 )
-                e_g, h_g, z_g, p_g = sample_imagination_starts(
-                    buf, wm, critic, g_gen_b, m_start=args.m_start, device=device
-                )
+                e_g, h_g, z_g, p_g = _sample_starts(g_gen_b)
                 flist_g, mlist_g = [], []
                 for pi in range(n_gen_p):
                     if gen_p_eps[pi] is not None:
@@ -979,38 +1002,51 @@ def run_training(args: argparse.Namespace) -> dict:
                 n_arch = n_pool - n_adam
                 n_act_grid = np.linspace(2, m_max, num=max(2, n_pool)).round().astype(int).tolist()
 
-                adam_seeds: list[StrategyGraph] = []
-                adam_parents: list[EliteEntry | None] = []
-                for idx_a in range(n_adam):
-                    if elites and idx_a < min(len(elites), max(1, n_adam // 2)):
-                        el = elites[idx_a % len(elites)]
-                        adam_seeds.append(el.graph.to(device))
-                        adam_parents.append(el)
-                    else:
-                        na = int(n_act_grid[idx_a % len(n_act_grid)])
-                        adam_seeds.append(
-                            StrategyGraph.random_init(
-                                1, m_max, wm.d_z, cfg.d_act, n_active=na, use_linear_feedback=use_lin_fb, device=device
+                # Slot 0: persistent LiveGraphActor updated smoothly on fresh minibatches
+                if live_actor is not None and n_adam > 0:
+                    live_sc = live_actor.update(
+                        wm, critic, _sample_starts,
+                        n_steps=args.n_opt, gamma=cfg.gamma, horizon=args.imag_horizon,
+                        s_particles=args.s_particles, alpha_cvar=args.alpha_cvar, lambda_pars=args.lambda_pars,
+                    )
+                    live_cand_idx = 0
+                    cand_graphs.append(live_actor.graph().to("cpu"))
+                    cand_scores.append(live_sc)
+                    cand_sources.append("adam")
+                    cand_parents.append(elites[0] if elites else None)
+
+                n_batch_adam = max(0, n_adam - (1 if live_cand_idx is not None else 0))
+                if n_batch_adam > 0:
+                    adam_seeds: list[StrategyGraph] = []
+                    adam_parents: list[EliteEntry | None] = []
+                    for idx_a in range(n_batch_adam):
+                        if elites and idx_a < min(len(elites), max(1, (n_batch_adam + 1) // 2)):
+                            el = elites[idx_a % len(elites)]
+                            adam_seeds.append(el.graph.to(device))
+                            adam_parents.append(el)
+                        else:
+                            na = int(n_act_grid[idx_a % len(n_act_grid)])
+                            adam_seeds.append(
+                                StrategyGraph.random_init(
+                                    1, m_max, wm.d_z, cfg.d_act, n_active=na, use_linear_feedback=use_lin_fb, device=device
+                                )
                             )
-                        )
-                        adam_parents.append(None)
+                            adam_parents.append(None)
 
-                adam_seed_batch = StrategyGraph.cat(adam_seeds)
-                e_s, h_s, z_s, p_s = sample_imagination_starts(
-                    buf, wm, critic, adam_seed_batch, m_start=args.m_start, device=device
-                )
-                adam_out, adam_scores = optimize_graphs_adam(
-                    wm, critic, adam_seed_batch, e_s, h_s, z_s, p_s,
-                    n_steps=args.n_opt, lr=args.adam_opt_lr, gamma=cfg.gamma,
-                    horizon=args.imag_horizon, s_particles=args.s_particles,
-                    alpha_cvar=args.alpha_cvar, lambda_pars=args.lambda_pars,
-                    use_linear_feedback=use_lin_fb,
-                )
+                    adam_seed_batch = StrategyGraph.cat(adam_seeds)
+                    e_s, h_s, z_s, p_s = _sample_starts(adam_seed_batch)
+                    adam_out, adam_scores = optimize_graphs_adam(
+                        wm, critic, adam_seed_batch, e_s, h_s, z_s, p_s,
+                        n_steps=args.n_opt, lr=args.adam_opt_lr, gamma=cfg.gamma,
+                        horizon=args.imag_horizon, s_particles=args.s_particles,
+                        alpha_cvar=args.alpha_cvar, lambda_pars=args.lambda_pars,
+                        use_linear_feedback=use_lin_fb, start_sampler=_sample_starts,
+                    )
 
-                cand_graphs = [adam_out.slice_single(i).to("cpu") for i in range(n_adam)]
-                cand_scores = [float(adam_scores[i].item()) for i in range(n_adam)]
-                cand_sources = ["adam"] * n_adam
-                cand_parents = list(adam_parents)
+                    cand_graphs.extend([adam_out.slice_single(i).to("cpu") for i in range(n_batch_adam)])
+                    cand_scores.extend([float(adam_scores[i].item()) for i in range(n_batch_adam)])
+                    cand_sources.extend(["adam"] * n_batch_adam)
+                    cand_parents.extend(adam_parents)
 
                 if is_arch_polish and architect is not None and n_arch > 0:
                     architect.eval()
@@ -1044,9 +1080,7 @@ def run_training(args: argparse.Namespace) -> dict:
 
                     n_raw = n_arch // 2
                     n_pol = n_arch - n_raw
-                    e_a, h_a, z_a, p_a = sample_imagination_starts(
-                        buf, wm, critic, arch_drafts, m_start=args.m_start, device=device
-                    )
+                    e_a, h_a, z_a, p_a = _sample_starts(arch_drafts)
                     if n_raw > 0:
                         raw_sub = StrategyGraph.cat([arch_drafts.slice_single(i) for i in range(n_raw)])
                         raw_out, raw_sc = optimize_graphs_adam(
@@ -1067,7 +1101,7 @@ def run_training(args: argparse.Namespace) -> dict:
                             n_steps=args.n_opt, lr=args.adam_opt_lr, gamma=cfg.gamma,
                             horizon=args.imag_horizon, s_particles=args.s_particles,
                             alpha_cvar=args.alpha_cvar, lambda_pars=args.lambda_pars,
-                            use_linear_feedback=use_lin_fb,
+                            use_linear_feedback=use_lin_fb, start_sampler=_sample_starts,
                         )
                         for i in range(n_pol):
                             cand_graphs.append(pol_out.slice_single(i).to("cpu"))
@@ -1097,7 +1131,11 @@ def run_training(args: argparse.Namespace) -> dict:
             k_screen = args.screen_eps if elites else (args.screen_eps + 1)
             k_screen = min(k_screen, len(cand_graphs))
             sel_idx = select_diverse_top_k(wm, buf, cand_graphs, cand_scores, k=k_screen, device=device)
+            if live_cand_idx is not None and live_cand_idx not in sel_idx and k_screen > 0:
+                sel_idx = [live_cand_idx] + sel_idx[: k_screen - 1]
             screen_results: list[tuple[int, EpisodeRecord, float, int]] = []
+            live_screen_ret: float | None = None
+            live_screen_pid: int | None = None
             for ci in sel_idx:
                 pid = next_policy_id
                 next_policy_id += 1
@@ -1107,6 +1145,9 @@ def run_training(args: argparse.Namespace) -> dict:
                 buf.add_episode(ep)
                 total_env_steps += ep.ep_len
                 screen_results.append((ci, ep, eff, pid))
+                if ci == live_cand_idx:
+                    live_screen_ret = float(ep.ep_return)
+                    live_screen_pid = pid
                 contenders.append(
                     EliteEntry(
                         policy_id=pid,
@@ -1133,6 +1174,8 @@ def run_training(args: argparse.Namespace) -> dict:
                 )
                 if init_prom is not None:
                     iter_winner_src = init_prom.source
+                    if live_actor is not None and init_prom.policy_id != live_screen_pid:
+                        live_actor.sync_from(init_prom.graph)
 
             # 5c. Adaptive UCB Confirmation (2 unseeded eps on highest-mean plausible challenger)
             confirm_eps_used = 0
@@ -1151,10 +1194,14 @@ def run_training(args: argparse.Namespace) -> dict:
                     confirm_eps_used += 1
             else:
                 for k_e in range(args.confirm_eps):
-                    g_e = elites[k_e % len(elites)].graph
+                    g_e = (
+                        live_actor.graph()
+                        if (live_actor is not None and k_e == 0)
+                        else elites[k_e % len(elites)].graph
+                    )
                     ep_x, _ = rollout_graph(
                         env_train, wm, g_e, seed=None,
-                        iteration=it, action_noise_std=args.explore_noise, device=device,
+                        iteration=it, action_noise_std=_sample_explore_noise(), device=device,
                     )
                     buf.add_episode(ep_x)
                     total_env_steps += ep_x.ep_len
@@ -1183,19 +1230,29 @@ def run_training(args: argparse.Namespace) -> dict:
                         if len(awr_queue) > 64:
                             awr_queue.pop(0)
 
+            # Keep LiveGraphActor anchored: resync to elites[0] if another candidate won or if live drifted far below LCB
+            if live_actor is not None and elites:
+                _, _, cur_inc_lcb, _ = policy_ucb_lcb(elites[0].returns, sigma_buf, n0=r_n0, z=r_z)
+                other_promoted = (promoted is not None) and (promoted.policy_id != live_screen_pid)
+                live_crashed = (live_screen_ret is not None) and (live_screen_ret < cur_inc_lcb - sigma_buf)
+                if other_promoted or live_crashed:
+                    live_actor.sync_from(elites[0].graph)
+
             winner_counts[iter_winner_src] = winner_counts.get(iter_winner_src, 0) + 1
 
-            # 5e. Noisy Exploration (2 unseeded eps around incumbent/random graphs)
+            # 5e. Multi-Scale Local Exploration (2 unseeded eps around live/incumbent policy)
             for k_ex in range(args.explore_eps):
-                if elites and k_ex == 0:
-                    g_ex = elites[0].graph
+                if live_actor is not None and k_ex == 0:
+                    g_ex = live_actor.graph()
+                elif elites:
+                    g_ex = elites[k_ex % len(elites)].graph
                 else:
                     g_ex = StrategyGraph.random_init(
                         1, m_max, wm.d_z, cfg.d_act, n_active=random.randint(2, m_max), use_linear_feedback=use_lin_fb
                     )
                 ep_ex, _ = rollout_graph(
                     env_train, wm, g_ex, seed=None,
-                    iteration=it, action_noise_std=args.explore_noise, device=device,
+                    iteration=it, action_noise_std=_sample_explore_noise(), device=device,
                 )
                 buf.add_episode(ep_ex)
                 total_env_steps += ep_ex.ep_len
@@ -1316,31 +1373,34 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--wm-steps", type=int, default=15)
     p.add_argument("--wm-batch-size", type=int, default=16)
     p.add_argument("--wm-seq-len", type=int, default=48)
-    p.add_argument("--critic-steps", type=int, default=25)
+    p.add_argument("--critic-steps", type=int, default=60)
     p.add_argument("--critic-batch-size", type=int, default=64)
+    p.add_argument("--critic-tau", type=float, default=0.98)
     p.add_argument("--arch-steps", type=int, default=8)
-    p.add_argument("--arch-j-steps", type=int, default=6)
+    p.add_argument("--arch-j-steps", type=int, default=12)
     p.add_argument("--arch-b-parent", type=int, default=2)
-    p.add_argument("--arch-n-draft", type=int, default=4)
+    p.add_argument("--arch-n-draft", type=int, default=3)
     p.add_argument("--arch-rounds", type=int, default=2)
-    p.add_argument("--arch-j-lr", type=float, default=1e-4)
+    p.add_argument("--arch-j-lr", type=float, default=3e-4)
     p.add_argument("--alpha-ent", type=float, default=1e-3)
     p.add_argument("--lambda-div", type=float, default=0.02)
     p.add_argument("--lambda-ov", type=float, default=1e-3)
     p.add_argument("--beta-unc", type=float, default=0.0)
     p.add_argument("--arch-awr-weight", type=float, default=0.0)
-    p.add_argument("--pool-size", type=int, default=12)
-    p.add_argument("--n-opt", type=int, default=12)
-    p.add_argument("--m-start", type=int, default=8)
+    p.add_argument("--pool-size", type=int, default=6)
+    p.add_argument("--n-opt", type=int, default=24)
+    p.add_argument("--m-start", type=int, default=32)
     p.add_argument("--imag-horizon", type=int, default=4)
-    p.add_argument("--s-particles", type=int, default=4)
-    p.add_argument("--alpha-cvar", type=float, default=1.0)
+    p.add_argument("--s-particles", type=int, default=1)
+    p.add_argument("--alpha-cvar", type=float, default=0.85)
     p.add_argument("--lambda-pars", type=float, default=0.005)
 
     p.add_argument("--screen-eps", type=int, default=3)
     p.add_argument("--confirm-eps", type=int, default=2)
     p.add_argument("--explore-eps", type=int, default=2)
-    p.add_argument("--explore-noise", type=float, default=0.15)
+    p.add_argument("--explore-noise", type=float, default=0.0, help="Fixed explore std (>0) or 0.0 for log-uniform")
+    p.add_argument("--explore-log-min", type=float, default=-1.2)
+    p.add_argument("--explore-log-max", type=float, default=-0.2)
     p.add_argument("--eval-window", type=int, default=16)
     p.add_argument("--n-min-crown", type=int, default=4)
     p.add_argument("--max-contenders", type=int, default=6)
@@ -1355,7 +1415,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--wm-lr", type=float, default=1e-3)
     p.add_argument("--critic-lr", type=float, default=1e-3)
     p.add_argument("--arch-lr", type=float, default=3e-4)
-    p.add_argument("--adam-opt-lr", type=float, default=3e-2)
+    p.add_argument("--adam-opt-lr", type=float, default=1e-2)
+    p.add_argument("--live-lr", type=float, default=5e-3)
 
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")

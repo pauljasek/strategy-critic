@@ -720,6 +720,62 @@ def test_v2_wm_tail_sampling_obs_floor_and_balanced_cont():
     assert torch.isfinite(loss) and m["l_cont"] > 0.0
 
 
+def test_v2_fresh_start_sampler_and_live_graph_actor():
+    from strategy_critic import LiveGraphActor
+
+    torch.manual_seed(31)
+    wm = WorldModel(d_obs=8, d_act=2, d_m=8, d_h=32, n_w=8, k_w=8)
+    critic = PopArtTQCCritic(d_z=16, d_a=2, d_hid=32, n_ens=3, n_quant=8, drop_top_k=1)
+    g0 = StrategyGraph.random_init(2, 6, d_z=16, d_a=2, n_active=4)
+
+    calls = {"n": 0}
+
+    def _sampler(g_cur: StrategyGraph):
+        calls["n"] += 1
+        B = g_cur.batch_size
+        return (
+            torch.randn(B, 8, 8),
+            torch.randn(B, 8, 32),
+            torch.randn(B, 8, 16),
+            torch.full((B, 8, 6), 1.0 / 6.0),
+        )
+
+    e0, h0, z0, p0 = _sampler(g0)
+    calls["n"] = 0
+    g1, sc1 = optimize_graphs_adam(
+        wm, critic, g0, e0, h0, z0, p0, n_steps=5, lr=1e-2, horizon=2, s_particles=1,
+        alpha_cvar=0.85, start_sampler=_sampler,
+    )
+    assert calls["n"] == 4, f"Expected 4 fresh resamples for steps 1..4, got {calls['n']}"
+    assert torch.isfinite(sc1).all() and float(g1.K.norm(dim=-1).sub(1.0).abs().max().item()) < 1e-5
+
+    # LiveGraphActor continuous update, sync_from, and state_dict round-trip
+    g_single = StrategyGraph.random_init(1, 6, d_z=16, d_a=2, n_active=4)
+    live = LiveGraphActor(g_single, lr=5e-3, use_linear_feedback=True)
+    calls["n"] = 0
+    sc = live.update(wm, critic, _sampler, n_steps=4, horizon=2, s_particles=1, alpha_cvar=0.85)
+    assert calls["n"] == 4 and abs(sc) < 1e6
+    sd = live.state_dict()
+    live2 = LiveGraphActor(g_single, lr=5e-3, use_linear_feedback=True)
+    live2.load_state_dict(sd)
+    assert torch.allclose(live.graph().U, live2.graph().U)
+    assert torch.allclose(live.graph().W, live2.graph().W)
+    live2.sync_from(g_single)
+    assert torch.allclose(live2.graph().U, g_single.canonicalize().U)
 
 
-
+def test_v2_architect_per_block_logprob_balance():
+    torch.manual_seed(32)
+    arch = StrategyArchitect(d_z=16, d_a=2, m_max=6, d_model=32, n_heads=4, n_layers=1, use_linear_feedback=True)
+    g = StrategyGraph.random_init(2, 6, d_z=16, d_a=2, n_active=4, use_linear_feedback=True)
+    rf = torch.randn(2, 8, 16 + 2 + 2 + 6)
+    rm = torch.ones(2, 8)
+    g_out, lp, ov, ls = arch.forward_stochastic(g, rf, rm, deterministic=False)
+    assert lp.shape == (2,) and torch.isfinite(lp).all()
+    assert torch.isfinite(ov) and torch.isfinite(ls)
+    # Changing head_b bias must shift per-block averaged log_prob noticeably (~1/5 weight, not 1/100)
+    with torch.no_grad():
+        _, lp_before, _, _ = arch.forward_stochastic(g, rf, rm, deterministic=True)
+        arch.head_b.bias[1].fill_(0.5)
+        _, lp_after, _, _ = arch.forward_stochastic(g, rf, rm, deterministic=True)
+    assert float((lp_after - lp_before).abs().mean().item()) > 0.05
