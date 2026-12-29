@@ -185,6 +185,10 @@ def test_world_motor_exact_zero_l_coord_and_mask_hygiene():
     assert torch.allclose(mu1, mu2, atol=1e-5)
     assert torch.allclose(ls1, ls2, atol=1e-5)
 
+    # Structurally u-gated Pi_theta invariant: zero intent must produce identically zero action mean for any z_t
+    a_mu_zero, _ = wm.execute_dist(torch.randn(8, 32), torch.zeros(8, 8))
+    assert float(a_mu_zero.abs().max().item()) < 1e-6
+
     # Backprop check: gradients flow and stay finite
     loss.backward()
     grads_present = sum(1 for p in wm.parameters() if p.grad is not None and torch.isfinite(p.grad).all())

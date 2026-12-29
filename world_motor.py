@@ -38,43 +38,49 @@ def mlp_ln_silu(
     return nn.Sequential(*layers)
 
 
-class FiLMResBlock(nn.Module):
-    """Residual block modulated by FiLM scale/shift derived from motor intent u_t."""
+class UGatedMotorExecutor(nn.Module):
+    """Structurally u-gated closed-loop Motor Executor Pi_theta(a_t | z_t, u_t).
 
-    def __init__(self, d_hid: int, d_u: int):
+    All six mean-path linear layers are bias-free so Pi_theta(z_t, 0).a_mu == 0 identically for all z_t,
+    making unmodulated z_t -> a autopilot bypass structurally impossible while retaining O(1) gradients at u = 0.
+    """
+
+    def __init__(self, d_z: int, d_e: int, d_u: int, d_hid: int = 128, d_act: int = 2):
         super().__init__()
-        self.ln = nn.LayerNorm(d_hid)
-        self.film = nn.Linear(d_u, 2 * d_hid)
-        nn.init.zeros_(self.film.weight)
-        nn.init.zeros_(self.film.bias)
-        self.fc1 = nn.Linear(d_hid, d_hid)
-        self.fc2 = nn.Linear(d_hid, d_hid)
-
-    def forward(self, h: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
-        gamma, beta = self.film(u).chunk(2, dim=-1)
-        x = self.ln(h) * (1.0 + gamma) + beta
-        x = self.fc2(F.silu(self.fc1(F.silu(x))))
-        return h + x
-
-
-class FiLMResMLP(nn.Module):
-    """Closed-loop Motor Executor trunk conditioned on belief z_t and intent u_t."""
-
-    def __init__(self, d_z: int, d_u: int, d_hid: int = 128, n_layers: int = 3, d_act: int = 2):
-        super().__init__()
-        self.in_proj = nn.Sequential(nn.Linear(d_z + d_u, d_hid), nn.LayerNorm(d_hid), nn.SiLU())
-        self.blocks = nn.ModuleList([FiLMResBlock(d_hid, d_u) for _ in range(n_layers)])
-        self.out_ln = nn.LayerNorm(d_hid)
-        self.mu_head = nn.Linear(d_hid, d_act)
-        self.logstd_head = nn.Linear(d_hid, d_act)
+        self.d_z = int(d_z)
+        self.d_e = int(d_e)
+        self.d_u = int(d_u)
+        self.z_in = nn.Linear(self.d_z, d_hid)
+        self.z_norm = nn.LayerNorm(d_hid)
+        self.u_gate1 = nn.Linear(self.d_u, d_hid, bias=False)
+        self.u_shift1 = nn.Linear(self.d_u, d_hid, bias=False)
+        self.u_gate2 = nn.Linear(self.d_u, d_hid, bias=False)
+        self.u_shift2 = nn.Linear(self.d_u, d_hid, bias=False)
+        self.out_h = nn.Linear(d_hid, d_act, bias=False)
+        self.out_u = nn.Linear(self.d_u, d_act, bias=False)
+        self.logstd_head = nn.Linear(d_hid + self.d_u, d_act, bias=True)
         nn.init.constant_(self.logstd_head.bias, -0.5)
 
-    def forward(self, z_t: torch.Tensor, u_t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        h = self.in_proj(torch.cat([z_t, u_t], dim=-1))
-        for blk in self.blocks:
-            h = blk(h, u_t)
-        h = self.out_ln(h)
-        return self.mu_head(h), self.logstd_head(h)
+    def forward(
+        self,
+        z_t: torch.Tensor,
+        u_t: torch.Tensor,
+        *,
+        drop_m: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if drop_m and self.d_z > self.d_e:
+            e_t, m_t = z_t[..., : self.d_e], z_t[..., self.d_e :]
+            m_mask = (torch.rand(*m_t.shape[:-1], 1, device=z_t.device) > 0.5).to(z_t.dtype)
+            z_in = torch.cat([e_t, m_t * m_mask], dim=-1)
+        else:
+            z_in = z_t
+        h_z = F.silu(self.z_norm(self.z_in(z_in)))
+        h1 = F.silu(h_z * torch.tanh(self.u_gate1(u_t)) + self.u_shift1(u_t))
+        h2 = h1 + F.silu(h1 * (1.0 + torch.tanh(self.u_gate2(u_t))) + self.u_shift2(u_t))
+        a_mu = torch.tanh(self.out_h(h2) + self.out_u(u_t))
+        a_logstd = self.logstd_head(torch.cat([h2, u_t], dim=-1)).clamp(-3.0, 1.0)
+        return a_mu, a_logstd
+
 
 
 def unimix_probs(logits: torch.Tensor, unimix: float = 0.01) -> torch.Tensor:
@@ -255,25 +261,26 @@ def per_segment_gaussian_nll(
     a_target: torch.Tensor,
     seg_mask: torch.Tensor,
 ) -> torch.Tensor:
-    """Equal-weight per-segment Gaussian NLL across variable-length segments [N, L_max, d_act]."""
+    """Equal-weight per-segment Gaussian NLL summed over d_act across variable-length segments [N, L_max, d_act]."""
     inv_var = torch.exp(-2.0 * a_logstd)
     nll_step = 0.5 * ((a_target - a_mu).pow(2) * inv_var + 2.0 * a_logstd + math.log(2.0 * math.pi))
-    nll_step = nll_step.mean(dim=-1)  # [N, L_max]
+    nll_step = nll_step.sum(dim=-1)  # [N, L_max] summed over d_act (matched to feature-summed world losses)
     denom = seg_mask.sum(dim=-1).clamp(min=1.0)
     per_seg = (nll_step * seg_mask).sum(dim=-1) / denom
     return per_seg.mean()
 
 
 class WorldMotorSubstrate(nn.Module):
-    """Decoder-free World-Motor Substrate (v1.1).
+    """Decoder-free World-Motor Substrate (v1.1.1).
 
     Geometry:
       - Instantaneous continuous state: e_t = E_theta(symlog(o_t)) [d_e] (VICReg + action-free IDM-1 & EP-IDM-4)
       - Recurrent belief core: h_{t+1} = GRU(h_t, [e_t, a_t]), m_t = LN(Linear(h_t -> d_m)) (zeroed at is_first)
       - Lossless belief readout: z_t = [e_t, m_t] [d_z = d_e + d_m] (100% deterministic on real rollouts)
-      - Detached stochastic latent dynamics: p_{t+1} = Prior(h_{t+1}), q_{t+1} = Post([h_{t+1}, sg(e_{t+1})]),
-        e_hat_{t+1} = Pred([h_{t+1}, w_{t+1}]), physical surprise kappa_{t+1} = KL(q_{t+1} || p_{t+1})
-      - Variable-horizon inverse encoder I_theta + closed-loop FiLM Motor Executor Pi_theta
+      - Residual detached stochastic dynamics: p_{t+1} = Prior(h_{t+1}), q_{t+1} = Post([h_{t+1}, sg(e_{t+1})]),
+        e_hat_{t+1} = e_t + Pred([h_{t+1}, w_{t+1}]), physical surprise kappa_{t+1} = KL(q_{t+1} || p_{t+1})
+      - Reward & Continue heads on [e_{t+1}, h_{t+1}] (full 128-dim recurrent context)
+      - Variable-horizon inverse encoder I_theta + structurally u-gated closed-loop Motor Executor Pi_theta
     """
 
     def __init__(
@@ -307,16 +314,19 @@ class WorldMotorSubstrate(nn.Module):
         self.gru = nn.GRUCell(self.d_e + self.d_act, self.d_h)
         self.m_proj = nn.Sequential(nn.Linear(self.d_h, self.d_m), nn.LayerNorm(self.d_m))
 
-        # Detached categorical stochastic dynamics (imagination & physical surprise kappa_t only)
+        # Detached categorical stochastic residual dynamics (imagination & physical surprise kappa_t only)
         self.prior = mlp_ln_silu(self.d_h, [256], self.d_w)
         self.post = mlp_ln_silu(self.d_h + self.d_e, [256], self.d_w)
         self.latent_pred = mlp_ln_silu(self.d_h + self.d_w, [128], self.d_e)
+        # Small-init on final residual prediction layer so step-0 predictions start near identity e_{t+1} ~ e_t
+        nn.init.normal_(self.latent_pred[-1].weight, mean=0.0, std=0.01)
+        nn.init.zeros_(self.latent_pred[-1].bias)
 
-        # Reward, Continue, Value-Aux, and Action-Free Encoder Anchors (IDM-1 + EP-IDM-4 on raw e_t!)
-        self.rew_trunk = mlp_ln_silu(self.d_z, [128], 128)
+        # Reward & Continue heads take [e_{t+1}, h_{t+1}] (retaining full recurrent shaping/fuel info)
+        self.rew_trunk = mlp_ln_silu(self.d_e + self.d_h, [128], 128)
         self.rew_out = nn.Linear(128, 1)
         self.rew_popart = PopArtScale()
-        self.cont_head = mlp_ln_silu(self.d_z, [64], 1)
+        self.cont_head = mlp_ln_silu(self.d_e + self.d_h, [64], 1)
         self.val_aux = mlp_ln_silu(self.d_z, [64], 1)
         self.idm1 = mlp_ln_silu(2 * self.d_e, [128], self.d_act)
         self.ep_idm = mlp_ln_silu(2 * self.d_e, [128], 4 * self.d_act)
@@ -329,9 +339,10 @@ class WorldMotorSubstrate(nn.Module):
         # Initialize logstd_u bias below 0 (std ~ 0.22) to prevent early N(0,1) drowning of mu_u
         nn.init.constant_(self.inv_out.bias[self.d_u :], -1.5)
 
-        # Closed-loop FiLM Motor Executor Pi_theta
-        self.executor_film = FiLMResMLP(d_z=self.d_z, d_u=self.d_u, d_hid=128, n_layers=3, d_act=self.d_act)
-        self.u_skip = nn.Linear(self.d_u, self.d_act)
+        # Structurally u-gated Closed-Loop Motor Executor Pi_theta (zero autopilot bypass at u=0)
+        self.executor_film = UGatedMotorExecutor(
+            d_z=self.d_z, d_e=self.d_e, d_u=self.d_u, d_hid=128, d_act=self.d_act
+        )
 
     def encode_sequence(
         self,
@@ -490,23 +501,23 @@ class WorldMotorSubstrate(nn.Module):
         h_next = self.gru(torch.cat([e, a_t], dim=-1), h)
         lp = self.prior(h_next).view(h.shape[0], self.n_w, self.k_w)
         w_next = sample_cat_st(lp, unimix=0.01)
-        e_next = self.latent_pred(torch.cat([h_next, w_next], dim=-1))
+        e_next = e + self.latent_pred(torch.cat([h_next, w_next], dim=-1))
         m_next = self.m_proj(h_next)
         z_next = torch.cat([e_next, m_next], dim=-1)
-        r_hat = self.rew_out(self.rew_trunk(z_next)).squeeze(-1) * self.rew_popart.scale
-        c_hat = torch.sigmoid(self.cont_head(z_next)).squeeze(-1)
+        rh_in = torch.cat([e_next, h_next], dim=-1)
+        r_hat = self.rew_out(self.rew_trunk(rh_in)).squeeze(-1) * self.rew_popart.scale
+        c_hat = torch.sigmoid(self.cont_head(rh_in)).squeeze(-1)
         return h_next, e_next, z_next, r_hat, c_hat
 
     def execute_dist(
         self,
         z_t: torch.Tensor,
         u_t: torch.Tensor,
+        *,
+        drop_m: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Closed-loop Motor Executor Pi_theta(a_t | z_t, u_t)."""
-        mu_raw, logstd_raw = self.executor_film(z_t, u_t)
-        a_mu = torch.tanh(mu_raw + self.u_skip(u_t))
-        a_logstd = logstd_raw.clamp(-3.0, 1.0)
-        return a_mu, a_logstd
+        """Structurally u-gated closed-loop Motor Executor Pi_theta(a_t | z_t, u_t)."""
+        return self.executor_film(z_t, u_t, drop_m=drop_m)
 
     def make_ema_copy(self) -> "WorldMotorSubstrate":
         ema = copy.deepcopy(self)
@@ -622,21 +633,30 @@ def compute_world_motor_loss(
 
     valid_step = (1.0 - batch.is_first[:, 1:]).bool()  # [B, T-1]
 
-    # 1. Properly scaled Stochastic Latent Dynamics ELBO (0.5 * sum_d_e + 0.1 * balanced_kl) + VICReg
+    # 1. Residual Stochastic Latent Dynamics ELBO targeting e_{t+1}.detach() + VICReg
     if valid_step.any():
-        e_hat_next = wm.latent_pred(torch.cat([h[:, 1:], w[:, 1:]], dim=-1))  # [B, T-1, d_e]
-        l_elbo_pred = 0.5 * (e_hat_next - e_ema[:, 1:].detach()).pow(2).sum(dim=-1)[valid_step].mean()
+        e_curr_det = e[:, :-1].detach()
+        e_next_det = e[:, 1:].detach()
+        e_hat_next = e_curr_det + wm.latent_pred(torch.cat([h[:, 1:], w[:, 1:]], dim=-1))  # [B, T-1, d_e]
+        l_elbo_pred = 0.5 * (e_hat_next - e_next_det).pow(2).sum(dim=-1)[valid_step].mean()
         l_kl_wm = balanced_kl(q_log[:, 1:][valid_step], p_log[:, 1:][valid_step], free_bits=1.0, dyn_weight=0.8)
         raw_kl = float(cat_kl(q_log[:, 1:][valid_step], p_log[:, 1:][valid_step], unimix=0.01).mean().item())
+        with torch.no_grad():
+            e_mse_post = float((e_hat_next - e_next_det).pow(2)[valid_step].mean().item())
+            w_prior = sample_cat_st(p_log[:, 1:], unimix=0.01)
+            e_hat_prior = e_curr_det + wm.latent_pred(torch.cat([h[:, 1:], w_prior], dim=-1))
+            e_mse_prior = float((e_hat_prior - e_next_det).pow(2)[valid_step].mean().item())
     else:
         l_elbo_pred = torch.zeros((), device=z.device, dtype=z.dtype)
         l_kl_wm = torch.zeros((), device=z.device, dtype=z.dtype)
         raw_kl = 0.0
+        e_mse_post = 0.0
+        e_mse_prior = 0.0
 
     e_flat = e.reshape(-1, e.shape[-1])
     l_vicreg = vicreg_var_cov_loss(e_flat, var_w=1.0, cov_w=0.02)
 
-    # 2. Boundary-masked Plain PopArt MSE Reward + Unweighted Continue BCE
+    # 2. Boundary-masked Plain PopArt MSE Reward + Unweighted Continue BCE on cat([e_{t+1}, h_{t+1}])
     do_popart = wm.training if update_popart is None else bool(update_popart)
     if valid_step.any():
         rew_targets = batch.rew[:, :-1][valid_step]
@@ -648,10 +668,11 @@ def compute_world_motor_loss(
             )
         else:
             s_rew = float(wm.rew_popart.scale.item())
-        r_pred_norm = wm.rew_out(wm.rew_trunk(z[:, 1:])).squeeze(-1)
+        rh_in = torch.cat([e[:, 1:], h[:, 1:]], dim=-1)
+        r_pred_norm = wm.rew_out(wm.rew_trunk(rh_in)).squeeze(-1)
         l_rew = F.mse_loss(r_pred_norm[valid_step], rew_targets / s_rew)
         l_cont = F.binary_cross_entropy_with_logits(
-            wm.cont_head(z[:, 1:]).squeeze(-1)[valid_step],
+            wm.cont_head(rh_in).squeeze(-1)[valid_step],
             batch.cont[:, :-1][valid_step],
         )
     else:
@@ -700,7 +721,7 @@ def compute_world_motor_loss(
     else:
         l_val_aux = torch.zeros((), device=z.device, dtype=z.dtype)
 
-    # 4. Variable-horizon closed-loop motor NLL (L ~ log-uniform {1..64}, boundary & valid-act masked)
+    # 4. Variable-horizon closed-loop motor NLL (L ~ log-uniform {1..64}, m_t dropout in Pi_theta, summed over d_act)
     seg_idx = sample_valid_segment_indices(
         batch.is_first,
         is_valid_act=batch.is_valid_act,
@@ -710,7 +731,11 @@ def compute_world_motor_loss(
     z_seg, a_seg, seg_mask = gather_segments(z, batch.act, seg_idx)
     mu_u, logstd_u = wm.infer_intent(z_seg, a_seg, seg_mask)
     u_samp = mu_u + torch.exp(logstd_u) * torch.randn_like(mu_u) + 0.05 * torch.randn_like(mu_u)
-    a_mu, a_logstd = wm.execute_dist(z_seg, u_samp.unsqueeze(1).expand(-1, z_seg.shape[1], -1))
+    a_mu, a_logstd = wm.execute_dist(
+        z_seg,
+        u_samp.unsqueeze(1).expand(-1, z_seg.shape[1], -1),
+        drop_m=wm.training,
+    )
     l_motor = per_segment_gaussian_nll(a_mu, a_logstd, a_seg, seg_mask)
     l_kl_u = -0.5 * (1.0 + 2.0 * logstd_u - mu_u.pow(2) - (2.0 * logstd_u).exp()).mean()
 
@@ -739,7 +764,7 @@ def compute_world_motor_loss(
         + l_idm1
         + 0.5 * l_epidm
         + val_aux_w * l_val_aux
-        + l_motor
+        + 2.0 * l_motor
         + 1e-3 * l_kl_u
         + coord_anchor_w * l_coord
         + anchor_w * l_anchor
@@ -769,6 +794,8 @@ def compute_world_motor_loss(
     metrics = {
         "loss": float(total.item()),
         "l_elbo_pred": float(l_elbo_pred.item()),
+        "e_mse_post": e_mse_post,
+        "e_mse_prior": e_mse_prior,
         "l_vicreg": float(l_vicreg.item()),
         "l_kl_wm": float(l_kl_wm.item()),
         "raw_kl_wm": raw_kl,

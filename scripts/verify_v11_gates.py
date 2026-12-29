@@ -278,6 +278,8 @@ def run_gates(args: argparse.Namespace) -> dict:
             "angle_r2": round(r2_dims[4], 4),
             "v_angle_r2": round(r2_dims[5], 4),
             "raw_kl_wm": round(last_wm["raw_kl_wm"], 3),
+            "e_mse_post": round(last_wm.get("e_mse_post", 0.0), 5),
+            "e_mse_prior": round(last_wm.get("e_mse_prior", 0.0), 5),
             "nll_gain": round(last_wm["intent_nll_gain"], 3),
             "intent_sens": round(last_wm["intent_action_sens"], 3),
             "open_loop_e_mse_h0_3": [round(x, 4) for x in ol_e_mse],
@@ -293,8 +295,12 @@ def run_gates(args: argparse.Namespace) -> dict:
                 "angle_gt_090": r2_dims[4] > 0.90,
                 "v_angle_gt_090": r2_dims[5] > 0.90,
                 "mlp_z_gt_200": float(np.mean(mlp_rets)) > 200.0,
+                "nll_gain_gt_1": last_wm["intent_nll_gain"] >= 1.0,
+                "intent_sens_gt_04": last_wm["intent_action_sens"] > 0.40,
                 "graph_bc_gt_150": float(np.mean(graph_rets)) > 150.0,
-                "raw_kl_2_15": 2.0 <= last_wm["raw_kl_wm"] <= 15.0,
+                "ol_e_mse_lt_005": max(ol_e_mse) < 0.05,
+                "ol_r_corr_gt_060": float(np.mean(ol_r_corr)) > 0.60,
+                "post_beats_prior": last_wm.get("e_mse_post", 1.0) < last_wm.get("e_mse_prior", 0.0),
             },
         }
         gate2_rank = {
