@@ -544,6 +544,7 @@ def test_v2_seed_free_training_and_ucb_lcb_checkpoint_parity(tmp_path, monkeypat
 
     ck_a = torch.load(ckpt_ref, map_location="cpu", weights_only=False)
     ck_b = torch.load(ckpt_res, map_location="cpu", weights_only=False)
+    assert "policy_graphs" not in ck_a and "policy_graphs" not in ck_b
     assert [e["returns"] for e in ck_a["elites"]] == [e["returns"] for e in ck_b["elites"]]
     assert [c["returns"] for c in ck_a["contenders"]] == [c["returns"] for c in ck_b["contenders"]]
 
@@ -591,6 +592,58 @@ def test_v2_ucb_lcb_no_fresh_arm_starvation():
         elites, kept, sigma_buf, n_min=4, max_elites=6, max_contenders=6, eval_window=16, n0=2.0, z=1.0
     )
     assert promoted is strong_n3 and elites[0] is strong_n3
+
+
+def test_v2_sample_critic_batch_strict_elite_and_is_first_reset():
+    from envs_stoch import SequenceBatch, StratifiedEpisodeBuffer
+    from train_graph import sample_critic_batch
+
+    torch.manual_seed(31)
+    wm = WorldModel(d_obs=8, d_act=2, d_m=8, d_h=32, n_w=8, k_w=8)
+    wm.eval()
+
+    # Build a distinctive target_graph (elites[0]) whose E matrix makes p_t history strongly affect a_{t+1}
+    g_elite = StrategyGraph.random_init(1, 6, d_z=16, d_a=2, n_active=6)
+    g_elite.U.data.fill_(0.0)
+    g_elite.U.data[0, 0] = torch.tensor([3.0, -3.0])
+    g_elite.U.data[0, 1] = torch.tensor([-3.0, 3.0])
+    g_elite.E.data.zero_()
+    g_elite.E.data[0, 0, 1] = 2.5   # strong transition 0 -> 1 when not reset
+    g_elite.E.data[0, 1, 0] = -2.5
+    g_elite.canonicalize()
+
+    # Fixed sequence batch where row 0 is continuous mid-episode and row 1 resets at t=-2 (is_first=1)
+    B, T = 2, 6
+    obs = torch.randn(B, T, 8)
+    obs[1] = obs[0].clone()  # identical observations on both rows!
+    act = torch.randn(B, T, 2).clamp(-1.0, 1.0)
+    act[1] = act[0].clone()
+    rew = torch.zeros(B, T)
+    cont = torch.ones(B, T)
+    is_first = torch.zeros(B, T)
+    is_first[0, 0] = 1.0
+    is_first[1, 0] = 1.0
+    is_first[1, -2] = 1.0  # episode boundary right before final transition t=-2 -> t=-1
+    seq = SequenceBatch(obs=obs, act=act, rew=rew, cont=cont, is_first=is_first, is_valid_act=torch.ones(B, T), rtg=torch.zeros(B, T))
+
+    class _StubBuf(StratifiedEpisodeBuffer):
+        def sample_sequences(self, batch_size, seq_len, device="cpu", gamma=0.99):
+            return seq.to(device)
+
+    zt, at, rt, ct, zn, an = sample_critic_batch(_StubBuf(), wm, g_elite, batch_size=2, warmup=4, tau_r=0.2)
+    assert zt.shape == (2, 16) and an.shape == (2, 2)
+
+    # Verify 100% exact match with unrolling g_elite alone on seq (zero external/historical graph dependence)
+    with torch.no_grad():
+        z_ref, _, _, _ = wm.encode_sequence(obs, act, is_first)
+        a_ref, _ = g_elite.repeat_interleave(2).route_sequence(z_ref, is_first=is_first, tau_r=0.2)
+    assert torch.allclose(an, a_ref[:, -1], atol=1e-6), "sample_critic_batch next actions must match elites[0] exactly"
+
+    # Verify row 1's reset at t=-2 matches an independent 2-step rollout starting fresh with p=0 at t=-2
+    with torch.no_grad():
+        a_fresh, _ = g_elite.route_sequence(z_ref[1:2, -2:], is_first=torch.tensor([[1.0, 0.0]]), tau_r=0.2)
+    assert torch.allclose(an[1:2], a_fresh[:, -1], atol=1e-6), "is_first reset must zero p_t cleanly inside sample_critic_batch"
+
 
 
 

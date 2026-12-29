@@ -299,15 +299,18 @@ def rollout_graph(
 def sample_critic_batch(
     buf: StratifiedEpisodeBuffer,
     wm: WorldModel,
-    policy_graphs: dict[int, StrategyGraph],
-    fallback_graph: StrategyGraph,
+    target_graph: StrategyGraph,
     *,
     batch_size: int = 64,
     warmup: int = 4,
     tau_r: float = 0.2,
     device: torch.device | str = "cpu",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Sample valid transitions `(z_t, a_t, r_t, c_t, z_{t+1}, a'_{t+1})` with owning-policy `p` warmup."""
+    """Sample valid transitions `(z_t, a_t, r_t, c_t, z_{t+1}, a'_{t+1})` backed up strictly by `target_graph` (`elites[0]`).
+
+    Samples contiguous windows of length `warmup + 2` and sequentially unrolls `target_graph.route_sequence`
+    (resetting `p = 0` wherever `is_first == 1`) so `a'_{t+1}` uses `target_graph`'s own warmed-up routing state.
+    """
     seq_len = warmup + 2
     seq = buf.sample_sequences(batch_size, seq_len, device=device)
     with torch.no_grad():
@@ -318,21 +321,11 @@ def sample_critic_batch(
     if valid_idx.numel() == 0:
         valid_idx = torch.arange(batch_size, device=device)
 
-    # Gather owning policy per sampled sequence (fallback to current elite for random/cold-start eps)
-    graphs = []
-    for bi in valid_idx.tolist():
-        # Sample sequences don't carry per-row policy_id; pick uniformly from active policy_graphs or fallback
-        if policy_graphs and random.random() < 0.7:
-            g_pick = policy_graphs[random.choice(list(policy_graphs.keys()))]
-        else:
-            g_pick = fallback_graph
-        graphs.append(g_pick.to(device))
-    g_cat = StrategyGraph.cat(graphs)
-
     z_sub = z_seq[valid_idx]
     f_sub = seq.is_first[valid_idx]
+    g_batch = target_graph.to(device).repeat_interleave(z_sub.shape[0])
     with torch.no_grad():
-        a_next_seq, _ = g_cat.route_sequence(z_sub, is_first=f_sub, tau_r=tau_r)
+        a_next_seq, _ = g_batch.route_sequence(z_sub, is_first=f_sub, tau_r=tau_r)
 
     z_t = z_sub[:, -2]
     a_t = seq.act[valid_idx, -2]
@@ -540,7 +533,6 @@ def run_training(args: argparse.Namespace) -> dict:
     elites: list[EliteEntry] = []
     contenders: list[EliteEntry] = []
     awr_queue: list[AWRPair] = []
-    policy_graphs: dict[int, StrategyGraph] = {}
     winner_counts: dict[str, int] = {
         "incumbent": 0, "adam": 0, "arch_raw": 0, "arch_polish": 0, "arch_elite": 0, "arch_rand": 0
     }
@@ -607,10 +599,6 @@ def run_training(args: argparse.Namespace) -> dict:
                 )
                 for p in ckpt["awr_queue"]
             ]
-            policy_graphs = {
-                int(k): StrategyGraph.from_state_dict(v, device="cpu")
-                for k, v in ckpt["policy_graphs"].items()
-            }
             winner_counts = dict(ckpt["winner_counts"])
             next_policy_id = int(ckpt["next_policy_id"])
             total_env_steps = int(ckpt["total_env_steps"])
@@ -653,7 +641,7 @@ def run_training(args: argparse.Namespace) -> dict:
             critic.train()
             for _ in range(args.critic_warmup_steps):
                 zt, at, rt, ct, zn, an = sample_critic_batch(
-                    buf, wm, policy_graphs, g_fb, batch_size=args.critic_batch_size, device=device
+                    buf, wm, g_fb, batch_size=args.critic_batch_size, device=device
                 )
                 lc, y_real, _ = compute_critic_loss(critic, target_critic, zt, at, rt, ct, zn, an, gamma=cfg.gamma)
                 opt_critic.zero_grad()
@@ -713,7 +701,6 @@ def run_training(args: argparse.Namespace) -> dict:
                     }
                     for p in awr_queue
                 ],
-                "policy_graphs": {k: v.state_dict() for k, v in policy_graphs.items()},
                 "winner_counts": dict(winner_counts),
                 "next_policy_id": next_policy_id,
                 "total_env_steps": total_env_steps,
@@ -750,14 +737,14 @@ def run_training(args: argparse.Namespace) -> dict:
                 torch.nn.utils.clip_grad_norm_(wm.parameters(), 10.0)
                 opt_wm.step()
 
-            # 2. Update PopArt-TQC Q_psi(z, a) + Scalar V_zeta(z)
+            # 2. Update PopArt-TQC Q_psi(z, a) + Scalar V_zeta(z) backed up strictly by elites[0]
             wm.eval()
             critic.train()
-            g_fb = elites[0].graph if elites else StrategyGraph.random_init(1, m_max, wm.d_z, cfg.d_act, n_active=4)
+            g_target = elites[0].graph if elites else StrategyGraph.random_init(1, m_max, wm.d_z, cfg.d_act, n_active=4)
             cr_m: dict[str, float] = {}
             for _ in range(args.critic_steps):
                 zt, at, rt, ct, zn, an = sample_critic_batch(
-                    buf, wm, policy_graphs, g_fb, batch_size=args.critic_batch_size, device=device
+                    buf, wm, g_target, batch_size=args.critic_batch_size, device=device
                 )
                 lc, y_real, cr_m = compute_critic_loss(
                     critic, target_critic, zt, at, rt, ct, zn, an, gamma=cfg.gamma
@@ -1079,7 +1066,6 @@ def run_training(args: argparse.Namespace) -> dict:
             for ci in sel_idx:
                 pid = next_policy_id
                 next_policy_id += 1
-                policy_graphs[pid] = cand_graphs[ci]
                 ep, eff = rollout_graph(
                     env_train, wm, cand_graphs[ci], seed=None, policy_id=pid, iteration=it, device=device
                 )
@@ -1176,15 +1162,6 @@ def run_training(args: argparse.Namespace) -> dict:
                 )
                 buf.add_episode(ep_ex)
                 total_env_steps += ep_ex.ep_len
-
-            # Evict stale policy_graphs not referenced by elites, contenders, or buffer
-            if len(policy_graphs) > 128:
-                keep_ids = (
-                    {e.policy_id for e in elites}
-                    | {c.policy_id for c in contenders}
-                    | {ep.policy_id for ep in buf.all_episodes() if ep.policy_id > 0}
-                )
-                policy_graphs = {k: v for k, v in policy_graphs.items() if k in keep_ids}
 
             # 6. Separate Fixed-Seed ID (wind=15) & OOD (wind=20) Evaluations (strictly external to training)
             id_eval = None
