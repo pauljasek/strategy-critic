@@ -548,3 +548,49 @@ def test_v2_seed_free_training_and_ucb_lcb_checkpoint_parity(tmp_path, monkeypat
     assert [c["returns"] for c in ck_a["contenders"]] == [c["returns"] for c in ck_b["contenders"]]
 
 
+def test_v2_ucb_lcb_no_fresh_arm_starvation():
+    from train_graph import (
+        EliteEntry,
+        ucb_lcb_select_challenger,
+        ucb_lcb_update_elites_and_prune,
+    )
+
+    sigma_buf = 120.0
+    mk_g = lambda: StrategyGraph.random_init(1, 6, d_z=16, d_a=2, n_active=3)
+    inc = EliteEntry(policy_id=1, graph=mk_g(), mean_return=-160.0, source="adam", iteration=1, returns=[-160.0] * 16)
+    strong_n3 = EliteEntry(
+        policy_id=2, graph=mk_g(), mean_return=-116.4, source="adam", iteration=2,
+        returns=[-149.6, -114.7, -84.8],
+    )
+    # 6 worse n=1 newcomers that previously starved and evicted strong_n3 under pure UCB sorting
+    worse_n1 = [
+        EliteEntry(policy_id=10 + i, graph=mk_g(), mean_return=r, source="adam", iteration=3, returns=[r])
+        for i, r in enumerate([-154.5, -157.2, -157.8, -165.0, -180.0, -213.1])
+    ]
+    # Also an exhausted n=16 high-variance contender that failed to beat inc on LCB (-200 < -170) despite UCB > -170
+    exhausted = EliteEntry(
+        policy_id=99, graph=mk_g(), mean_return=-140.0, source="adam", iteration=1,
+        returns=[100.0, -380.0] * 8,
+    )
+
+    pool = worse_n1 + [strong_n3, exhausted]
+    chosen = ucb_lcb_select_challenger(inc, pool, sigma_buf, eval_window=16, n0=2.0, z=1.0)
+    assert chosen is strong_n3, "Strong n=3 contender must beat worse n=1 newcomers and exhausted n=16 arm"
+
+    elites, kept, promoted, _ = ucb_lcb_update_elites_and_prune(
+        [inc], pool, sigma_buf, n_min=4, max_elites=6, max_contenders=6, eval_window=16, n0=2.0, z=1.0
+    )
+    assert promoted is None and elites[0] is inc
+    assert strong_n3 in kept and kept[0] is strong_n3, "Strong n=3 contender must be #1 in pool, never evicted"
+    assert exhausted not in kept, "Exhausted n>=eval_window contender must be pruned"
+
+    # Giving strong_n3 two confirmation episodes pushes it to n=5 and immediately promotes it
+    strong_n3.returns.extend([-110.0, -105.0])
+    strong_n3.mean_return = sum(strong_n3.returns) / len(strong_n3.returns)
+    elites, kept, promoted, _ = ucb_lcb_update_elites_and_prune(
+        elites, kept, sigma_buf, n_min=4, max_elites=6, max_contenders=6, eval_window=16, n0=2.0, z=1.0
+    )
+    assert promoted is strong_n3 and elites[0] is strong_n3
+
+
+

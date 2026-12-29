@@ -114,19 +114,22 @@ def ucb_lcb_select_challenger(
     contenders: list[EliteEntry],
     sigma_buf: float,
     *,
+    eval_window: int = 16,
     n0: float = 2.0,
     z: float = 1.0,
 ) -> EliteEntry | None:
-    """Return the highest-UCB contender whose `UCB(G) > LCB(incumbent)`, or None."""
+    """Return the highest-mean contender with `UCB(G) > LCB(incumbent)` and `n < eval_window`, or None."""
     if not contenders:
         return None
     _, _, inc_lcb, _ = policy_ucb_lcb(incumbent.returns, sigma_buf, n0=n0, z=z)
     best_c: EliteEntry | None = None
-    best_ucb = -float("inf")
+    best_mu = -float("inf")
     for c in contenders:
-        _, _, _, c_ucb = policy_ucb_lcb(c.returns, sigma_buf, n0=n0, z=z)
-        if c_ucb > inc_lcb and c_ucb > best_ucb:
-            best_ucb = c_ucb
+        if len(c.returns) >= eval_window:
+            continue
+        c_mu, _, _, c_ucb = policy_ucb_lcb(c.returns, sigma_buf, n0=n0, z=z)
+        if c_ucb > inc_lcb and c_mu > best_mu:
+            best_mu = c_mu
             best_c = c
     return best_c
 
@@ -139,6 +142,7 @@ def ucb_lcb_update_elites_and_prune(
     n_min: int = 4,
     max_elites: int = 6,
     max_contenders: int = 6,
+    eval_window: int = 16,
     n0: float = 2.0,
     z: float = 1.0,
 ) -> tuple[list[EliteEntry], list[EliteEntry], EliteEntry | None, EliteEntry | None]:
@@ -178,14 +182,16 @@ def ucb_lcb_update_elites_and_prune(
 
     elites = elites[:max_elites]
 
-    # Prune dominated contenders (UCB <= LCB(elites[0])) and cap at top max_contenders by UCB
+    # Prune dominated (UCB <= LCB(elites[0])) or exhausted (n >= eval_window) contenders; cap top-K by empirical mean
     if elites and contenders:
         _, _, inc_lcb, _ = policy_ucb_lcb(elites[0].returns, sigma_buf, n0=n0, z=z)
         scored = []
         for c in contenders:
-            _, _, _, c_ucb = policy_ucb_lcb(c.returns, sigma_buf, n0=n0, z=z)
+            if len(c.returns) >= eval_window:
+                continue
+            c_mu, _, _, c_ucb = policy_ucb_lcb(c.returns, sigma_buf, n0=n0, z=z)
             if c_ucb > inc_lcb:
-                scored.append((c_ucb, c))
+                scored.append((c_mu, c))
         scored.sort(key=lambda x: x[0], reverse=True)
         contenders = [c for _, c in scored[:max_contenders]]
     else:
@@ -1102,14 +1108,16 @@ def run_training(args: argparse.Namespace) -> dict:
                 elites, contenders, init_prom, _ = ucb_lcb_update_elites_and_prune(
                     elites, contenders, sigma_buf,
                     n_min=n_min, max_elites=args.max_elites, max_contenders=args.max_contenders,
-                    n0=r_n0, z=r_z,
+                    eval_window=eval_w, n0=r_n0, z=r_z,
                 )
                 if init_prom is not None:
                     iter_winner_src = init_prom.source
 
-            # 5c. Adaptive UCB Confirmation (2 unseeded eps on highest-UCB challenger clearing inc LCB)
+            # 5c. Adaptive UCB Confirmation (2 unseeded eps on highest-mean plausible challenger)
             confirm_eps_used = 0
-            challenger = ucb_lcb_select_challenger(elites[0], contenders, sigma_buf, n0=r_n0, z=r_z)
+            challenger = ucb_lcb_select_challenger(
+                elites[0], contenders, sigma_buf, eval_window=eval_w, n0=r_n0, z=r_z
+            )
             if challenger is not None and args.confirm_eps > 0:
                 for _ in range(args.confirm_eps):
                     ep_c, _ = rollout_graph(
@@ -1135,7 +1143,7 @@ def run_training(args: argparse.Namespace) -> dict:
             elites, contenders, promoted, displaced = ucb_lcb_update_elites_and_prune(
                 elites, contenders, sigma_buf,
                 n_min=n_min, max_elites=args.max_elites, max_contenders=args.max_contenders,
-                n0=r_n0, z=r_z,
+                eval_window=eval_w, n0=r_n0, z=r_z,
             )
             if promoted is not None:
                 iter_winner_src = promoted.source
