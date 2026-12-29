@@ -20,6 +20,7 @@ from strategy_critic import (
     ValueEnsembleCritic,
     compute_consolidation_loss,
     compute_imagination_objective,
+    compute_imagined_value_critic_loss,
     compute_lambda_returns,
     compute_value_critic_loss,
     optimize_graphs_adam,
@@ -36,7 +37,14 @@ from train_graph import (
     ucb_lcb_select_challenger,
     ucb_lcb_update_elites_and_prune,
 )
-from world_motor import WorldModel, compute_world_model_loss, evaluate_wm_diagnostics, simnorm
+from world_motor import (
+    WorldModel,
+    balanced_kl,
+    barlow_twins_loss,
+    compute_world_model_loss,
+    evaluate_wm_diagnostics,
+    simnorm,
+)
 
 
 def test_v3_symlog_twohot_roundtrip_and_gradients():
@@ -642,5 +650,87 @@ def test_v3_0_2_math_and_gradient_fixes():
         buf_short.add_episode(build_episode_record(obs_s, act_s, rew_s, cont_s, terminated=True))
     e_s, h_s, z_s, p_s, s_s = sample_imagination_starts(buf_short, wm, g_a, m_start=8, tail_frac=1.0)
     assert e_s.shape == (1, 8, 16) and torch.isfinite(z_s).all() and torch.isfinite(p_s).all()
+
+
+def test_v3_0_3_world_model_critic_and_consolidator_fixes():
+    import numpy as np
+
+    torch.manual_seed(303)
+
+    # 1. Detached a_t at imagine_step GRU port blocks direct action-in-m_next gradient shortcut while keeping physics grad
+    wm = WorldModel(d_obs=8, d_act=2, d_e=16, simnorm_v=4, d_m=8, d_h=32, n_w=4, k_w=4, rew_bins=51)
+    assert isinstance(wm.val_aux_head[0], nn.Linear) and wm.val_aux_head[0].in_features == wm.d_e
+    e0 = simnorm(torch.randn(4, 16), 4)
+    h0 = torch.randn(4, 32)
+    # Zero out pred_head so e_next is independent of a_t -> m_next MUST have identically 0 gradient wrt a_t!
+    with torch.no_grad():
+        saved_w = wm.pred_head[-1].weight.clone()
+        wm.pred_head[-1].weight.zero_()
+    a_var = torch.randn(4, 2, requires_grad=True)
+    e1, h1, z1, r1, c1 = wm.imagine_step(e0, h0, a_var)
+    m1 = z1[:, wm.d_e :]
+    g_m_wrt_a = torch.autograd.grad(m1.sum(), a_var, allow_unused=True)[0]
+    assert g_m_wrt_a is None or float(g_m_wrt_a.abs().max().item()) == 0.0, (
+        f"Action leaked directly through GRU into m_next! max_grad={g_m_wrt_a.abs().max().item()}"
+    )
+    # Restore pred_head -> e_next MUST have non-zero physics gradient wrt a_t!
+    with torch.no_grad():
+        wm.pred_head[-1].weight.copy_(saved_w)
+    a_var2 = torch.randn(4, 2, requires_grad=True)
+    e1b, _, _, _, _ = wm.imagine_step(e0, h0, a_var2)
+    g_e_wrt_a = torch.autograd.grad((e1b * torch.arange(16, dtype=e1b.dtype)).sum(), a_var2)[0]
+    assert float(g_e_wrt_a.abs().max().item()) > 1e-6, "Physics gradient de_next/da_t vanished!"
+
+    # 2. Barlow Twins O(1) variance band + u_off penalizes collapsed rank-1 / tiny-std u_t strongly
+    base = torch.randn(64, 1) * 0.2
+    u_collapsed = base.expand(64, 16).clone() + 1e-4 * torch.randn(64, 16)
+    k_rand = torch.randn(64, 16)
+    l_bt_bad = float(barlow_twins_loss(u_collapsed, k_rand).item())
+    u_good = torch.randn(64, 16) * 1.5
+    l_bt_good = float(barlow_twins_loss(u_good, u_good + 0.1 * torch.randn_like(u_good)).item())
+    assert l_bt_bad > 2.0 and l_bt_good < 0.5, f"Expected l_bt_bad > 2 and l_bt_good < 0.5, got {l_bt_bad:.3f} vs {l_bt_good:.3f}"
+
+    # 3. Terminal-weighted DreamerV3 balanced_kl strictly increases when high-KL terminal row is upweighted
+    q_log = torch.zeros(4, 4, 4)
+    p_log = torch.zeros(4, 4, 4)
+    q_log[0, :, 0] = 6.0  # terminal frame with large KL
+    kl_unw = float(balanced_kl(q_log, p_log, free_bits=1.0, dyn_weight=0.5, rep_weight=0.1).item())
+    w_t = torch.tensor([10.0, 1.0, 1.0, 1.0])
+    kl_w = float(balanced_kl(q_log, p_log, free_bits=1.0, dyn_weight=0.5, rep_weight=0.1, weights=w_t).item())
+    assert kl_w > kl_unw * 2.0, f"Terminal KL weighting ineffective: kl_w={kl_w:.3f} vs kl_unw={kl_unw:.3f}"
+
+    # 4. Imagined V_psi TD(lambda) + m_t modality dropout: trains critic cleanly, leaves WM/graph frozen, never mutates real range
+    critic = ValueEnsembleCritic(d_z=24, d_hid=32, n_ens=3, num_bins=51)
+    tgt = critic.make_target_copy()
+    g_pi = StrategyGraph.random_init(1, 8, d_z=24, d_a=2, top_k=4, edge_rank=4, node_mlp_rank=4, d_s=4)
+    wm.eval()
+    critic.train()
+    lv_im, g_im, m_im = compute_imagined_value_critic_loss(
+        wm, critic, tgt, g_pi,
+        simnorm(torch.randn(1, 6, 16), 4), torch.randn(1, 6, 32), torch.randn(1, 6, 24),
+        torch.zeros(1, 6, 8), torch.zeros(1, 6, 4),
+        horizon=6, m_dropout=0.5,
+    )
+    assert torch.isfinite(lv_im) and g_im.shape == (36,)
+    assert int(critic.twohot.has_range.item()) == 0, "Imagined critic loss must not expand real observed bin range!"
+    critic.zero_grad()
+    wm.zero_grad()
+    lv_im.backward()
+    assert sum(float(p.grad.abs().sum().item()) for p in critic.parameters() if p.grad is not None) > 0.0
+    assert all(p.grad is None for p in wm.parameters())
+
+    # 5. Scale-free P_85 quantile gate and P_90 top-decile pool in StratifiedEpisodeBuffer
+    buf = StratifiedEpisodeBuffer(max_episodes=20, seed=5)
+    for ret_val in range(-100, 100, 10):  # 20 episodes: -100, -90, ..., +90
+        obs_b = [np.zeros(8, dtype=np.float32) for _ in range(5)]
+        act_b = [np.zeros(2, dtype=np.float32) for _ in range(4)]
+        rew_b = [0.0, 0.0, 0.0, float(ret_val)]
+        cont_b = [1.0, 1.0, 1.0, 0.0]
+        buf.add_episode(build_episode_record(obs_b, act_b, rew_b, cont_b, terminated=True))
+    p85 = buf.buffer_percentile_return(0.85)
+    assert 50.0 <= p85 <= 80.0, f"Unexpected P_85={p85}"
+    top10 = buf._top_quartile_pool(top_frac=0.10)
+    assert len(top10) <= 3 and all(ep.ep_return >= 70.0 for ep in top10)
+
 
 

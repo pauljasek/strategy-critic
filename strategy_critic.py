@@ -152,6 +152,14 @@ def compute_lambda_returns(
     return torch.stack(outs, dim=1)
 
 
+def _apply_m_dropout(z: torch.Tensor, d_e: int | None, m_dropout: float, training: bool) -> torch.Tensor:
+    """Zero out the POMDP belief slice m_t on `m_dropout` fraction of rows so V_psi anchors on physical e_t."""
+    if (not training) or d_e is None or m_dropout <= 0.0 or d_e <= 0 or d_e >= z.shape[-1]:
+        return z
+    keep = (torch.rand(z.shape[0], 1, device=z.device) >= float(m_dropout)).to(z.dtype)
+    return torch.cat([z[:, :d_e], z[:, d_e:] * keep], dim=-1)
+
+
 def compute_value_critic_loss(
     critic: ValueEnsembleCritic,
     target_critic: ValueEnsembleCritic,
@@ -165,8 +173,10 @@ def compute_value_critic_loss(
     warmup: int = 4,
     bootstrap_p: float = 0.8,
     slowreg_weight: float = 1.0,
+    d_e: int | None = None,
+    m_dropout: float = 0.5,
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, float]]:
-    """Train 5-ensemble Symlog Two-Hot V_psi(z) via per-head real TD(lambda) + per-head slowreg."""
+    """Train 5-ensemble Symlog Two-Hot V_psi(z) via per-head real TD(lambda) + per-head slowreg + m_t dropout."""
     B, T, _ = z_seq.shape
     N_ens = critic.n_ens
     assert T >= 2
@@ -197,7 +207,8 @@ def compute_value_critic_loss(
     tgt_v = tgt_ens[valid]       # [N, N_ens]
     if critic.training:
         critic.twohot.update_range(tgt_v, sync_peers=[target_critic.twohot])
-    logits = critic.forward_logits(z_v)  # [N, N_ens, num_bins]
+    z_v_drop = _apply_m_dropout(z_v, d_e=d_e, m_dropout=m_dropout, training=critic.training)
+    logits = critic.forward_logits(z_v_drop)  # [N, N_ens, num_bins]
     ce_ens = critic.twohot.loss(logits, tgt_v)  # [N, N_ens]
 
     b_mask = (torch.rand(z_v.shape[0], N_ens, device=z_v.device) < bootstrap_p).to(z_v.dtype)
@@ -228,6 +239,110 @@ def compute_value_critic_loss(
         "ret_scale": float(critic.ret_scale.item()),
     }
     return l_v, tgt_v.mean(dim=-1).detach(), metrics
+
+
+def compute_imagined_value_critic_loss(
+    wm: WorldModel,
+    critic: ValueEnsembleCritic,
+    target_critic: ValueEnsembleCritic,
+    policy_graph: StrategyGraph,
+    e_starts: torch.Tensor,
+    h_starts: torch.Tensor,
+    z_starts: torch.Tensor,
+    p_starts: torch.Tensor,
+    s_starts: torch.Tensor,
+    *,
+    horizon: int = 10,
+    gamma: float = 0.99,
+    lam: float = 0.95,
+    bootstrap_p: float = 0.8,
+    slowreg_weight: float = 1.0,
+    m_dropout: float = 0.5,
+    tau_r: float = 0.2,
+) -> tuple[torch.Tensor, torch.Tensor, dict[str, float]]:
+    """DreamerV3-style on-policy imagined TD(lambda) critic update on the clean active policy (no_grad rollouts).
+
+    Tracks V^{pi_clean}(z) instead of V^{mu_noisy}(z), eliminates train/test latent shift between real z and
+    imagined z_hat, and applies m_t modality dropout so V_psi anchors on physical kinematics e_t.
+    """
+    assert policy_graph.batch_size == 1
+    _, M_s, _ = z_starts.shape
+    H = max(1, int(horizon))
+    N_ens = critic.n_ens
+
+    with torch.no_grad():
+        g_rep = policy_graph.detach().expand_batch(M_s)
+        e_cur = e_starts[0]
+        h_cur = h_starts[0]
+        z_cur = z_starts[0]
+        p_cur = p_starts[0]
+        s_cur = s_starts[0]
+
+        z_list = [z_cur]
+        r_list: list[torch.Tensor] = []
+        c_list: list[torch.Tensor] = []
+        for _ in range(H):
+            a_cur, p_cur, s_cur = g_rep.route_step(z_cur, p_cur, s_cur, tau_r=tau_r)
+            e_next, h_next, z_next, r_hat, c_hat = wm.imagine_step(e_cur, h_cur, a_cur)
+            r_list.append(r_hat)
+            c_list.append(c_hat)
+            z_list.append(z_next)
+            e_cur, h_cur, z_cur = e_next, h_next, z_next
+
+        z_seq = torch.stack(z_list, dim=1)  # [M_s, H+1, d_z]
+        r_seq = torch.stack(r_list, dim=1)  # [M_s, H]
+        c_seq = torch.stack(c_list, dim=1)  # [M_s, H]
+
+        # Cumulative continuation weights w_0=1, w_h = prod_{j<h} c_j (zeros post-crash hallucinations)
+        w_list = [torch.ones(M_s, device=z_seq.device, dtype=z_seq.dtype)]
+        for h in range(H - 1):
+            w_list.append(w_list[-1] * c_seq[:, h].clamp(0.0, 1.0))
+        w_cont = torch.stack(w_list, dim=1)  # [M_s, H]
+
+        v_tgt_ens = target_critic.v_ensemble(z_seq)  # [M_s, H+1, N_ens]
+        v_next_flat = v_tgt_ens[:, 1:, :].transpose(1, 2).reshape(M_s * N_ens, H)
+        r_rep = r_seq.unsqueeze(1).expand(M_s, N_ens, H).reshape(M_s * N_ens, H)
+        c_rep = c_seq.unsqueeze(1).expand(M_s, N_ens, H).reshape(M_s * N_ens, H)
+        g_lam_ens = compute_lambda_returns(r_rep, c_rep, v_next_flat, gamma=gamma, lam=lam)
+        g_lam_ens = g_lam_ens.view(M_s, N_ens, H).transpose(1, 2)  # [M_s, H, N_ens]
+
+        z_flat = z_seq[:, :-1].reshape(M_s * H, -1)
+        tgt_flat = g_lam_ens.reshape(M_s * H, N_ens)
+        v_slow_flat = v_tgt_ens[:, :-1, :].reshape(M_s * H, N_ens)
+        w_flat = w_cont.reshape(M_s * H, 1)
+
+    z_drop = _apply_m_dropout(z_flat, d_e=wm.d_e, m_dropout=m_dropout, training=critic.training)
+    logits = critic.forward_logits(z_drop)  # [M_s*H, N_ens, num_bins]
+    ce_ens = critic.twohot.loss(logits, tgt_flat)  # [M_s*H, N_ens]
+
+    b_mask = (torch.rand(z_flat.shape[0], N_ens, device=z_flat.device) < bootstrap_p).to(z_flat.dtype)
+    zero_rows = b_mask.sum(dim=-1) < 0.5
+    if zero_rows.any():
+        b_mask[zero_rows, 0] = 1.0
+    bw = b_mask * w_flat
+    bw_sum = bw.sum().clamp(min=1e-6)
+    l_td = (ce_ens * bw).sum() / bw_sum
+
+    if slowreg_weight > 0.0:
+        ce_slow = critic.twohot.loss(logits, v_slow_flat)
+        l_slow = (ce_slow * bw).sum() / bw_sum
+        l_v = l_td + float(slowreg_weight) * l_slow
+    else:
+        l_v = l_td
+
+    with torch.no_grad():
+        v_pred_ens = critic.twohot.decode(logits)
+        v_mean = float(v_pred_ens.mean().item())
+        v_std = float(v_pred_ens.std(dim=-1, unbiased=False).mean().item()) if N_ens > 1 else 0.0
+
+    metrics = {
+        "l_v": float(l_v.item()),
+        "v_mean": v_mean,
+        "v_ens_std": v_std,
+        "g_lam_mean": float(tgt_flat.mean().item()),
+        "ret_scale": float(critic.ret_scale.item()),
+    }
+    return l_v, tgt_flat.mean(dim=-1).detach(), metrics
 
 
 def compute_imagination_objective(
@@ -353,7 +468,7 @@ def compute_consolidation_loss(
     rtg_seq: torch.Tensor | None = None,
     median_ret: float = -float("inf"),
     positive_adv_only: bool = True,
-    adv_thresh: float = 0.20,
+    adv_thresh: float = 0.25,
     gamma: float = 0.99,
     lam: float = 0.95,
     beta_cons: float = 0.5,

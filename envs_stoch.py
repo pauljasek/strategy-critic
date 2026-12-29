@@ -403,13 +403,21 @@ class StratifiedEpisodeBuffer:
             return -float("inf")
         return float(np.median([ep.ep_return for ep in pool]))
 
-    def _top_quartile_pool(self) -> list[EpisodeRecord]:
+    def buffer_percentile_return(self, q: float = 0.85) -> float:
+        """Scale-free quantile return P_q across the full buffer (recent + archive)."""
+        pool = self.all_episodes()
+        if not pool:
+            return -float("inf")
+        q_clamped = max(0.0, min(1.0, float(q)))
+        return float(np.quantile([ep.ep_return for ep in pool], q_clamped))
+
+    def _top_quartile_pool(self, top_frac: float = 0.10) -> list[EpisodeRecord]:
         pool = self.all_episodes()
         if len(pool) <= 4:
             return pool
         rets = np.asarray([ep.ep_return for ep in pool], dtype=np.float64)
-        q75 = float(np.quantile(rets, 0.75))
-        top = [ep for ep in pool if ep.ep_return >= q75]
+        q_cut = float(np.quantile(rets, max(0.0, min(0.99, 1.0 - float(top_frac)))))
+        top = [ep for ep in pool if ep.ep_return >= q_cut]
         return top if top else pool
 
     def sample_sequences(
@@ -422,6 +430,7 @@ class StratifiedEpisodeBuffer:
         recent_prob: float = 0.5,
         tail_frac: float = 0.0,
         top_quartile_prob: float = 0.0,
+        top_pool_frac: float = 0.10,
         gamma: float = 0.99,
     ) -> SequenceBatch:
         """Sample [B, T] contiguous sequences, packing episodes back-to-back across boundaries.
@@ -431,14 +440,14 @@ class StratifiedEpisodeBuffer:
           - The immediately following episode begins with `o_reset` (`is_first=1, is_valid_act=1`)
         When `tail_frac > 0`, that fraction of sequences anchor their initial slice to include the
         episode's final transition so sparse terminal dynamics/rewards/continuations stay well-covered.
-        When `top_quartile_prob > 0`, that fraction of sequences draw episodes from the top return
-        quartile of the buffer (100% scale-free) so rare high-return breakthroughs enter L_cons reliably.
+        When `top_quartile_prob > 0`, that fraction of sequences draw episodes from the top
+        `top_pool_frac` (default 10%, P_90 top decile) return pool of the full buffer (100% scale-free).
         """
         assert len(self) > 0, "Cannot sample from an empty StratifiedEpisodeBuffer."
         sample_ep = self.recent[0] if self.recent else self.archive[0]
         d_obs = int(sample_ep.obs.shape[-1])
         d_act = int(sample_ep.act.shape[-1])
-        top_q_pool = self._top_quartile_pool() if top_quartile_prob > 0.0 else []
+        top_q_pool = self._top_quartile_pool(top_frac=top_pool_frac) if top_quartile_prob > 0.0 else []
 
         obs_b = torch.zeros(batch_size, seq_len, d_obs, dtype=torch.float32)
         act_b = torch.zeros(batch_size, seq_len, d_act, dtype=torch.float32)

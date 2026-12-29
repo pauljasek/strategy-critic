@@ -43,6 +43,7 @@ from strategy_architect import (
 from strategy_critic import (
     LiveGraphActor,
     ValueEnsembleCritic,
+    compute_imagined_value_critic_loss,
     compute_lambda_returns,
     compute_value_critic_loss,
     optimize_graphs_adam,
@@ -752,6 +753,7 @@ def run_training(args: argparse.Namespace) -> dict:
                 lv, g_lam_v, _ = compute_value_critic_loss(
                     critic, target_critic, z_c, b_c.rew, b_c.cont, b_c.is_first,
                     gamma=cfg.gamma, lam=args.td_lambda, slowreg_weight=args.v_slowreg,
+                    d_e=wm.d_e, m_dropout=args.critic_m_dropout,
                 )
                 opt_critic.zero_grad()
                 lv.backward()
@@ -763,12 +765,12 @@ def run_training(args: argparse.Namespace) -> dict:
 
             n_graph_params = (live_actor.graph() if live_actor is not None else _new_random_graph(m_max)).num_parameters()
             print(
-                f"[v3.0.2 init] env={cfg.env_name} mode={args.mode} M={m_max} top_k={top_k} r_e={edge_rank} "
+                f"[v3.0.3 init] env={cfg.env_name} mode={args.mode} M={m_max} top_k={top_k} r_e={edge_rank} "
                 f"r_mlp={node_mlp_rank} d_s={d_s} graph_params={n_graph_params} d_e={wm.d_e} d_m={wm.d_m} "
-                f"H_wm={args.wm_train_horizon} H_imag={args.imag_horizon} beta_unc={args.beta_unc} "
-                f"lam_idm={args.lambda_idm} lam_bt={args.lambda_bt} lam_vaux={args.lambda_val_aux} "
-                f"lam_cons={args.lambda_cons} ret_scale={float(critic.ret_scale.item()):.1f} "
-                f"cold_eps={len(buf)} steps={total_env_steps}",
+                f"H_wm={args.wm_train_horizon} H_imag={args.imag_horizon} c_imag={args.critic_imag_frac:.2f}(H={args.critic_imag_horizon}) "
+                f"m_drop={args.critic_m_dropout:.2f} beta_unc={args.beta_unc} lam_idm={args.lambda_idm} lam_bt={args.lambda_bt} "
+                f"lam_vaux={args.lambda_val_aux} lam_cons={args.lambda_cons}(P{int(round(100*args.cons_gate_quantile))},adv>{args.cons_adv_thresh}) "
+                f"ret_scale={float(critic.ret_scale.item()):.1f} cold_eps={len(buf)} steps={total_env_steps}",
                 flush=True,
             )
 
@@ -859,17 +861,18 @@ def run_training(args: argparse.Namespace) -> dict:
             )
 
         def _sample_cons():
-            # SPEAR/TSIL recalibrated sampling: 50% top-quartile (all episodes incl. archive) + 50% recent + full-ep rtg
+            # Top-decile (P_90) + recent consolidation pool gated to R >= P_85 (100% scale-free) + full-ep rtg
             b_cs = buf.sample_sequences(
                 args.cons_batch_size, args.cons_seq_len, device=device,
                 recent_only=(args.cons_top_q_prob > 0.0),
                 recent_prob=args.cons_recent_prob, tail_frac=args.wm_tail_frac,
-                top_quartile_prob=args.cons_top_q_prob, gamma=cfg.gamma,
+                top_quartile_prob=args.cons_top_q_prob, top_pool_frac=args.cons_top_frac,
+                gamma=cfg.gamma,
             )
             with torch.no_grad():
                 z_cs, _, _, _ = wm.encode_sequence(b_cs.obs, b_cs.act, b_cs.is_first, use_ema=True)
-            med_ret = buf.recent_median_return() if args.cons_top_q_prob > 0.0 else -float("inf")
-            return z_cs, b_cs.act, b_cs.rew, b_cs.cont, b_cs.is_first, b_cs.is_valid_act, b_cs.ep_ret, med_ret, b_cs.rtg
+            gate_ret = buf.buffer_percentile_return(args.cons_gate_quantile) if args.cons_top_q_prob > 0.0 else -float("inf")
+            return z_cs, b_cs.act, b_cs.rew, b_cs.cont, b_cs.is_first, b_cs.is_valid_act, b_cs.ep_ret, gate_ret, b_cs.rtg
 
         def _sample_explore_noise() -> float:
             if args.explore_noise > 0.0:
@@ -897,7 +900,7 @@ def run_training(args: argparse.Namespace) -> dict:
         for it in range(start_iter, args.iterations + 1):
             it_t0 = time.time()
 
-            # 1. Update Decoder-Free SimNorm Multi-Step WorldModel (EP-IDM + pre-SimNorm L_BT + MC val_aux + k=1 post rew/cont)
+            # 1. Update Decoder-Free SimNorm Multi-Step WorldModel (EP-IDM + pre-SimNorm L_BT + MC val_aux + dual k=1 rew/cont)
             wm.train()
             wm_m: dict[str, float] = {}
             for _ in range(args.wm_steps):
@@ -916,27 +919,50 @@ def run_training(args: argparse.Namespace) -> dict:
                 opt_wm.step()
                 wm.sync_ema(tau=args.wm_ema_tau)
 
-            # 2. Update 5-Ensemble Symlog Two-Hot Value Critic V_psi(z) via Real TD(lambda) + DreamerV3 slowreg
+            # 2. Update 5-Ensemble Symlog Two-Hot Value Critic V_psi(z): 75% On-Policy Imagined + 25% Real TD(lambda) + m_t dropout
             wm.eval()
             critic.train()
             cr_m: dict[str, float] = {}
-            for _ in range(args.critic_steps):
-                b_c = buf.sample_sequences(
-                    args.critic_batch_size, args.critic_seq_len, device=device,
-                    recent_prob=args.critic_recent_prob, tail_frac=args.wm_tail_frac, gamma=cfg.gamma,
+            pi_eval: StrategyGraph | None = (
+                live_actor.graph()
+                if (live_actor is not None and not is_arch_only)
+                else (elites[0].graph.to(device) if elites else None)
+            )
+            imag_frac = max(0.0, min(1.0, float(args.critic_imag_frac)))
+            for c_step in range(args.critic_steps):
+                use_imag = (
+                    (pi_eval is not None)
+                    and (imag_frac > 0.0)
+                    and (int(math.floor((c_step + 1) * imag_frac + 1e-9)) > int(math.floor(c_step * imag_frac + 1e-9)))
                 )
-                with torch.no_grad():
-                    z_c, _, _, _ = wm.encode_sequence(b_c.obs, b_c.act, b_c.is_first, use_ema=True)
-                lv, g_lam_v, cr_m = compute_value_critic_loss(
-                    critic, target_critic, z_c, b_c.rew, b_c.cont, b_c.is_first,
-                    gamma=cfg.gamma, lam=args.td_lambda, slowreg_weight=args.v_slowreg,
-                )
+                if use_imag:
+                    assert pi_eval is not None
+                    e_ci, h_ci, z_ci, p_ci, s_ci = sample_imagination_starts(
+                        buf, wm, pi_eval, m_start=args.critic_batch_size, tail_frac=0.15, device=device
+                    )
+                    lv, g_lam_v, cr_m = compute_imagined_value_critic_loss(
+                        wm, critic, target_critic, pi_eval, e_ci, h_ci, z_ci, p_ci, s_ci,
+                        horizon=args.critic_imag_horizon, gamma=cfg.gamma, lam=args.td_lambda,
+                        slowreg_weight=args.v_slowreg, m_dropout=args.critic_m_dropout,
+                    )
+                else:
+                    b_c = buf.sample_sequences(
+                        args.critic_batch_size, args.critic_seq_len, device=device,
+                        recent_prob=args.critic_recent_prob, tail_frac=args.wm_tail_frac, gamma=cfg.gamma,
+                    )
+                    with torch.no_grad():
+                        z_c, _, _, _ = wm.encode_sequence(b_c.obs, b_c.act, b_c.is_first, use_ema=True)
+                    lv, g_lam_v, cr_m = compute_value_critic_loss(
+                        critic, target_critic, z_c, b_c.rew, b_c.cont, b_c.is_first,
+                        gamma=cfg.gamma, lam=args.td_lambda, slowreg_weight=args.v_slowreg,
+                        d_e=wm.d_e, m_dropout=args.critic_m_dropout,
+                    )
+                    critic.update_ret_scale(g_lam_v, sync_target=target_critic)
                 opt_critic.zero_grad()
                 lv.backward()
                 torch.nn.utils.clip_grad_norm_(critic.parameters(), 10.0)
                 opt_critic.step()
                 soft_update_target(critic, target_critic, tau=args.critic_tau)
-                critic.update_ret_scale(g_lam_v, sync_target=target_critic)
 
             # 3 & 4 & 5: Policy Synthesis + Decoupled Deployment + Seed-Free Archive
             critic.eval()
@@ -1435,7 +1461,7 @@ def run_training(args: argparse.Namespace) -> dict:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Strategy Critic v3.0.2 High-Capacity Trainer")
+    p = argparse.ArgumentParser(description="Strategy Critic v3.0.3 High-Capacity Trainer")
     p.add_argument("--env", type=str, default="LunarLanderContinuous-v3")
     p.add_argument("--mode", type=str, default="adam_only", choices=["adam_only", "architect_polish", "architect_only"])
     p.add_argument("--enable-gust", action="store_true")
@@ -1459,27 +1485,32 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--wm-train-horizon", type=int, default=4)
     p.add_argument("--wm-gamma", type=float, default=0.8)
     p.add_argument("--l-coord-weight", type=float, default=0.1)
-    p.add_argument("--lambda-idm", type=float, default=3.0)
+    p.add_argument("--lambda-idm", type=float, default=4.0)
     p.add_argument("--lambda-bt", type=float, default=1.0)
-    p.add_argument("--lambda-val-aux", type=float, default=0.5)
+    p.add_argument("--lambda-val-aux", type=float, default=0.1)
     p.add_argument("--wm-ema-tau", type=float, default=0.99)
     p.add_argument("--wm-tail-frac", type=float, default=0.25)
 
-    # Behavioral Strategy Critic (5-Ensemble Symlog Two-Hot V_psi(z) + slowreg + pessimistic ensemble)
+    # Behavioral Strategy Critic (5-Ensemble Symlog Two-Hot V_psi(z) + hybrid imagined TD(lambda) + m_t dropout)
     p.add_argument("--d-c", type=int, default=128)
     p.add_argument("--n-ens", type=int, default=5)
     p.add_argument("--val-bins", type=int, default=101)
     p.add_argument("--td-lambda", type=float, default=0.95)
     p.add_argument("--v-slowreg", type=float, default=1.0)
+    p.add_argument("--critic-imag-frac", type=float, default=0.75, help="Fraction of critic steps on clean on-policy imagined rollouts (0=pure real)")
+    p.add_argument("--critic-imag-horizon", type=int, default=10)
+    p.add_argument("--critic-m-dropout", type=float, default=0.5, help="POMDP m_t modality dropout during critic training")
     p.add_argument("--imag-horizon", type=int, default=5)
     p.add_argument("--s-particles", type=int, default=1)
     p.add_argument("--beta-unc", type=float, default=0.25)
     p.add_argument("--lambda-load", type=float, default=0.01)
 
-    # Recalibrated Advantage-Weighted Real Consolidation (SPEAR/TSIL, 1-flag ablatable via --lambda-cons 0.0)
-    p.add_argument("--lambda-cons", type=float, default=0.20)
+    # Recalibrated Advantage-Weighted Real Consolidation (P_90 pool + P_85 gate, 1-flag ablatable via --lambda-cons 0.0)
+    p.add_argument("--lambda-cons", type=float, default=0.15)
     p.add_argument("--beta-cons", type=float, default=0.5)
-    p.add_argument("--cons-adv-thresh", type=float, default=0.20)
+    p.add_argument("--cons-adv-thresh", type=float, default=0.25)
+    p.add_argument("--cons-gate-quantile", type=float, default=0.85)
+    p.add_argument("--cons-top-frac", type=float, default=0.10)
     p.add_argument("--cons-batch-size", type=int, default=16)
     p.add_argument("--cons-seq-len", type=int, default=32)
     p.add_argument("--cons-recent-prob", type=float, default=0.5)
