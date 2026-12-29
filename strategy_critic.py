@@ -199,10 +199,23 @@ class PopArtTQCStrategyCritic(nn.Module):
         *,
         raw_nodes: torch.Tensor | None = None,
         g_raw_mean: torch.Tensor | None = None,
+        struct_grad_scale: float = 1.0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Evaluate quantile heads given pre-encoded `(H_nodes, g_G)` (avoids redundant GT passes)."""
+        """Evaluate quantile heads given pre-encoded `(H_nodes, g_G)` with optional structural-gradient gate.
+
+        At `struct_grad_scale = alpha_q = 0.0`, `g_G` and `g_active` are detached so G receives
+        100% exact TQC action gradients dQ/da_h with zero F_psi critic-hacking; as `alpha_q -> 1.0`,
+        structural gradients dQ/d(g_G, g_active) unlock smoothly.
+        """
         g_active = torch.einsum("bm,bmd->bd", p_t, H_nodes)
-        inp = torch.cat([z_t, a_t, g_G, g_active], dim=-1)
+        if struct_grad_scale < 1.0:
+            a_s = max(0.0, float(struct_grad_scale))
+            g_G_opt = a_s * g_G + (1.0 - a_s) * g_G.detach()
+            g_act_opt = a_s * g_active + (1.0 - a_s) * g_active.detach()
+        else:
+            g_G_opt = g_G
+            g_act_opt = g_active
+        inp = torch.cat([z_t, a_t, g_G_opt, g_act_opt], dim=-1)
         q_learned = torch.stack([out(tr(inp)) for tr, out in zip(self.q_trunks, self.q_outs)], dim=1)
         q_norm = q_learned + self._frozen_prior(
             z_t, a_t, p_t, G, raw_nodes=raw_nodes, g_raw_mean=g_raw_mean
@@ -220,10 +233,14 @@ class PopArtTQCStrategyCritic(nn.Module):
         a_t: torch.Tensor,
         p_t: torch.Tensor,
         G: StrategyGraph,
+        *,
+        struct_grad_scale: float = 1.0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Conditioned on post-routing p_t (the Markovian graph state governing t+1 onward)."""
         H_nodes, g_G = self.encode_graph_nodes(G)
-        return self.forward_quantiles_from_encoded(z_t, a_t, p_t, G, H_nodes, g_G)
+        return self.forward_quantiles_from_encoded(
+            z_t, a_t, p_t, G, H_nodes, g_G, struct_grad_scale=struct_grad_scale
+        )
 
     def truncated_or_cvar(
         self,
@@ -236,7 +253,6 @@ class PopArtTQCStrategyCritic(nn.Module):
         atoms, _ = q_real.reshape(B, -1).sort(dim=-1)  # [B, N_ens * K_quant]
         n_total = atoms.shape[-1]
         if isinstance(alpha_cvar, torch.Tensor):
-            # Per-batch alpha_cvar tensor [B]
             out = []
             for i in range(B):
                 ac = float(alpha_cvar[i].item())
@@ -279,16 +295,17 @@ class PopArtTQCStrategyCritic(nn.Module):
         z_next: torch.Tensor,
         gamma: float = 0.99,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Exact unbiased telescoping decomposition of rollout surprise:
-            Delta_pol = Q_ref(z_t, a_t) - V_ref_mean(z_t)
-            Delta_env = r_t + gamma * c_t * V_ref_mean(z_{t+1}) - Q_ref(z_t, a_t)
-        Returns (delta_pol, delta_env, v_mean_t).
+        """Exact unbiased telescoping decomposition using consistent V_ref_min (matching Q_ref target):
+            Delta_pol = Q_ref(z_t, a_t) - V_ref_min(z_t)
+            Delta_env = r_t + gamma * c_t * V_ref_min(z_{t+1}) - Q_ref(z_t, a_t)
+        Preserves E[Delta_env | z_t, a_t] = 0 and Delta_pol + Delta_env = delta_t.
+        Returns (delta_pol, delta_env, v_min_t).
         """
-        q_ref_t, v_mean_t, _ = self.ref_values(z_t, a_t)
-        _, v_mean_next, _ = self.ref_values(z_next, torch.zeros_like(a_t))
-        delta_pol = q_ref_t - v_mean_t
-        delta_env = r_t + gamma * c_t * v_mean_next - q_ref_t
-        return delta_pol, delta_env, v_mean_t
+        q_ref_t, _, v_min_t = self.ref_values(z_t, a_t)
+        _, _, v_min_next = self.ref_values(z_next, torch.zeros_like(a_t))
+        delta_pol = q_ref_t - v_min_t
+        delta_env = r_t + gamma * c_t * v_min_next - q_ref_t
+        return delta_pol, delta_env, v_min_t
 
 
 def quantile_huber_loss(

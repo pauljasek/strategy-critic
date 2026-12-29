@@ -87,6 +87,29 @@ def pearson_corr(x: list[float], y: list[float]) -> float:
     return float(np.corrcoef(ax, ay)[0, 1])
 
 
+def pack_episodes(
+    episodes: list[EpisodeRecord],
+    max_len: int,
+    d_obs: int,
+    d_act: int,
+    device: torch.device | str,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pack a list of EpisodeRecords into zero-padded [B, T, ...] tensors."""
+    B = len(episodes)
+    t_len = max(1, min(max_len, max(ep.obs.shape[0] for ep in episodes)))
+    obs = torch.zeros(B, t_len, d_obs, device=device)
+    act = torch.zeros(B, t_len, d_act, device=device)
+    fir = torch.zeros(B, t_len, device=device)
+    val = torch.zeros(B, t_len, device=device)
+    for i, ep in enumerate(episodes):
+        take = min(t_len, ep.obs.shape[0])
+        obs[i, :take] = ep.obs[:take].to(device)
+        act[i, :take] = ep.act[:take].to(device)
+        fir[i, :take] = ep.is_first[:take].to(device)
+        val[i, :take] = ep.is_valid_act[:take].to(device)
+    return obs, act, fir, val
+
+
 def sample_imagination_starts(
     buf: StratifiedEpisodeBuffer,
     wm_ema: WorldMotorSubstrate,
@@ -102,7 +125,7 @@ def sample_imagination_starts(
     """Sample M_start independent buffer states (50% uniform, 50% prioritized by |d_pol|/S + sigma_epi/S)
     and warm up graph routing state p_{-1} over the preceding `warmup_steps` real frames.
 
-    Returns (h_start [B, M_start, d_h], w_start [B, M_start, d_w],
+    Returns (h_start [B, M_start, d_h], e_start [B, M_start, d_e],
              z_start [B, M_start, d_z], p_start [B, M_start, M]).
     """
     B = graphs.batch_size
@@ -112,9 +135,10 @@ def sample_imagination_starts(
     s_ret = max(float(critic.ret_popart.scale.item()), 1e-2)
 
     with torch.no_grad():
-        z_seq, h_seq, w_seq, _, _, _, _ = wm_ema.encode_sequence(seq.obs, seq.act, seq.is_first)
+        z_seq, h_seq, _, _, e_seq, _, _ = wm_ema.encode_sequence(
+            seq.obs, seq.act, seq.is_first, compute_dynamics=False
+        )
         t_idx = warmup_steps
-        # Compute priority score |Delta_pol|/S + sigma_epi/S (using first graph as representative probe)
         d_pol, _, _ = critic.compute_blame_signals(
             z_seq[:, t_idx],
             seq.act[:, t_idx],
@@ -124,8 +148,12 @@ def sample_imagination_starts(
             gamma=gamma,
         )
         g_probe = graphs.slice_single(0).expand_batch(n_pool)
-        _, p_seq_probe = g_probe.route_sequence(z_seq[:, : t_idx + 1], is_first=seq.is_first[:, : t_idx + 1], tau_r=tau_r)
-        _, _, _, sig_epi = critic.forward_quantiles(z_seq[:, t_idx], seq.act[:, t_idx], p_seq_probe[:, t_idx], g_probe)
+        _, p_seq_probe = g_probe.route_sequence(
+            z_seq[:, : t_idx + 1], is_first=seq.is_first[:, : t_idx + 1], tau_r=tau_r
+        )
+        _, _, _, sig_epi = critic.forward_quantiles(
+            z_seq[:, t_idx], seq.act[:, t_idx], p_seq_probe[:, t_idx], g_probe
+        )
         prio = (d_pol.abs() + sig_epi) / s_ret
 
         n_unif = m_start // 2
@@ -134,25 +162,22 @@ def sample_imagination_starts(
         _, top_idx = torch.topk(prio, k=min(n_prio, n_pool))
         sel = torch.cat([unif_idx, top_idx], dim=0)[:m_start]
 
-        # Extract selected warmup sequences [M_start, warmup_steps + 1, ...]
-        z_sel = z_seq[sel, : t_idx + 1]        # [M_start, W+1, d_z]
-        first_sel = seq.is_first[sel, : t_idx + 1]  # [M_start, W+1]
+        z_sel = z_seq[sel, : t_idx + 1]
+        first_sel = seq.is_first[sel, : t_idx + 1]
 
         h_s = h_seq[sel, t_idx].unsqueeze(0).expand(B, -1, -1).contiguous()
-        w_s = w_seq[sel, t_idx].unsqueeze(0).expand(B, -1, -1).contiguous()
+        e_s = e_seq[sel, t_idx].unsqueeze(0).expand(B, -1, -1).contiguous()
         z_s = z_seq[sel, t_idx].unsqueeze(0).expand(B, -1, -1).contiguous()
 
-        # Warm up p_{-1} for each candidate graph over the 4 preceding real frames (0 .. warmup_steps - 1)
-        g_rep = graphs.repeat_interleave(m_start)  # [B * M_start, M, ...]
+        g_rep = graphs.repeat_interleave(m_start)
         z_warm = z_sel[:, :warmup_steps].unsqueeze(0).expand(B, -1, -1, -1).reshape(B * m_start, warmup_steps, -1)
         f_warm = first_sel[:, :warmup_steps].unsqueeze(0).expand(B, -1, -1).reshape(B * m_start, warmup_steps)
         _, p_warm = g_rep.route_sequence(z_warm, is_first=f_warm, tau_r=tau_r)
-        p_prev = p_warm[:, -1]  # [B * M_start, M]
-        # Reset p_{-1} = 0 if target frame t_idx itself is_first == 1
+        p_prev = p_warm[:, -1]
         reset_t = (1.0 - first_sel[:, t_idx]).unsqueeze(0).expand(B, -1).reshape(B * m_start, 1)
         p_s = (p_prev * reset_t).view(B, m_start, graphs.m_max).contiguous()
 
-    return h_s, w_s, z_s, p_s
+    return h_s, e_s, z_s, p_s
 
 
 def inner_loop_adam_optimize(
@@ -403,16 +428,16 @@ def compute_architect_context_sensitivity(
 def build_stance_batch(n: int, device: torch.device | str = "cpu") -> torch.Tensor:
     """Generate diverse stances [beta_opt, alpha_cvar, lambda_pars] spanning safe/balanced/exploratory.
 
-    lambda_pars is scaled to [0.0, 0.005] so usage-entropy parsimony gently prunes redundant chains
-    without overpowering 4-step normalized J_imag gradients and collapsing graphs to 1 node.
+    lambda_pars multiplies normalized usage entropy H(p_bar) / ln(M_max) in [0, 1],
+    so [0.0, 0.025] stays scale-invariant across any slot count M_max without premature 1-node collapse.
     """
     presets = [
-        (0.0, 1.0, 0.001),    # balanced TQC
-        (-0.25, 0.25, 0.002), # risk-averse CVaR_0.25
+        (0.0, 1.0, 0.005),    # balanced TQC + gentle parsimony
+        (-0.25, 0.25, 0.010), # risk-averse CVaR_0.25
         (0.30, 1.0, 0.0),     # optimistic exploration (no parsimony drag)
-        (0.0, 0.5, 0.005),    # parsimonious + lower-half CVaR
-        (0.15, 1.0, 0.002),   # mild exploration + light parsimony
-        (-0.15, 0.2, 0.003),  # conservative CVaR_0.2
+        (0.0, 0.5, 0.020),    # parsimonious + lower-half CVaR
+        (0.15, 1.0, 0.005),   # mild exploration + gentle parsimony
+        (-0.15, 0.2, 0.015),  # conservative CVaR_0.2
     ]
     rows = [presets[i % len(presets)] for i in range(n)]
     return torch.tensor(rows, dtype=torch.float32, device=device)
@@ -559,26 +584,36 @@ def run_training(args: argparse.Namespace) -> dict:
     s_rew_0 = wm.rew_popart.init_from_targets(init_rews, sync_peers=[wm_ema.rew_popart])
     s_ret_0 = critic.ret_popart.init_from_targets(init_rtgs, sync_peers=[target_critic.ret_popart])
 
-    # Warm up W_theta briefly on cold-start episodes before first graph rollout
+    # Step 0: Cold-Start WM warmup (l_coord = 0, l_anchor = 0, wm_lr = args.wm_lr) + hard-sync wm_ema once
     wm.train()
     for _ in range(args.wm_warmup_steps):
         batch = buf.sample_sequences(args.wm_batch_size, args.wm_seq_len, device=device, gamma=cfg.gamma)
         opt_wm.zero_grad()
-        loss_w, _ = compute_world_motor_loss(wm, wm_ema, batch, segment_lengths=seg_lengths)
+        loss_w, _ = compute_world_motor_loss(
+            wm, wm_ema, batch,
+            coord_anchor_w=0.0,
+            anchor_w=0.0,
+            val_aux_w=0.0,
+            segment_lengths=seg_lengths,
+        )
         loss_w.backward()
         torch.nn.utils.clip_grad_norm_(wm.parameters(), 10.0)
         opt_wm.step()
         soft_update_ema(wm, wm_ema, tau=0.99)
-    # Hard-sync wm_ema once after cold-start warmup (no StrategyGraphs exist yet to drift)
+    # Hard-sync wm_ema once after Step 0 warmup (no StrategyGraphs exist yet) & drop online wm_lr to 3e-4
     wm_ema.load_state_dict(wm.state_dict())
+    for pg in opt_wm.param_groups:
+        pg["lr"] = args.wm_online_lr
 
-    # Cold-start warmup of policy-agnostic Q_ref & V_ref so early J_imag V_ref_min is calibrated
+    # Cold-start warmup of Q_ref & 3-head V_ref (tau=0.7, V_ref_min backup) + hard-sync target_critic
     critic.train()
     wm_ema.eval()
     for _ in range(max(20, args.critic_steps * 2)):
         seq_c = buf.sample_sequences(args.critic_batch_size, 8, device=device, gamma=cfg.gamma)
         with torch.no_grad():
-            z_c, _, _, _, _, _, _ = wm_ema.encode_sequence(seq_c.obs, seq_c.act, seq_c.is_first)
+            z_c, _, _, _, _, _, _ = wm_ema.encode_sequence(
+                seq_c.obs, seq_c.act, seq_c.is_first, compute_dynamics=False
+            )
         valid_c = (1.0 - seq_c.is_first[:, 1:]) > 0.5
         if valid_c.any():
             l_ref, _, _ = compute_ref_iql_loss(
@@ -610,7 +645,7 @@ def run_training(args: argparse.Namespace) -> dict:
     print(
         f"[init] env={cfg.env_name} mode={args.mode} blame={args.blame_mode} "
         f"n_quant={args.n_quant} segs={seg_lengths} beh={args.use_beh_supervision} "
-        f"s_rew={s_rew_0:.3f} s_ret={s_ret_0:.3f} cold_eps={len(buf)}",
+        f"d_e={wm.d_e} d_z={wm.d_z} s_rew={s_rew_0:.3f} s_ret={s_ret_0:.3f} cold_eps={len(buf)}",
         flush=True,
     )
 
@@ -621,30 +656,24 @@ def run_training(args: argparse.Namespace) -> dict:
         it_t0 = time.time()
 
         # ==============================================================
-        # Step 1: Update W_theta + wm_ema + Elite Drift Sync
+        # Step 1: Update W_theta + wm_ema (tau=0.995) + Elite Drift Sync
         # ==============================================================
         wm.train()
         wm_metrics_last: dict[str, float] = {}
         for _ in range(args.wm_steps):
             batch = buf.sample_sequences(args.wm_batch_size, args.wm_seq_len, device=device, gamma=cfg.gamma)
-            # Optional gentle behavioral anchor on active elites
             elite_anchor = None
             elites_with_eps = [el for el in elites if el.episodes]
             if elites_with_eps:
                 k_anc = min(4, len(elites_with_eps))
                 picked = random.sample(elites_with_eps, k_anc)
-                anc_len = min(32, args.wm_seq_len)
-                obs_a = torch.zeros(k_anc, anc_len, cfg.d_obs, device=device)
-                act_a = torch.zeros(k_anc, anc_len, cfg.d_act, device=device)
-                fir_a = torch.zeros(k_anc, anc_len, device=device)
-                val_a = torch.zeros(k_anc, anc_len, device=device)
-                for j, el in enumerate(picked):
-                    ep = random.choice(el.episodes)
-                    take = min(anc_len, ep.obs.shape[0])
-                    obs_a[j, :take] = ep.obs[:take].to(device)
-                    act_a[j, :take] = ep.act[:take].to(device)
-                    fir_a[j, :take] = ep.is_first[:take].to(device)
-                    val_a[j, :take] = ep.is_valid_act[:take].to(device)
+                obs_a, act_a, fir_a, val_a = pack_episodes(
+                    [random.choice(el.episodes) for el in picked],
+                    min(32, args.wm_seq_len),
+                    cfg.d_obs,
+                    cfg.d_act,
+                    device,
+                )
                 el_g_cat = StrategyGraph.cat([el.graph for el in picked]).to(device)
                 elite_anchor = (el_g_cat, obs_a, act_a, fir_a, val_a)
 
@@ -654,12 +683,16 @@ def run_training(args: argparse.Namespace) -> dict:
                 wm_ema,
                 batch,
                 elite_anchor=elite_anchor,
+                val_aux_target_critic=target_critic,
+                coord_anchor_w=0.1,
+                anchor_w=0.2,
+                val_aux_w=0.25,
                 segment_lengths=seg_lengths,
             )
             loss_w.backward()
             torch.nn.utils.clip_grad_norm_(wm.parameters(), 10.0)
             opt_wm.step()
-            soft_update_ema(wm, wm_ema, tau=0.99)
+            soft_update_ema(wm, wm_ema, tau=args.wm_tau_ema)
 
         # Check anchored elites for coordinate drift; run 2 local sync steps on any drifted elite
         n_synced = 0
@@ -838,8 +871,9 @@ def run_training(args: argparse.Namespace) -> dict:
                 "ret_scale": float(critic.ret_popart.scale.item()),
             }
 
-        # Blend step-H terminal bootstrap from conservative V_ref_min -> Q_psi as ema_oos_r calibrates
-        alpha_q_blend = max(0.0, min(1.0, (ema_oos_r - 0.10) / 0.40)) if it >= 2 else 0.0
+        # Structural-gradient gate alpha_q: 0.0 -> 1.0 as ema_oos_r climbs from 0.20 -> 0.60
+        # (At alpha_q=0, Q_psi is STILL evaluated across h=0..4 with 100% action gradients dQ/da_h!)
+        alpha_q_blend = max(0.0, min(1.0, (ema_oos_r - 0.20) / 0.40)) if it >= 2 else 0.0
 
         # ==============================================================
         # Step 3: Update A_phi (if enabled)
@@ -862,7 +896,6 @@ def run_training(args: argparse.Namespace) -> dict:
                     opt_arch.zero_grad()
                     total_arch_loss = torch.zeros((), device=device)
 
-                    # 3a. Real-Data Behavioral Supervision (L_beh): Blank Compilation + AWR
                     if args.use_beh_supervision:
                         # (1) Blank Compilation: (blank_init(), tau_any) -> tau_any (active from iter 1)
                         b_comp = min(4, len(buf))
@@ -874,20 +907,11 @@ def run_training(args: argparse.Namespace) -> dict:
                             device=device, gamma=cfg.gamma, max_len=64,
                             blame_mode=args.blame_mode, ref_mean_return=ref_ret_mean,
                         )
-                        # Pack target sequences from the exact episodes being compiled
-                        t_len = min(64, max(ep.ep_len for ep in comp_eps))
-                        t_obs = torch.zeros(b_comp, t_len, cfg.d_obs, device=device)
-                        t_act = torch.zeros(b_comp, t_len, cfg.d_act, device=device)
-                        t_fir = torch.zeros(b_comp, t_len, device=device)
-                        t_val = torch.zeros(b_comp, t_len, device=device)
-                        for bi, ep in enumerate(comp_eps):
-                            take = min(t_len, ep.obs.shape[0])
-                            t_obs[bi, :take] = ep.obs[:take].to(device)
-                            t_act[bi, :take] = ep.act[:take].to(device)
-                            t_fir[bi, :take] = ep.is_first[:take].to(device)
-                            t_val[bi, :take] = ep.is_valid_act[:take].to(device)
+                        t_obs, t_act, t_fir, t_val = pack_episodes(comp_eps, 64, cfg.d_obs, cfg.d_act, device)
                         with torch.no_grad():
-                            t_z, _, _, _, _, _, _ = wm_ema.encode_sequence(t_obs, t_act, t_fir)
+                            t_z, _, _, _, _, _, _ = wm_ema.encode_sequence(
+                                t_obs, t_act, t_fir, compute_dynamics=False
+                            )
 
                         l_comp, m_comp = compute_behavioral_supervision_loss(
                             architect, wm_ema, g_blank, telem_c, st_comp,
@@ -908,20 +932,13 @@ def run_training(args: argparse.Namespace) -> dict:
                                 device=device, gamma=cfg.gamma, max_len=64,
                                 blame_mode=args.blame_mode, ref_mean_return=ref_ret_mean,
                             )
-                            w_eps = [pr.winner_ep for pr in pairs]
-                            w_len = min(64, max(ep.ep_len for ep in w_eps))
-                            w_obs = torch.zeros(b_awr, w_len, cfg.d_obs, device=device)
-                            w_act = torch.zeros(b_awr, w_len, cfg.d_act, device=device)
-                            w_fir = torch.zeros(b_awr, w_len, device=device)
-                            w_val = torch.zeros(b_awr, w_len, device=device)
-                            for bi, ep in enumerate(w_eps):
-                                take = min(w_len, ep.obs.shape[0])
-                                w_obs[bi, :take] = ep.obs[:take].to(device)
-                                w_act[bi, :take] = ep.act[:take].to(device)
-                                w_fir[bi, :take] = ep.is_first[:take].to(device)
-                                w_val[bi, :take] = ep.is_valid_act[:take].to(device)
+                            w_obs, w_act, w_fir, w_val = pack_episodes(
+                                [pr.winner_ep for pr in pairs], 64, cfg.d_obs, cfg.d_act, device
+                            )
                             with torch.no_grad():
-                                w_z, _, _, _, _, _, _ = wm_ema.encode_sequence(w_obs, w_act, w_fir)
+                                w_z, _, _, _, _, _, _ = wm_ema.encode_sequence(
+                                    w_obs, w_act, w_fir, compute_dynamics=False
+                                )
                             s_ret_now = max(float(critic.ret_popart.scale.item()), 1e-2)
                             advs = torch.tensor(
                                 [pr.advantage / s_ret_now for pr in pairs], device=device, dtype=torch.float32
@@ -936,7 +953,7 @@ def run_training(args: argparse.Namespace) -> dict:
                             total_arch_loss = total_arch_loss + l_awr
                             arch_metrics["l_awr"] = m_awr["l_beh"]
 
-                    # 3b. Stochastic Particle Imagination (J_imag)
+                    # 3b. Unified Multi-Horizon Stochastic Particle Imagination (G^(0..H))
                     b_im = 4
                     draft_list: list[StrategyGraph] = []
                     ev_eps: list[EpisodeRecord] = []
@@ -966,13 +983,13 @@ def run_training(args: argparse.Namespace) -> dict:
                         g_draft_im, telem_i, st_im,
                         traj_frames=frames_i, traj_mask=mask_i, rel_ret=rret_i, peer_G=peer_g,
                     )
-                    h_s, w_s, z_s, p_s = sample_imagination_starts(
+                    h_s, e_s, z_s, p_s = sample_imagination_starts(
                         buf, wm_ema, critic, g_prop.detach(),
                         m_start=cfg.m_start, gamma=cfg.gamma, device=device,
                     )
                     rec_grads = (a_step == args.arch_steps - 1)
                     j_im, m_im = compute_imagination_objective(
-                        wm, critic, g_prop, h_s, w_s, z_s, p_s, st_im,
+                        wm, critic, g_prop, h_s, e_s, z_s, p_s, st_im,
                         gamma=cfg.gamma, horizon=cfg.imag_horizon, s_particles=cfg.s_particles,
                         alpha_q_blend=alpha_q_blend, record_step_grad_norms=rec_grads,
                     )
@@ -991,7 +1008,6 @@ def run_training(args: argparse.Namespace) -> dict:
                         if not k.startswith("_"):
                             arch_metrics[k] = v
 
-                # Measure A1 context sensitivity on two distinct episodes
                 if len(buf) >= 2:
                     ep_pair = buf.sample_episodes(2)
                     g_ref = elites[0].graph if elites else StrategyGraph.blank_init(1, m_max, d_z, d_u)
@@ -1011,7 +1027,6 @@ def run_training(args: argparse.Namespace) -> dict:
         n_pool_gen = max(args.portfolio_size * 2, args.portfolio_size + 2)
         gen_stances = build_stance_batch(n_pool_gen, device=device)
 
-        # Build draft seeds across diverse n_active in [2, M_max] and current elites
         seed_graphs: list[StrategyGraph] = []
         parent_map: list[EliteEntry | None] = []
         n_active_grid = np.linspace(2, m_max, num=max(2, n_pool_gen)).round().astype(int).tolist()
@@ -1028,7 +1043,6 @@ def run_training(args: argparse.Namespace) -> dict:
         seed_batch = StrategyGraph.cat(seed_graphs)
 
         if args.mode == "adam_only":
-            # A1a Control: inner-loop Adam directly on (K, U, E, b) with .canonicalize_() every step
             cand_batch, cand_scores_t, _ = inner_loop_adam_optimize(
                 wm, wm_ema, critic, buf, seed_batch, gen_stances,
                 n_steps=args.n_opt, lr=args.adam_opt_lr,
@@ -1036,7 +1050,6 @@ def run_training(args: argparse.Namespace) -> dict:
                 alpha_q_blend=alpha_q_blend, gamma=cfg.gamma, device=device,
             )
         else:
-            # Generate A_phi drafts from seed graphs + evidence + optional peer
             assert architect is not None
             architect.eval()
             ev_list = [
@@ -1068,7 +1081,6 @@ def run_training(args: argparse.Namespace) -> dict:
         cand_list = [cand_batch.slice_single(i).to("cpu") for i in range(n_pool_gen)]
         pred_scores = [float(cand_scores_t[i].item()) for i in range(n_pool_gen)]
 
-        # Always include top incumbent elite in the selection pool for apples-to-apples CRN racing
         if elites:
             cand_list.insert(0, elites[0].graph.clone())
             pred_scores.insert(0, max(pred_scores) + 1e-3)
@@ -1078,12 +1090,10 @@ def run_training(args: argparse.Namespace) -> dict:
             wm_ema, buf, cand_list, pred_scores,
             k_select=args.portfolio_size, device=device,
         )
-        # Keep non-selected candidates in unexecuted pool (for <=20% off-policy critic TD diversity)
         unexecuted_pool = [cand_list[i] for i in range(len(cand_list)) if i not in set(sel_indices)][:16]
 
         portfolio = [cand_list[i] for i in sel_indices]
         port_parents = [parent_map[i] for i in sel_indices]
-        # Preserve incumbent policy_id when elites[0] is re-evaluated to update its empirical return cleanly
         incumbent_id = elites[0].policy_id if elites else -1
         policy_ids = []
         for idx_sel in sel_indices:
@@ -1093,13 +1103,11 @@ def run_training(args: argparse.Namespace) -> dict:
                 policy_ids.append(next_policy_id)
                 next_policy_id += 1
 
-        # Evaluate stance-free critic Q_mean BEFORE rollouts for unbiased OOS_r calibration
         critic.eval()
         port_critic_preds = evaluate_critic_neutral_scores(
             wm_ema, critic, buf, portfolio, n_init_states=8, device=device
         )
 
-        # Adaptive 2-stage CRN racing (deterministic a_mu)
         crn_results = crn_panel.evaluate_portfolio(
             wm_ema,
             portfolio,
@@ -1109,7 +1117,6 @@ def run_training(args: argparse.Namespace) -> dict:
             device=device,
         )
 
-        # Ingest all CRN episodes + update OOS critic correlation, elites, and AWR pairs
         emp_returns_all: list[float] = []
         recent_crn_eval = []
         elite_by_id = {e.policy_id: e for e in elites}
@@ -1118,7 +1125,6 @@ def run_training(args: argparse.Namespace) -> dict:
             emp_returns_all.append(res.mean_return)
             recent_crn_eval.append((portfolio[idx_p], res.mean_return))
 
-            # Record real CRN promotions for AWR supervision
             par = port_parents[idx_p]
             if par is not None and par.episodes and res.advanced_to_stage2 and res.policy_id != par.policy_id:
                 adv = res.mean_return - par.mean_return
@@ -1135,10 +1141,8 @@ def run_training(args: argparse.Namespace) -> dict:
                     if len(awr_queue) > 64:
                         awr_queue.pop(0)
 
-            # Consider Stage 2 evaluated candidates for the anchored elite archive
             if res.advanced_to_stage2:
                 if res.policy_id in elite_by_id:
-                    # Smoothly refresh re-evaluated incumbent's empirical return across seed panels
                     existing = elite_by_id[res.policy_id]
                     existing.mean_return = 0.5 * existing.mean_return + 0.5 * res.mean_return
                     existing.cvar_02 = 0.5 * existing.cvar_02 + 0.5 * res.cvar(0.2)
@@ -1155,7 +1159,6 @@ def run_training(args: argparse.Namespace) -> dict:
                         )
                     )
 
-        # Retain top ~16 anchored elites sorted by CRN mean return
         elites.sort(key=lambda e: e.mean_return, reverse=True)
         elites = elites[:16]
 
@@ -1167,28 +1170,24 @@ def run_training(args: argparse.Namespace) -> dict:
         if math.isfinite(oos_r):
             ema_oos_r = oos_r if it == 1 else (0.75 * ema_oos_r + 0.25 * oos_r)
 
-        # Dedicated action-noisy exploration slice (substrate expansion)
-        # Mix noisy elites with occasional fresh mixed-motor exploration so action deadzones never trap the buffer
+        # Unified log-uniform action-noisy exploration slice (sigma ~ LogUniform[0.1, 0.8])
         env_exp = env_factory()
         try:
             for e_i in range(args.explore_episodes):
                 exp_seed = args.seed * 50000 + it * 100 + e_i
-                if args.explore_episodes >= 2 and e_i == args.explore_episodes - 1:
-                    ep_exp = rollout_random_episode(env_exp, seed=exp_seed, iteration=it, mode="mixed")
-                else:
-                    g_exp = elites[e_i % len(elites)].graph if elites else portfolio[0]
-                    ep_exp = rollout_graph_episode(
-                        env_exp,
-                        wm_ema,
-                        g_exp,
-                        seed=exp_seed,
-                        iteration=it,
-                        device=device,
-                        action_noise_std=args.explore_noise_std,
-                    )
+                g_exp = elites[e_i % len(elites)].graph if elites else portfolio[0]
+                sig = float(10.0 ** np.random.uniform(math.log10(0.1), math.log10(0.8)))
+                ep_exp = rollout_graph_episode(
+                    env_exp,
+                    wm_ema,
+                    g_exp,
+                    seed=exp_seed,
+                    iteration=it,
+                    device=device,
+                    action_noise_std=sig,
+                )
                 buf.add_episode(ep_exp)
 
-            # R21 mid-episode switching across top elites
             if args.switch_episodes > 0 and len(elites) >= 2:
                 sw_pool = [el.graph for el in elites[: min(4, len(elites))]]
                 top_mean = elites[0].mean_return
@@ -1218,7 +1217,6 @@ def run_training(args: argparse.Namespace) -> dict:
         finally:
             env_exp.close()
 
-        # Optional OOD wind recovery check (wind_power: 15 -> 20) + A4 compilation ratchet diagnostics
         best_el = elites[0]
         exec_diag = compute_graph_execution_diagnostics(wm_ema, best_el.graph, best_el.episodes, device=device)
         ood_mean = float("nan")
@@ -1250,6 +1248,11 @@ def run_training(args: argparse.Namespace) -> dict:
             "ema_oos_r": round(ema_oos_r, 3),
             "alpha_q": round(alpha_q_blend, 3),
             "portfolio_div": round(portfolio_div, 3),
+            "raw_kl_wm": round(wm_metrics_last.get("raw_kl_wm", 0.0), 2),
+            "e_std": round(wm_metrics_last.get("e_std_mean", 0.0), 3),
+            "l_idm1": round(wm_metrics_last.get("l_idm1", 0.0), 3),
+            "l_epidm": round(wm_metrics_last.get("l_epidm", 0.0), 3),
+            "l_coord": round(wm_metrics_last.get("l_coord", 0.0), 4),
             "nll_gain": round(wm_metrics_last.get("intent_nll_gain", 0.0), 3),
             "intent_sens": round(wm_metrics_last.get("intent_action_sens", 0.0), 3),
             "ctx_sens": round(ctx_sens, 3),
@@ -1266,7 +1269,7 @@ def run_training(args: argparse.Namespace) -> dict:
         print(
             f"it={it:3d} crn={row['iter_best_crn']:7.1f} cvar={row['iter_best_cvar02']:7.1f} "
             f"elite={row['elite_best_crn']:7.1f} oos_r={ema_oos_r:+.2f} aQ={alpha_q_blend:.2f} "
-            f"div={portfolio_div:.3f} nll_g={row['nll_gain']:+.2f} ctx={ctx_sens:.3f} "
+            f"kl={row['raw_kl_wm']:4.1f} idm1={row['l_idm1']:.2f} nll_g={row['nll_gain']:+.2f} "
             f"nodes={row['eff_nodes']:.1f} s/sw={row['steps_per_sw']:.1f} dt={row['elapsed_s']:.1f}s",
             flush=True,
         )
@@ -1302,7 +1305,7 @@ def run_training(args: argparse.Namespace) -> dict:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Unified World-Motor + Strategy Graph + PopArt-TQC + Architect Trainer")
+    p = argparse.ArgumentParser(description="Unified World-Motor v1.1 + Strategy Graph + PopArt-TQC + Architect Trainer")
     p.add_argument("--env", type=str, default="LunarLanderContinuous-v3")
     p.add_argument("--enable-gust", action="store_true")
     p.add_argument("--max-episode-steps", type=int, default=None)
@@ -1328,7 +1331,7 @@ def build_parser() -> argparse.ArgumentParser:
     # Loop budgets
     p.add_argument("--iterations", type=int, default=20)
     p.add_argument("--cold-start-episodes", type=int, default=20)
-    p.add_argument("--wm-warmup-steps", type=int, default=40)
+    p.add_argument("--wm-warmup-steps", type=int, default=60)
     p.add_argument("--wm-steps", type=int, default=20)
     p.add_argument("--wm-batch-size", type=int, default=32)
     p.add_argument("--wm-seq-len", type=int, default=64)
@@ -1341,7 +1344,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--n-stage1", type=int, default=2)
     p.add_argument("--n-stage2", type=int, default=6)
     p.add_argument("--explore-episodes", type=int, default=2)
-    p.add_argument("--explore-noise-std", type=float, default=0.45)
     p.add_argument("--switch-episodes", type=int, default=2)
     p.add_argument("--switch-interval", type=int, default=40)
     p.add_argument("--buffer-episodes", type=int, default=800)
@@ -1351,9 +1353,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     # Optimization
     p.add_argument("--wm-lr", type=float, default=1e-3)
+    p.add_argument("--wm-online-lr", type=float, default=3e-4)
+    p.add_argument("--wm-tau-ema", type=float, default=0.995)
     p.add_argument("--critic-lr", type=float, default=1e-3)
     p.add_argument("--arch-lr", type=float, default=3e-4)
-    p.add_argument("--adam-opt-lr", type=float, default=4e-2)
+    p.add_argument("--adam-opt-lr", type=float, default=3e-2)
 
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")

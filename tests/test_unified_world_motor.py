@@ -157,8 +157,13 @@ def test_world_motor_exact_zero_l_coord_and_mask_hygiene():
     finally:
         env.close()
 
+    from strategy_critic import PopArtTQCStrategyCritic
+
     batch = buf.sample_sequences(batch_size=4, seq_len=32)
-    loss, metrics = compute_world_motor_loss(wm, wm_ema, batch, update_popart=False)
+    dummy_critic = PopArtTQCStrategyCritic(d_z=32, d_act=2, d_u=8, d_c=32, n_ens=2, n_quant=5, n_vref=2)
+    loss, metrics = compute_world_motor_loss(
+        wm, wm_ema, batch, update_popart=False, val_aux_target_critic=dummy_critic
+    )
     assert torch.isfinite(loss)
     assert metrics["l_coord"] < 1e-10, f"Expected exact zero l_coord, got {metrics['l_coord']}"
 
@@ -212,14 +217,16 @@ def test_world_motor_offline_learning_and_crn_panel():
     wm.rew_popart.init_from_targets(rews, sync_peers=[wm_ema.rew_popart])
 
     opt = torch.optim.Adam(wm.parameters(), lr=2e-3)
-    for _ in range(55):
+    for _ in range(140):
         batch = buf.sample_sequences(batch_size=16, seq_len=32)
         opt.zero_grad()
-        loss, _ = compute_world_motor_loss(wm, wm_ema, batch)
+        # Step-0 cold-start warmup disables l_coord until wm_ema hard-sync
+        loss, _ = compute_world_motor_loss(wm, wm_ema, batch, coord_anchor_w=0.0, anchor_w=0.0, val_aux_w=0.0)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(wm.parameters(), 10.0)
         opt.step()
         soft_update_ema(wm, wm_ema, tau=0.99)
+    wm_ema.load_state_dict(wm.state_dict())
 
     wm.eval()
     with torch.no_grad():

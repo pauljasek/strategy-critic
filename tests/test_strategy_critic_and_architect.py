@@ -68,7 +68,7 @@ def test_critic_popart_lockstep_and_telescoping_blame_identity():
     gamma = 0.99
 
     d_pol, d_env, v_t = critic.compute_blame_signals(z_t, a_t, r_t, c_t, z_next, gamma=gamma)
-    _, v_next, _ = critic.ref_values(z_next, torch.zeros_like(a_t))
+    _, _, v_next = critic.ref_values(z_next, torch.zeros_like(a_t))
     td_err = r_t + gamma * c_t * v_next - v_t
     assert torch.allclose(d_pol + d_env, td_err, atol=1e-5)
 
@@ -226,7 +226,7 @@ def test_architect_evidence_beh_and_imagination_gradients():
     buf.add_episodes([ep1, ep2])
     seq = buf.sample_sequences(batch_size=2, seq_len=16)
     with torch.no_grad():
-        z_t, h_t, w_t, _, _, _, _ = wm_ema.encode_sequence(seq.obs, seq.act, seq.is_first)
+        z_t, h_t, _, _, e_t, _, _ = wm_ema.encode_sequence(seq.obs, seq.act, seq.is_first)
 
     l_beh, m_beh = compute_behavioral_supervision_loss(
         arch,
@@ -244,23 +244,22 @@ def test_architect_evidence_beh_and_imagination_gradients():
     )
     assert torch.isfinite(l_beh)
 
-    # Imagination objective J_imag with alpha_q_blend = 0.0 (V_ref_min) and 0.6 (blended Q_psi)
+    # Imagination objective G^(0..H) with alpha_q = 0.0 (action-grad only) and 0.6 (structural + action grad)
     g_out = arch(g_blank, telem, stance, traj_frames=frames, traj_mask=mask, rel_ret=rel_ret)
-    # Build M_start=4 start states per draft
     h_s = h_t[:, 4:8].detach()  # [2, 4, d_h]
-    w_s = w_t[:, 4:8].detach()  # [2, 4, d_w]
+    e_s = e_t[:, 4:8].detach()  # [2, 4, d_e]
     z_s = z_t[:, 4:8].detach()  # [2, 4, d_z]
     p_s = torch.full((2, 4, 8), 1.0 / 8.0)
 
-    j_vref, _ = compute_imagination_objective(
-        wm, critic, g_out, h_s, w_s, z_s, p_s, stance, horizon=4, s_particles=2, alpha_q_blend=0.0
+    j_act_only, _ = compute_imagination_objective(
+        wm, critic, g_out, h_s, e_s, z_s, p_s, stance, horizon=4, s_particles=2, alpha_q_blend=0.0
     )
     j_blend, m_imag = compute_imagination_objective(
         wm,
         critic,
         g_out,
         h_s,
-        w_s,
+        e_s,
         z_s,
         p_s,
         stance,
@@ -269,7 +268,7 @@ def test_architect_evidence_beh_and_imagination_gradients():
         alpha_q_blend=0.6,
         record_step_grad_norms=True,
     )
-    total_loss = l_beh - j_vref.mean() - j_blend.mean()
+    total_loss = l_beh - j_act_only.mean() - j_blend.mean()
     assert torch.isfinite(total_loss)
     total_loss.backward()
 

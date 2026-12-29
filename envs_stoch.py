@@ -55,7 +55,7 @@ def get_benchmark_config(env_name: str) -> BenchmarkConfig:
             d_h=128,
             n_w=32,
             k_w=16,
-            d_z=64,
+            d_z=32,   # [e_t (16), m_t (16)]
             d_u=16,
             m_max=16,
             wind_power=15.0,
@@ -67,11 +67,11 @@ def get_benchmark_config(env_name: str) -> BenchmarkConfig:
             env_name=env_name,
             d_obs=24,
             d_act=4,
-            d_e=48,
+            d_e=24,
             d_h=192,
             n_w=32,
             k_w=16,
-            d_z=64,
+            d_z=48,   # [e_t (24), m_t (24)]
             d_u=24,
             m_max=32,
             enable_wind=False,
@@ -82,14 +82,14 @@ def get_benchmark_config(env_name: str) -> BenchmarkConfig:
         d_act = int(np.prod(env.action_space.shape))
     finally:
         env.close()
-    d_e = min(64, max(16, 2 * d_obs))
+    d_e = min(64, max(16, d_obs))
     return BenchmarkConfig(
         env_name=env_name,
         d_obs=d_obs,
         d_act=d_act,
         d_e=d_e,
         d_h=128,
-        d_z=64,
+        d_z=2 * d_e,
         d_u=min(24, max(16, d_act * 4)),
         m_max=16,
         enable_wind=False,
@@ -573,7 +573,7 @@ def rollout_graph_episode(
     d_act = int(np.prod(env.action_space.shape))
 
     h = torch.zeros(1, wm.gru.hidden_size, device=device)
-    w = torch.zeros(1, wm.d_w, device=device)
+    e_prev = torch.zeros(1, wm.d_e, device=device)
     a_prev = torch.zeros(1, d_act, device=device)
     p_prev = torch.zeros(1, g.m_max, device=device)
 
@@ -584,9 +584,11 @@ def rollout_graph_episode(
 
     terminated = False
     truncated = False
+    is_first_step = True
     while not (terminated or truncated):
         obs_t = torch.from_numpy(obs_list[-1]).to(device=device, dtype=torch.float32).unsqueeze(0)
-        z_t, h, w, _ = wm.step_belief(obs_t, h, w, a_prev)
+        z_t, h, e_prev = wm.step_belief(obs_t, h, e_prev, a_prev, is_first=is_first_step)
+        is_first_step = False
         u_t, p_t = g.route_step(z_t, p_prev, tau_r=tau_r)
         a_mu, _ = wm.execute_dist(z_t, u_t)
         a_np = a_mu.squeeze(0).cpu().numpy().astype(np.float32)
@@ -651,7 +653,7 @@ def rollout_switched_episode(
     d_act = int(np.prod(env.action_space.shape))
 
     h = torch.zeros(1, wm.gru.hidden_size, device=device)
-    w = torch.zeros(1, wm.d_w, device=device)
+    e_prev = torch.zeros(1, wm.d_e, device=device)
     a_prev = torch.zeros(1, d_act, device=device)
 
     cur_idx = int(rng.integers(0, len(gs)))
@@ -668,7 +670,7 @@ def rollout_switched_episode(
     step_idx = 0
     while not (terminated or truncated):
         obs_t = torch.from_numpy(obs_list[-1]).to(device=device, dtype=torch.float32).unsqueeze(0)
-        z_t, h, w, _ = wm.step_belief(obs_t, h, w, a_prev)
+        z_t, h, e_prev = wm.step_belief(obs_t, h, e_prev, a_prev, is_first=(step_idx == 0))
 
         if step_idx > 0 and (step_idx % max(1, switch_interval) == 0):
             if critic is not None and len(gs) > 1:

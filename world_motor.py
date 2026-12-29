@@ -1,4 +1,7 @@
-"""Stochastic World-Motor Substrate (W_theta): Variational Latent ELBO RSSM + VICReg + EP-IDM + FiLM Executor."""
+"""Stochastic World-Motor Substrate (W_theta, v1.1):
+100% Decoder-Free Decoupled Continuous State e_t + Recurrent Belief m_t + Detached Categorical Dynamics w_{t+1}
++ VICReg + Action-Free IDM-1 / EP-IDM-4 + Val-Aux + FiLM Closed-Loop Motor Executor.
+"""
 
 from __future__ import annotations
 
@@ -128,7 +131,7 @@ def vicreg_var_cov_loss(
     e: torch.Tensor,
     *,
     var_w: float = 1.0,
-    cov_w: float = 0.04,
+    cov_w: float = 0.02,
     eps: float = 1e-4,
 ) -> torch.Tensor:
     """VICReg variance + off-diagonal covariance regularization on unconstrained embeddings [N, D]."""
@@ -154,7 +157,6 @@ def masked_attention_pool(
     q = query.expand(N, -1, -1)  # [N, 1, C]
     scores = torch.einsum("nqc,nlc->nql", q, feat) / math.sqrt(C)  # [N, 1, L]
     valid = mask.unsqueeze(1) > 0.5
-    # Guarantee at least one valid position to avoid NaN softmax on degenerate empty masks
     any_valid = valid.any(dim=-1, keepdim=True)
     safe_valid = torch.where(any_valid, valid, torch.ones_like(valid))
     scores = scores.masked_fill(~safe_valid, -1e9)
@@ -178,10 +180,7 @@ def sample_valid_segment_indices(
     """
     B, T = is_first.shape
     is_first_cpu = (is_first.detach().cpu() > 0.5).numpy()
-    if is_valid_act is not None:
-        valid_act_cpu = (is_valid_act.detach().cpu() > 0.5).numpy()
-    else:
-        valid_act_cpu = None
+    valid_act_cpu = (is_valid_act.detach().cpu() > 0.5).numpy() if is_valid_act is not None else None
 
     valid_lengths = [int(L) for L in lengths if int(L) <= T]
     if not valid_lengths:
@@ -189,7 +188,6 @@ def sample_valid_segment_indices(
 
     seg_idx: list[tuple[int, int, int]] = []
     for b in range(B):
-        # Precompute contiguous valid runs in row b
         runs: list[tuple[int, int]] = []
         t = 0
         while t < T:
@@ -211,9 +209,7 @@ def sample_valid_segment_indices(
             continue
 
         for _ in range(segments_per_row):
-            # Pick a log-uniform length L
             L = valid_lengths[int(torch.randint(0, len(valid_lengths), (1,)).item())]
-            # Find runs that can fit L; if none fit, fall back to the longest available run
             eligible = [(s, e) for (s, e) in runs if (e - s) >= L]
             if eligible:
                 rs, re = eligible[int(torch.randint(0, len(eligible), (1,)).item())]
@@ -269,7 +265,16 @@ def per_segment_gaussian_nll(
 
 
 class WorldMotorSubstrate(nn.Module):
-    """Self-supervised, decoder-free stochastic latent model + variable-horizon closed-loop motor executor."""
+    """Decoder-free World-Motor Substrate (v1.1).
+
+    Geometry:
+      - Instantaneous continuous state: e_t = E_theta(symlog(o_t)) [d_e] (VICReg + action-free IDM-1 & EP-IDM-4)
+      - Recurrent belief core: h_{t+1} = GRU(h_t, [e_t, a_t]), m_t = LN(Linear(h_t -> d_m)) (zeroed at is_first)
+      - Lossless belief readout: z_t = [e_t, m_t] [d_z = d_e + d_m] (100% deterministic on real rollouts)
+      - Detached stochastic latent dynamics: p_{t+1} = Prior(h_{t+1}), q_{t+1} = Post([h_{t+1}, sg(e_{t+1})]),
+        e_hat_{t+1} = Pred([h_{t+1}, w_{t+1}]), physical surprise kappa_{t+1} = KL(q_{t+1} || p_{t+1})
+      - Variable-horizon inverse encoder I_theta + closed-loop FiLM Motor Executor Pi_theta
+    """
 
     def __init__(
         self,
@@ -279,7 +284,7 @@ class WorldMotorSubstrate(nn.Module):
         d_h: int = 128,
         n_w: int = 32,
         k_w: int = 16,
-        d_z: int = 64,
+        d_z: int = 32,
         d_u: int = 16,
     ):
         super().__init__()
@@ -291,43 +296,50 @@ class WorldMotorSubstrate(nn.Module):
         self.k_w = int(k_w)
         self.d_w = self.n_w * self.k_w
         self.d_z = int(d_z)
+        assert self.d_z > self.d_e, f"d_z ({self.d_z}) must exceed d_e ({self.d_e}) for z_t = [e_t, m_t]"
+        self.d_m = self.d_z - self.d_e
         self.d_u = int(d_u)
 
         # Unconstrained encoder embedding e_t (no final LayerNorm -> VICReg-friendly)
-        self.encoder = mlp_ln_silu(d_obs, [64], d_e, final_ln=False)
+        self.encoder = mlp_ln_silu(self.d_obs, [64], self.d_e, final_ln=False)
 
-        # Stochastic Categorical RSSM
-        self.gru = nn.GRUCell(self.d_w + d_act, d_h)
-        self.prior = mlp_ln_silu(d_h, [256], self.d_w)
-        self.post = mlp_ln_silu(d_h + d_e, [256], self.d_w)
-        self.belief_proj = nn.Sequential(nn.Linear(d_h + self.d_w, d_z), nn.LayerNorm(d_z))
+        # Deterministic recurrent belief core taking continuous [e_t, a_t]
+        self.gru = nn.GRUCell(self.d_e + self.d_act, self.d_h)
+        self.m_proj = nn.Sequential(nn.Linear(self.d_h, self.d_m), nn.LayerNorm(self.d_m))
 
-        # Auxiliary heads: Latent ELBO predictor, PopArt Reward, Continue, 4-step Endpoint IDM
-        self.latent_pred = mlp_ln_silu(d_h + self.d_w, [128], d_e)
-        self.rew_trunk = mlp_ln_silu(d_z, [128], 128)
+        # Detached categorical stochastic dynamics (imagination & physical surprise kappa_t only)
+        self.prior = mlp_ln_silu(self.d_h, [256], self.d_w)
+        self.post = mlp_ln_silu(self.d_h + self.d_e, [256], self.d_w)
+        self.latent_pred = mlp_ln_silu(self.d_h + self.d_w, [128], self.d_e)
+
+        # Reward, Continue, Value-Aux, and Action-Free Encoder Anchors (IDM-1 + EP-IDM-4 on raw e_t!)
+        self.rew_trunk = mlp_ln_silu(self.d_z, [128], 128)
         self.rew_out = nn.Linear(128, 1)
         self.rew_popart = PopArtScale()
-        self.cont_head = mlp_ln_silu(d_z, [64], 1)
-        self.ep_idm = mlp_ln_silu(2 * d_z, [128], 4 * d_act)
+        self.cont_head = mlp_ln_silu(self.d_z, [64], 1)
+        self.val_aux = mlp_ln_silu(self.d_z, [64], 1)
+        self.idm1 = mlp_ln_silu(2 * self.d_e, [128], self.d_act)
+        self.ep_idm = mlp_ln_silu(2 * self.d_e, [128], 4 * self.d_act)
 
         # Variable-horizon Inverse Intent Encoder I_theta (mask-clean two-layer Conv1d)
-        self.inv_conv1 = nn.Conv1d(d_z + d_act, 64, kernel_size=5, padding=2)
+        self.inv_conv1 = nn.Conv1d(self.d_z + self.d_act, 64, kernel_size=5, padding=2)
         self.inv_conv2 = nn.Conv1d(64, 64, kernel_size=5, padding=2)
         self.inv_pool_q = nn.Parameter(torch.randn(1, 1, 64) * 0.02)
-        self.inv_out = nn.Linear(64, 2 * d_u)
-        # Initialize logstd_u bias below 0 (std ~ 0.22) to prevent early N(0,1) drowning of mu_u / z_t-bypass
-        nn.init.constant_(self.inv_out.bias[d_u:], -1.5)
+        self.inv_out = nn.Linear(64, 2 * self.d_u)
+        # Initialize logstd_u bias below 0 (std ~ 0.22) to prevent early N(0,1) drowning of mu_u
+        nn.init.constant_(self.inv_out.bias[self.d_u :], -1.5)
 
         # Closed-loop FiLM Motor Executor Pi_theta
-        self.executor_film = FiLMResMLP(d_z=d_z, d_u=d_u, d_hid=128, n_layers=3, d_act=d_act)
-        self.u_skip = nn.Linear(d_u, d_act)
+        self.executor_film = FiLMResMLP(d_z=self.d_z, d_u=self.d_u, d_hid=128, n_layers=3, d_act=self.d_act)
+        self.u_skip = nn.Linear(self.d_u, self.d_act)
 
     def encode_sequence(
         self,
         obs: torch.Tensor,
         act: torch.Tensor,
         is_first: torch.Tensor,
-        forced_w: torch.Tensor | None = None,
+        *,
+        compute_dynamics: bool = True,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -337,74 +349,77 @@ class WorldMotorSubstrate(nn.Module):
         torch.Tensor,
         torch.Tensor,
     ]:
-        """Unroll RSSM over [B, T, d_obs].
+        """100% deterministic belief rollout z_t = [e_t, m_t] over [B, T, d_obs].
 
-        If `forced_w` is provided (detached one-hot w from online wm), feeds `forced_w` into
-        the GRU and `belief_proj` while still computing `q_logs` from `[h, e]` for `l_coord`.
+        Returns:
+            z:      [B, T, d_z] deterministic lossless belief [e_t, m_t]
+            h:      [B, T, d_h] GRU hidden states (0 at is_first == 1, h_t = GRU(h_{t-1}, [e_{t-1}, a_{t-1}]))
+            w:      [B, T, d_w] sampled stochastic transition latents (0 at is_first == 1)
+            kappa:  [B, T]      physical surprise KL(q_t || p_t) (0 at is_first == 1)
+            e:      [B, T, d_e] unconstrained instantaneous encoder embeddings
+            p_logs: [B, T, N_w, K_w] transition prior logits
+            q_logs: [B, T, N_w, K_w] transition posterior logits (from [h_t, sg(e_t)])
         """
         B, T, _ = obs.shape
-        e = self.encoder(symlog(obs))
-        h = torch.zeros(B, self.gru.hidden_size, device=obs.device, dtype=obs.dtype)
-        w = torch.zeros(B, self.d_w, device=obs.device, dtype=obs.dtype)
-        a_prev = torch.zeros(B, act.shape[-1], device=obs.device, dtype=obs.dtype)
+        device = obs.device
+        dtype = obs.dtype
 
-        zs, hs, ws, kappas, p_logs, q_logs = [], [], [], [], [], []
+        e = self.encoder(symlog(obs))  # [B, T, d_e]
+        h_cur = torch.zeros(B, self.d_h, device=device, dtype=dtype)
+        hs, ms = [], []
+
         for t in range(T):
-            reset = (1.0 - is_first[:, t : t + 1]).to(obs.dtype)
-            h = h * reset
-            w = w * reset
-            a_prev = a_prev * reset
-            h = self.gru(torch.cat([w, a_prev], dim=-1), h)
-            lp = self.prior(h).view(B, self.n_w, self.k_w)
-            lq = self.post(torch.cat([h, e[:, t]], dim=-1)).view(B, self.n_w, self.k_w)
-            if forced_w is not None:
-                w = forced_w[:, t]
-                kappa = torch.zeros(B, device=obs.device, dtype=obs.dtype)
+            first_t = is_first[:, t : t + 1].to(dtype)  # [B, 1]
+            keep = 1.0 - first_t
+            if t == 0:
+                h_cur = torch.zeros(B, self.d_h, device=device, dtype=dtype)
             else:
-                w, kappa = sample_cat_st_and_kl(lq, lp, unimix=0.01)
-            z = self.belief_proj(torch.cat([h, w], dim=-1))
+                h_step = self.gru(torch.cat([e[:, t - 1], act[:, t - 1]], dim=-1), h_cur)
+                h_cur = h_step * keep
+            m_t = self.m_proj(h_cur) * keep
+            hs.append(h_cur)
+            ms.append(m_t)
 
-            zs.append(z)
-            hs.append(h)
-            ws.append(w)
-            kappas.append(kappa)
-            p_logs.append(lp)
-            q_logs.append(lq)
-            a_prev = act[:, t]
+        h = torch.stack(hs, dim=1)       # [B, T, d_h]
+        m = torch.stack(ms, dim=1)       # [B, T, d_m]
+        z = torch.cat([e, m], dim=-1)    # [B, T, d_z]
 
-        return (
-            torch.stack(zs, dim=1),
-            torch.stack(hs, dim=1),
-            torch.stack(ws, dim=1),
-            torch.stack(kappas, dim=1),
-            e,
-            torch.stack(p_logs, dim=1),
-            torch.stack(q_logs, dim=1),
-        )
+        if not compute_dynamics:
+            w = torch.zeros(B, T, self.d_w, device=device, dtype=dtype)
+            kappa = torch.zeros(B, T, device=device, dtype=dtype)
+            p_logs = torch.zeros(B, T, self.n_w, self.k_w, device=device, dtype=dtype)
+            q_logs = torch.zeros(B, T, self.n_w, self.k_w, device=device, dtype=dtype)
+            return z, h, w, kappa, e, p_logs, q_logs
+
+        # Compute detached stochastic dynamics on h_t and sg(e_t) (vectorized across T!)
+        p_logs = self.prior(h).view(B, T, self.n_w, self.k_w)
+        q_logs = self.post(torch.cat([h, e.detach()], dim=-1)).view(B, T, self.n_w, self.k_w)
+        w, kappa = sample_cat_st_and_kl(q_logs, p_logs, unimix=0.01)
+        # Zero surprise/w on episode starts (no preceding transition)
+        keep_all = (1.0 - is_first).to(dtype)
+        w = w * keep_all.unsqueeze(-1)
+        kappa = kappa * keep_all
+        return z, h, w, kappa, e, p_logs, q_logs
 
     def step_belief(
         self,
         obs_t: torch.Tensor,
         h_prev: torch.Tensor,
-        w_prev: torch.Tensor,
+        e_prev: torch.Tensor,
         a_prev: torch.Tensor,
         *,
-        deterministic_w: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Single online belief update step for environment rollouts."""
+        is_first: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """100% deterministic online belief step for real environment rollouts (no w_t sampling!)."""
         e_t = self.encoder(symlog(obs_t))
-        h_t = self.gru(torch.cat([w_prev, a_prev], dim=-1), h_prev)
-        lp = self.prior(h_t).view(obs_t.shape[0], self.n_w, self.k_w)
-        lq = self.post(torch.cat([h_t, e_t], dim=-1)).view(obs_t.shape[0], self.n_w, self.k_w)
-        if deterministic_w:
-            probs = unimix_probs(lq, unimix=0.01)
-            idx = probs.argmax(dim=-1)
-            w_t = F.one_hot(idx, num_classes=self.k_w).to(probs.dtype).reshape(obs_t.shape[0], self.d_w)
-            kappa = cat_kl(lq.detach(), lp.detach(), unimix=0.01)
+        if is_first:
+            h_t = torch.zeros_like(h_prev)
+            m_t = torch.zeros(obs_t.shape[0], self.d_m, device=obs_t.device, dtype=obs_t.dtype)
         else:
-            w_t, kappa = sample_cat_st_and_kl(lq, lp, unimix=0.01)
-        z_t = self.belief_proj(torch.cat([h_t, w_t], dim=-1))
-        return z_t, h_t, w_t, kappa
+            h_t = self.gru(torch.cat([e_prev, a_prev], dim=-1), h_prev)
+            m_t = self.m_proj(h_t)
+        z_t = torch.cat([e_t, m_t], dim=-1)
+        return z_t, h_t, e_t
 
     def infer_intent(
         self,
@@ -414,7 +429,7 @@ class WorldMotorSubstrate(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Infer bounded motor intent `(mu_u, logstd_u)` over masked variable-length segments."""
         mask_c = seg_mask.unsqueeze(1)  # [N, 1, L]
-        x = torch.cat([z_seg, a_seg], dim=-1).transpose(1, 2) * mask_c  # [N, d_z + d_act, L]
+        x = torch.cat([z_seg, a_seg], dim=-1).transpose(1, 2) * mask_c
         x = F.silu(self.inv_conv1(x)) * mask_c
         x = F.silu(self.inv_conv2(x)) * mask_c
         feat = x.transpose(1, 2)  # [N, L, 64]
@@ -432,16 +447,7 @@ class WorldMotorSubstrate(nn.Module):
         window_len: int,
         valid_len: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Vectorized forward-window intent inference `[t, min(t + L, T_valid))` for every frame t.
-
-        Args:
-            z_ep: [T, d_z] single episode belief sequence
-            a_ep: [T, d_act] single episode action sequence
-            window_len: L (e.g. 8 for u_local, 32 for u_wide)
-            valid_len: number of frames with valid actions (defaults to T)
-        Returns:
-            mu_u: [T, d_u], logstd_u: [T, d_u]
-        """
+        """Vectorized forward-window intent inference `[t, min(t + L, T_valid))` for every frame t."""
         T = z_ep.shape[0]
         T_v = T if valid_len is None else min(T, int(valid_len))
         L = max(1, int(window_len))
@@ -454,7 +460,6 @@ class WorldMotorSubstrate(nn.Module):
                 torch.zeros(T, self.d_u, device=device, dtype=dtype),
             )
 
-        # Pad the end by (L - 1) zeros so every frame t in [0, T_v) has a length-L window
         z_pad = torch.cat([z_ep[:T_v], torch.zeros(L - 1, self.d_z, device=device, dtype=dtype)], dim=0)
         a_pad = torch.cat([a_ep[:T_v], torch.zeros(L - 1, self.d_act, device=device, dtype=dtype)], dim=0)
         m_pad = torch.cat(
@@ -462,7 +467,6 @@ class WorldMotorSubstrate(nn.Module):
             dim=0,
         )
 
-        # Unfold into [T_v, L, dim]
         z_win = z_pad.unfold(0, L, 1).transpose(1, 2).contiguous()
         a_win = a_pad.unfold(0, L, 1).transpose(1, 2).contiguous()
         m_win = m_pad.unfold(0, L, 1).contiguous()
@@ -479,17 +483,19 @@ class WorldMotorSubstrate(nn.Module):
     def imagine_step(
         self,
         h: torch.Tensor,
-        w: torch.Tensor,
+        e: torch.Tensor,
         a_t: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Single stochastic prior rollout step."""
-        h_next = self.gru(torch.cat([w, a_t], dim=-1), h)
+        """Single stochastic prior imagination step from (h_t, e_t, a_t) -> (h_{t+1}, e_hat_{t+1}, z_hat_{t+1}, r_hat, c_hat)."""
+        h_next = self.gru(torch.cat([e, a_t], dim=-1), h)
         lp = self.prior(h_next).view(h.shape[0], self.n_w, self.k_w)
         w_next = sample_cat_st(lp, unimix=0.01)
-        z_next = self.belief_proj(torch.cat([h_next, w_next], dim=-1))
+        e_next = self.latent_pred(torch.cat([h_next, w_next], dim=-1))
+        m_next = self.m_proj(h_next)
+        z_next = torch.cat([e_next, m_next], dim=-1)
         r_hat = self.rew_out(self.rew_trunk(z_next)).squeeze(-1) * self.rew_popart.scale
         c_hat = torch.sigmoid(self.cont_head(z_next)).squeeze(-1)
-        return h_next, w_next, z_next, r_hat, c_hat
+        return h_next, e_next, z_next, r_hat, c_hat
 
     def execute_dist(
         self,
@@ -510,7 +516,7 @@ class WorldMotorSubstrate(nn.Module):
 
 
 @torch.no_grad()
-def soft_update_ema(online: nn.Module, ema: nn.Module, tau: float = 0.99) -> None:
+def soft_update_ema(online: nn.Module, ema: nn.Module, tau: float = 0.995) -> None:
     """Polyak EMA update: p_ema <- tau * p_ema + (1 - tau) * p_online."""
     for p_o, p_e in zip(online.parameters(), ema.parameters()):
         p_e.data.mul_(tau).add_(p_o.data, alpha=1.0 - tau)
@@ -527,15 +533,8 @@ def compute_elite_anchor_nll(
     is_valid_act: torch.Tensor,
     tau_r: float = 0.2,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Gentle behavioral anchor keeping active elite graphs faithful as W_theta adapts.
-
-    Args:
-        elite_graphs: detached StrategyGraph batch [B_e, M, ...]
-        obs, act, is_first, is_valid_act: [B_e, T, ...] real rollouts of those elites.
-    Returns:
-        (mean_nll scalar, per_elite_nll [B_e])
-    """
-    z, _, _, _, _, _, _ = wm.encode_sequence(obs, act, is_first)
+    """Gentle behavioral anchor keeping active elite graphs faithful as W_theta adapts."""
+    z, _, _, _, _, _, _ = wm.encode_sequence(obs, act, is_first, compute_dynamics=False)
     g_det = elite_graphs.detach()
     u_seq, _ = g_det.route_sequence(z, is_first=is_first, tau_r=tau_r)
     a_mu, a_logstd = wm.execute_dist(z, u_seq)
@@ -558,14 +557,14 @@ def sync_elite_graph_to_wm(
     lr: float = 3e-2,
     tau_r: float = 0.2,
 ) -> StrategyGraph:
-    """Run `n_steps` (default 2) local Adam sync steps on a drifted elite graph (calling .canonicalize_())."""
+    """Run `n_steps` (default 2) local Adam sync steps on a drifted elite graph (calling .canonicalize())."""
     was_training = wm.training
     wm.eval()
     for p in wm.parameters():
         p.requires_grad_(False)
     try:
         with torch.no_grad():
-            z, _, _, _, _, _, _ = wm.encode_sequence(obs, act, is_first)
+            z, _, _, _, _, _, _ = wm.encode_sequence(obs, act, is_first, compute_dynamics=False)
         g = graph.detach().clone().canonicalize()
         K = nn.Parameter(g.K.clone())
         U = nn.Parameter(g.U.clone())
@@ -603,31 +602,41 @@ def compute_world_motor_loss(
     batch: SequenceBatch,
     *,
     elite_anchor: tuple[StrategyGraph, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
-    coord_anchor_w: float = 0.02,
-    anchor_w: float = 0.1,
+    val_aux_target_critic=None,
+    coord_anchor_w: float = 0.1,
+    anchor_w: float = 0.2,
+    val_aux_w: float = 0.25,
     segment_lengths: Sequence[int] = (1, 2, 4, 8, 16, 32, 64),
     segments_per_row: int = 2,
     update_popart: bool | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Compute unified World-Motor Substrate loss L_W and rich diagnostics."""
+    """Compute unified decoder-free World-Motor Substrate v1.1 loss L_W and diagnostics."""
     z, h, w, kappa, e, p_log, q_log = wm.encode_sequence(batch.obs, batch.act, batch.is_first)
     B, T, d_act = batch.act.shape
 
-    # Single no_grad pass on wm_ema using wm's exact detached one-hot w (serves both ELBO target & l_coord)
+    # Single deterministic no_grad pass on wm_ema (serves both JEPA ELBO targets & l_coord)
     with torch.no_grad():
-        z_ema, _, _, _, e_ema, _, q_log_ema = wm_ema.encode_sequence(
-            batch.obs, batch.act, batch.is_first, forced_w=w.detach()
+        z_ema, _, _, _, e_ema, _, _ = wm_ema.encode_sequence(
+            batch.obs, batch.act, batch.is_first, compute_dynamics=False
         )
 
-    # 1. Variational Latent ELBO ([h_t, w_t] -> sg(e_t^EMA)) + VICReg
-    e_hat = wm.latent_pred(torch.cat([h, w], dim=-1))
-    l_elbo_pred = F.mse_loss(e_hat, e_ema)
-    e_flat = e.reshape(-1, e.shape[-1])
-    l_vicreg = vicreg_var_cov_loss(e_flat, var_w=1.0, cov_w=0.04)
-    l_kl_wm = balanced_kl(q_log, p_log, free_bits=1.0, dyn_weight=0.8)
+    valid_step = (1.0 - batch.is_first[:, 1:]).bool()  # [B, T-1]
 
-    # 2. Boundary-masked Plain PopArt MSE Reward + Continue
-    valid_step = (1.0 - batch.is_first[:, 1:]).bool()
+    # 1. Properly scaled Stochastic Latent Dynamics ELBO (0.5 * sum_d_e + 0.1 * balanced_kl) + VICReg
+    if valid_step.any():
+        e_hat_next = wm.latent_pred(torch.cat([h[:, 1:], w[:, 1:]], dim=-1))  # [B, T-1, d_e]
+        l_elbo_pred = 0.5 * (e_hat_next - e_ema[:, 1:].detach()).pow(2).sum(dim=-1)[valid_step].mean()
+        l_kl_wm = balanced_kl(q_log[:, 1:][valid_step], p_log[:, 1:][valid_step], free_bits=1.0, dyn_weight=0.8)
+        raw_kl = float(cat_kl(q_log[:, 1:][valid_step], p_log[:, 1:][valid_step], unimix=0.01).mean().item())
+    else:
+        l_elbo_pred = torch.zeros((), device=z.device, dtype=z.dtype)
+        l_kl_wm = torch.zeros((), device=z.device, dtype=z.dtype)
+        raw_kl = 0.0
+
+    e_flat = e.reshape(-1, e.shape[-1])
+    l_vicreg = vicreg_var_cov_loss(e_flat, var_w=1.0, cov_w=0.02)
+
+    # 2. Boundary-masked Plain PopArt MSE Reward + Unweighted Continue BCE
     do_popart = wm.training if update_popart is None else bool(update_popart)
     if valid_step.any():
         rew_targets = batch.rew[:, :-1][valid_step]
@@ -641,31 +650,55 @@ def compute_world_motor_loss(
             s_rew = float(wm.rew_popart.scale.item())
         r_pred_norm = wm.rew_out(wm.rew_trunk(z[:, 1:])).squeeze(-1)
         l_rew = F.mse_loss(r_pred_norm[valid_step], rew_targets / s_rew)
-        cont_targets = batch.cont[:, :-1][valid_step]
-        cont_logits = wm.cont_head(z[:, 1:]).squeeze(-1)[valid_step]
-        cont_weights = torch.where(cont_targets < 0.5, 5.0, 1.0)
-        l_cont = (F.binary_cross_entropy_with_logits(cont_logits, cont_targets, reduction="none") * cont_weights).mean()
+        l_cont = F.binary_cross_entropy_with_logits(
+            wm.cont_head(z[:, 1:]).squeeze(-1)[valid_step],
+            batch.cont[:, :-1][valid_step],
+        )
     else:
         s_rew = float(wm.rew_popart.scale.item())
         l_rew = torch.zeros((), device=z.device, dtype=z.dtype)
         l_cont = torch.zeros((), device=z.device, dtype=z.dtype)
 
-    # 3. Fixed Endpoint IDM (k=4) with exact unfold and episode-boundary window mask
+    # 3. Action-Free Encoder Anchors strictly on raw e_t (closes GRU action shift-register shortcut!)
+    # 3a. IDM-1: MLP([e_t, e_{t+1}]) -> a_t (summed over d_act, averaged over valid steps)
+    if valid_step.any():
+        idm1_pred = wm.idm1(torch.cat([e[:, :-1], e[:, 1:]], dim=-1))
+        l_idm1 = 0.5 * (idm1_pred[valid_step] - batch.act[:, :-1][valid_step]).pow(2).sum(dim=-1).mean()
+    else:
+        l_idm1 = torch.zeros((), device=z.device, dtype=z.dtype)
+
+    # 3b. EP-IDM-4: MLP([e_t, e_{t+4}]) -> a_{t:t+3} (summed over 4*d_act, averaged over valid windows)
     if T > 4:
         act_win = batch.act[:, :-1].unfold(1, 4, 1).transpose(-2, -1).reshape(B, T - 4, 4 * d_act)
         valid_ep = ~batch.is_first[:, 1:].unfold(1, 4, 1).any(dim=-1)
         if valid_ep.any():
-            ep_pred = wm.ep_idm(torch.cat([z[:, :-4], z[:, 4:]], dim=-1))
-            l_epidm = F.mse_loss(ep_pred[valid_ep], act_win[valid_ep])
+            ep_pred = wm.ep_idm(torch.cat([e[:, :-4], e[:, 4:]], dim=-1))
+            l_epidm = 0.5 * (ep_pred[valid_ep] - act_win[valid_ep]).pow(2).sum(dim=-1).mean()
             with torch.no_grad():
                 mean_act = act_win[valid_ep].mean(dim=0, keepdim=True)
-                epidm_baseline = float(F.mse_loss(mean_act.expand_as(act_win[valid_ep]), act_win[valid_ep]).item())
+                epidm_baseline = float(
+                    (0.5 * (mean_act.expand_as(act_win[valid_ep]) - act_win[valid_ep]).pow(2).sum(dim=-1).mean()).item()
+                )
         else:
             l_epidm = torch.zeros((), device=z.device, dtype=z.dtype)
             epidm_baseline = 0.0
     else:
         l_epidm = torch.zeros((), device=z.device, dtype=z.dtype)
         epidm_baseline = 0.0
+
+    # 3c. Value-Aux head predicting sg(V_ref_min_target(z_t) / S_ret) (long-horizon/hazard cues into [e_t, m_t])
+    if val_aux_target_critic is not None and val_aux_w > 0.0:
+        with torch.no_grad():
+            z_flat_ema = z_ema.reshape(-1, wm.d_z)
+            _, _, v_min_tgt = val_aux_target_critic.ref_values(
+                z_flat_ema, torch.zeros(z_flat_ema.shape[0], wm.d_act, device=z.device, dtype=z.dtype)
+            )
+            s_ret = val_aux_target_critic.ret_popart.scale.clamp(min=1e-2)
+            v_tgt_norm = (v_min_tgt / s_ret).view(B, T)
+        v_pred_norm = wm.val_aux(z).squeeze(-1)
+        l_val_aux = F.mse_loss(v_pred_norm, v_tgt_norm)
+    else:
+        l_val_aux = torch.zeros((), device=z.device, dtype=z.dtype)
 
     # 4. Variable-horizon closed-loop motor NLL (L ~ log-uniform {1..64}, boundary & valid-act masked)
     seg_idx = sample_valid_segment_indices(
@@ -681,17 +714,17 @@ def compute_world_motor_loss(
     l_motor = per_segment_gaussian_nll(a_mu, a_logstd, a_seg, seg_mask)
     l_kl_u = -0.5 * (1.0 + 2.0 * logstd_u - mu_u.pow(2) - (2.0 * logstd_u).exp()).mean()
 
-    # 5. Paired one-hot coordinate anchor (anchors obs->w via KL and w->(z, u) via MSE)
+    # 5. Deterministic feature-summed coordinate anchor (exact zero at identical weights, matched stiffness!)
     with torch.no_grad():
         z_ema_seg, _, _ = gather_segments(z_ema, batch.act, seg_idx)
         mu_u_ema, _ = wm_ema.infer_intent(z_ema_seg, a_seg, seg_mask)
     l_coord = (
-        F.mse_loss(z, z_ema)
-        + F.mse_loss(mu_u, mu_u_ema)
-        + cat_kl(q_log_ema, q_log, unimix=0.01).mean()
+        0.5 * (e - e_ema).pow(2).sum(dim=-1).mean()
+        + 0.5 * (z - z_ema).pow(2).sum(dim=-1).mean()
+        + 0.5 * (mu_u - mu_u_ema).pow(2).sum(dim=-1).mean()
     )
 
-    if elite_anchor is not None:
+    if elite_anchor is not None and anchor_w > 0.0:
         el_g, el_obs, el_act, el_first, el_valid = elite_anchor
         l_anchor, _ = compute_elite_anchor_nll(wm, el_g, el_obs, el_act, el_first, el_valid)
     else:
@@ -700,21 +733,25 @@ def compute_world_motor_loss(
     total = (
         l_elbo_pred
         + l_vicreg
-        + 0.5 * l_kl_wm
+        + 0.1 * l_kl_wm
         + l_rew
         + 0.5 * l_cont
+        + l_idm1
         + 0.5 * l_epidm
+        + val_aux_w * l_val_aux
         + l_motor
         + 1e-3 * l_kl_u
         + coord_anchor_w * l_coord
         + anchor_w * l_anchor
     )
 
-    # Diagnostics: intent controllability (catches z_t-bypass early) & representation health
+    # Diagnostics: intent controllability & representation health
     with torch.no_grad():
         a_mu_inv, a_ls_inv = wm.execute_dist(z_seg, mu_u.unsqueeze(1).expand(-1, z_seg.shape[1], -1))
         nll_u_inv = float(per_segment_gaussian_nll(a_mu_inv, a_ls_inv, a_seg, seg_mask).item())
-        a_mu_zero, a_ls_zero = wm.execute_dist(z_seg, torch.zeros_like(mu_u).unsqueeze(1).expand(-1, z_seg.shape[1], -1))
+        a_mu_zero, a_ls_zero = wm.execute_dist(
+            z_seg, torch.zeros_like(mu_u).unsqueeze(1).expand(-1, z_seg.shape[1], -1)
+        )
         nll_u_zero = float(per_segment_gaussian_nll(a_mu_zero, a_ls_zero, a_seg, seg_mask).item())
 
         z_probe = z_seg[:, 0]
@@ -728,7 +765,6 @@ def compute_world_motor_loss(
         e_std_mean = float(e_c.std(dim=0, unbiased=False).mean().item())
         cov = (e_c.T @ e_c) / max(1, e_flat.shape[0] - 1)
         e_cov_off = float((cov - torch.diag(torch.diag(cov))).abs().mean().item())
-        raw_kl = float(cat_kl(q_log, p_log, unimix=0.01).mean().item())
 
     metrics = {
         "loss": float(total.item()),
@@ -738,8 +774,10 @@ def compute_world_motor_loss(
         "raw_kl_wm": raw_kl,
         "l_rew": float(l_rew.item()),
         "l_cont": float(l_cont.item()),
+        "l_idm1": float(l_idm1.item()),
         "l_epidm": float(l_epidm.item()),
         "epidm_baseline": epidm_baseline,
+        "l_val_aux": float(l_val_aux.item()),
         "l_motor": float(l_motor.item()),
         "l_kl_u": float(l_kl_u.item()),
         "l_coord": float(l_coord.item()),

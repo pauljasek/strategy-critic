@@ -515,12 +515,13 @@ def compute_behavioral_supervision_loss(
     denom = target_valid_act.sum(dim=-1).clamp(min=1.0)
     per_sample_mse = (mse_step * target_valid_act).sum(dim=-1) / denom  # [B]
 
-    # Graph-wide usage entropy H(p_bar) averaged across full valid sequence length T
+    # Graph-wide normalized usage entropy H(p_bar) / ln(M_max) in [0, 1]
     p_bar = (p_seq * target_valid_act.unsqueeze(-1)).sum(dim=1) / denom.unsqueeze(-1)  # [B, M]
-    h_usage = StrategyGraph.usage_entropy(p_bar)  # [B]
+    h_usage = StrategyGraph.usage_entropy(p_bar)
+    h_norm = StrategyGraph.normalized_usage_entropy(p_bar)  # [B] in [0, 1]
     lambda_pars = stance[:, 2]  # [B]
 
-    per_sample_loss = per_sample_mse + lambda_pars * h_usage
+    per_sample_loss = per_sample_mse + lambda_pars * h_norm
     if sample_weights is not None:
         w = sample_weights.detach().to(per_sample_loss.dtype)
         loss = (per_sample_loss * w).sum() / w.sum().clamp(min=1e-6)
@@ -540,7 +541,7 @@ def compute_imagination_objective(
     critic: PopArtTQCStrategyCritic,
     G_cand: StrategyGraph,
     h_start: torch.Tensor,
-    w_start: torch.Tensor,
+    e_start: torch.Tensor,
     z_start: torch.Tensor,
     p_start: torch.Tensor,
     stance: torch.Tensor,
@@ -553,17 +554,14 @@ def compute_imagination_objective(
     tau_r: float = 0.2,
     record_step_grad_norms: bool = False,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Stochastic Particle Imagination objective J_imag (to MAXIMIZE) shared by A1 Control & A_phi.
+    """Unified Multi-Horizon Stochastic Particle Imagination objective G^(0..H) (v1.1, to MAXIMIZE).
 
-    Args:
-        G_cand: [B, M, ...] candidate graphs (with grad flowing into G_cand)
-        h_start: [B, M_start, d_h]
-        w_start: [B, M_start, d_w]
-        z_start: [B, M_start, d_z]
-        p_start: [B, M_start, M] warmed-up routing state p_{-1}
-        stance: [B, 3] = [beta_opt, alpha_cvar, lambda_pars]
-    Returns:
-        (j_imag_per_graph [B], metrics dict; if record_step_grad_norms=True, metrics includes `_action_tensors`)
+    - Always evaluates Q_psi across h = 0..H (h=0 on exact real state z_0 with zero WM error;
+      h=1..H with imagined discounted rewards + terminal Q_psi).
+    - Repurposes `alpha_q_blend` as a 1-line structural-gradient gate on (g_G, g_active) so
+      at alpha_q = 0, G immediately receives 100% exact TQC action gradients dQ/da_h without
+      V_ref freeloading or F_psi critic-hacking.
+    - Uses scale-invariant normalized usage entropy H(p_bar) / ln(M_max) in [0, 1].
     """
     B, M_start, _ = z_start.shape
     S = int(s_particles)
@@ -571,15 +569,16 @@ def compute_imagination_objective(
     N_p = M_start * S
     device = z_start.device
     s_ret = float(critic.ret_popart.scale.detach().clamp(min=1e-2).item())
+    alpha_q = max(0.0, min(1.0, float(alpha_q_blend)))
 
     # Flatten (B, M_start, S) -> [B * N_p, ...]
     h_cur = h_start.unsqueeze(2).expand(B, M_start, S, -1).reshape(B * N_p, -1)
-    w_cur = w_start.unsqueeze(2).expand(B, M_start, S, -1).reshape(B * N_p, -1)
+    e_cur = e_start.unsqueeze(2).expand(B, M_start, S, -1).reshape(B * N_p, -1)
     z_cur = z_start.unsqueeze(2).expand(B, M_start, S, -1).reshape(B * N_p, -1)
     p_prev = p_start.unsqueeze(2).expand(B, M_start, S, -1).reshape(B * N_p, -1)
     G_rep = G_cand.repeat_interleave(N_p)
 
-    # Pre-encode each candidate graph ONCE (not B*M_start*S times!)
+    # Pre-encode each candidate graph ONCE
     H_nodes, g_G = critic.encode_graph_nodes(G_cand)
     raw_nodes, g_raw_mean = critic._raw_node_features(G_cand)
     H_nodes_rep = H_nodes.repeat_interleave(N_p, dim=0)
@@ -587,65 +586,59 @@ def compute_imagination_objective(
     raw_nodes_rep = raw_nodes.repeat_interleave(N_p, dim=0)
     g_raw_mean_rep = g_raw_mean.repeat_interleave(N_p, dim=0)
 
+    alpha_cvar_rep = stance[:, 1].repeat_interleave(N_p)
+    beta_opt_rep = stance[:, 0].repeat_interleave(N_p)
+
     total_rew = torch.zeros(B * N_p, device=device, dtype=z_start.dtype)
     disc = torch.ones(B * N_p, device=device, dtype=z_start.dtype)
     p_accum = torch.zeros(B, G_cand.m_max, device=device, dtype=z_start.dtype)
+    horizon_returns: list[torch.Tensor] = []
     action_tensors: list[torch.Tensor] = []
+    sigma_epi_accum = 0.0
 
-    for _h in range(H):
+    for h_idx in range(H + 1):
         u_h, p_h = G_rep.route_step(z_cur, p_prev, tau_r=tau_r)
         a_h, _ = wm.execute_dist(z_cur, u_h)
-        if record_step_grad_norms and a_h.requires_grad:
+        if record_step_grad_norms and h_idx < H and a_h.requires_grad:
             a_h.retain_grad()
             action_tensors.append(a_h)
 
-        # Accumulate routing probs across all M_start * S * H states per candidate graph
-        p_accum = p_accum + p_h.view(B, N_p, G_cand.m_max).mean(dim=1) / float(H)
+        p_accum = p_accum + p_h.view(B, N_p, G_cand.m_max).mean(dim=1) / float(H + 1)
 
-        h_cur, w_cur, z_cur, r_hat, c_hat = wm.imagine_step(h_cur, w_cur, a_h)
-        total_rew = total_rew + disc * r_hat
-        disc = disc * gamma * c_hat
-        p_prev = p_h
-
-    # Step-H terminal bootstrap: blend conservative V_ref_min -> Q_psi(TQC/CVaR + beta_opt * sigma_epi)
-    u_H, p_H = G_rep.route_step(z_cur, p_prev, tau_r=tau_r)
-    a_H, _ = wm.execute_dist(z_cur, u_H)
-
-    _, _, v_ref_min = critic.ref_values(z_cur, a_H)
-    alpha_q = max(0.0, min(1.0, float(alpha_q_blend)))
-
-    if alpha_q > 0.0:
         _, q_real, _, sigma_epi = critic.forward_quantiles_from_encoded(
             z_cur,
-            a_H,
-            p_H,
+            a_h,
+            p_h,
             G_rep,
             H_nodes_rep,
             g_G_rep,
             raw_nodes=raw_nodes_rep,
             g_raw_mean=g_raw_mean_rep,
+            struct_grad_scale=alpha_q,
         )
-        alpha_cvar_rep = stance[:, 1].repeat_interleave(N_p)
-        beta_opt_rep = stance[:, 0].repeat_interleave(N_p)
         q_term = critic.truncated_or_cvar(q_real, drop_top_frac=drop_top_frac, alpha_cvar=alpha_cvar_rep)
         q_term = q_term + beta_opt_rep * sigma_epi.clamp(max=3.0 * s_ret)
-        v_term = (1.0 - alpha_q) * v_ref_min + alpha_q * q_term
-        sigma_epi_mean = float(sigma_epi.mean().item())
-    else:
-        v_term = v_ref_min
-        sigma_epi_mean = 0.0
+        horizon_returns.append((total_rew + disc * q_term).view(B, N_p).mean(dim=1))
+        sigma_epi_accum += float(sigma_epi.mean().item()) / float(H + 1)
 
-    ret_particles = (total_rew + disc * v_term).view(B, N_p).mean(dim=1)  # [B]
-    h_usage = StrategyGraph.usage_entropy(p_accum)  # [B]
+        if h_idx < H:
+            h_cur, e_cur, z_cur, r_hat, c_hat = wm.imagine_step(h_cur, e_cur, a_h)
+            total_rew = total_rew + disc * r_hat
+            disc = disc * gamma * c_hat
+            p_prev = p_h
+
+    ret_particles = torch.stack(horizon_returns, dim=0).mean(dim=0)  # [B] uniform average over h=0..H
+    h_usage = StrategyGraph.usage_entropy(p_accum)
+    h_norm = StrategyGraph.normalized_usage_entropy(p_accum)  # [B] in [0, 1]
     lambda_pars = stance[:, 2]  # [B]
-    j_imag = (ret_particles / s_ret) - lambda_pars * h_usage
+    j_imag = (ret_particles / s_ret) - lambda_pars * h_norm
 
     metrics: dict = {
         "j_imag": float(j_imag.mean().item()),
         "imag_ret_real": float(ret_particles.mean().item()),
         "imag_h_usage": float(h_usage.mean().item()),
         "imag_eff_nodes": float(torch.exp(h_usage).mean().item()),
-        "imag_sigma_epi": sigma_epi_mean,
+        "imag_sigma_epi": sigma_epi_accum,
         "alpha_q_blend": alpha_q,
     }
     if record_step_grad_norms:

@@ -87,7 +87,9 @@ def main():
     for step in range(1, args.steps + 1):
         batch = buf.sample_sequences(args.batch_size, args.seq_len, device=device)
         opt.zero_grad()
-        loss, last_m = compute_world_motor_loss(wm, wm_ema, batch)
+        loss, last_m = compute_world_motor_loss(
+            wm, wm_ema, batch, coord_anchor_w=0.0, anchor_w=0.0, val_aux_w=0.0
+        )
         loss.backward()
         torch.nn.utils.clip_grad_norm_(wm.parameters(), 10.0)
         opt.step()
@@ -100,6 +102,7 @@ def main():
                 f"nll_gain={last_m['intent_nll_gain']:.3f} sens={last_m['intent_action_sens']:.3f} "
                 f"l_coord={last_m['l_coord']:.4f}"
             )
+    wm_ema.load_state_dict(wm.state_dict())
 
     wm.eval()
     with torch.no_grad():

@@ -284,6 +284,12 @@ class StrategyGraph:
         p_safe = p_bar.clamp(min=eps)
         return -(p_safe * p_safe.log()).sum(dim=-1)
 
+    @staticmethod
+    def normalized_usage_entropy(p_bar: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
+        """Scale-invariant usage entropy H(p_bar) / log(M_max) in [0, 1], decoupled from slot count M_max."""
+        m_max = max(2, int(p_bar.shape[-1]))
+        return StrategyGraph.usage_entropy(p_bar, eps=eps) / float(torch.log(torch.tensor(float(m_max))).item())
+
     def active_slot_count(self, b_thresh: float = -6.0) -> torch.Tensor:
         """Number of slots with trigger bias above `b_thresh` per graph [B]."""
         return (self.b >= b_thresh).sum(dim=-1)
