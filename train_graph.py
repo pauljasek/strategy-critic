@@ -702,6 +702,8 @@ def run_training(args: argparse.Namespace) -> dict:
                 lw, _ = compute_world_model_loss(
                     wm, b_w, train_horizon=args.wm_train_horizon,
                     gamma_wm=args.wm_gamma, l_coord_weight=args.l_coord_weight,
+                    lambda_idm=args.lambda_idm, lambda_bt=args.lambda_bt,
+                    lambda_val_aux=args.lambda_val_aux,
                 )
                 lw.backward()
                 torch.nn.utils.clip_grad_norm_(wm.trainable_parameters(), 10.0)
@@ -720,7 +722,7 @@ def run_training(args: argparse.Namespace) -> dict:
                     z_c, _, _, _ = wm.encode_sequence(b_c.obs, b_c.act, b_c.is_first, use_ema=True)
                 lv, g_lam_v, _ = compute_value_critic_loss(
                     critic, target_critic, z_c, b_c.rew, b_c.cont, b_c.is_first,
-                    gamma=cfg.gamma, lam=args.td_lambda,
+                    gamma=cfg.gamma, lam=args.td_lambda, slowreg_weight=args.v_slowreg,
                 )
                 opt_critic.zero_grad()
                 lv.backward()
@@ -732,10 +734,12 @@ def run_training(args: argparse.Namespace) -> dict:
 
             n_graph_params = (live_actor.graph() if live_actor is not None else _new_random_graph(m_max)).num_parameters()
             print(
-                f"[v3 init] env={cfg.env_name} mode={args.mode} M={m_max} top_k={top_k} r_e={edge_rank} "
+                f"[v3.0.1 init] env={cfg.env_name} mode={args.mode} M={m_max} top_k={top_k} r_e={edge_rank} "
                 f"r_mlp={node_mlp_rank} d_s={d_s} graph_params={n_graph_params} d_e={wm.d_e} d_m={wm.d_m} "
-                f"H_wm={args.wm_train_horizon} H_imag={args.imag_horizon} lam_cons={args.lambda_cons} "
-                f"ret_scale={float(critic.ret_scale.item()):.1f} cold_eps={len(buf)} steps={total_env_steps}",
+                f"H_wm={args.wm_train_horizon} H_imag={args.imag_horizon} beta_unc={args.beta_unc} "
+                f"lam_idm={args.lambda_idm} lam_bt={args.lambda_bt} lam_vaux={args.lambda_val_aux} "
+                f"lam_cons={args.lambda_cons} ret_scale={float(critic.ret_scale.item()):.1f} "
+                f"cold_eps={len(buf)} steps={total_env_steps}",
                 flush=True,
             )
 
@@ -826,13 +830,17 @@ def run_training(args: argparse.Namespace) -> dict:
             )
 
         def _sample_cons():
+            # SPEAR/TSIL recalibrated sampling: 50% top-quartile + 50% recent with recent median P_50
             b_cs = buf.sample_sequences(
                 args.cons_batch_size, args.cons_seq_len, device=device,
-                recent_prob=args.cons_recent_prob, tail_frac=args.wm_tail_frac, gamma=cfg.gamma,
+                recent_only=(args.cons_top_q_prob > 0.0),
+                recent_prob=args.cons_recent_prob, tail_frac=args.wm_tail_frac,
+                top_quartile_prob=args.cons_top_q_prob, gamma=cfg.gamma,
             )
             with torch.no_grad():
                 z_cs, _, _, _ = wm.encode_sequence(b_cs.obs, b_cs.act, b_cs.is_first, use_ema=True)
-            return z_cs, b_cs.act, b_cs.rew, b_cs.cont, b_cs.is_first, b_cs.is_valid_act
+            med_ret = buf.recent_median_return() if args.cons_top_q_prob > 0.0 else -float("inf")
+            return z_cs, b_cs.act, b_cs.rew, b_cs.cont, b_cs.is_first, b_cs.is_valid_act, b_cs.ep_ret, med_ret
 
         def _sample_explore_noise() -> float:
             if args.explore_noise > 0.0:
@@ -860,24 +868,37 @@ def run_training(args: argparse.Namespace) -> dict:
         for it in range(start_iter, args.iterations + 1):
             it_t0 = time.time()
 
-            # 1. Update Decoder-Free SimNorm Multi-Step WorldModel
+            # 1. Update Decoder-Free SimNorm Multi-Step WorldModel (EP-IDM + Barlow Twins + val_aux + k=1 rew/cont)
             wm.train()
+            target_critic.eval()
             wm_m: dict[str, float] = {}
             for _ in range(args.wm_steps):
                 b_w = buf.sample_sequences(
                     args.wm_batch_size, args.wm_seq_len, device=device, tail_frac=args.wm_tail_frac, gamma=cfg.gamma
                 )
+                v_aux_tgt = None
+                if args.lambda_val_aux > 0.0:
+                    with torch.no_grad():
+                        z_w_ema, _, _, _ = wm.encode_sequence(b_w.obs, b_w.act, b_w.is_first, use_ema=True)
+                        v_t_ema = target_critic.v_mean(z_w_ema)
+                        g_w = compute_lambda_returns(
+                            b_w.rew[:, :-1], b_w.cont[:, :-1], v_t_ema[:, 1:],
+                            is_first_next=b_w.is_first[:, 1:], gamma=cfg.gamma, lam=args.td_lambda,
+                        )
+                        v_aux_tgt = torch.cat([g_w, v_t_ema[:, -1:]], dim=1)
                 opt_wm.zero_grad()
                 lw, wm_m = compute_world_model_loss(
                     wm, b_w, train_horizon=args.wm_train_horizon,
                     gamma_wm=args.wm_gamma, l_coord_weight=args.l_coord_weight,
+                    lambda_idm=args.lambda_idm, lambda_bt=args.lambda_bt,
+                    lambda_val_aux=args.lambda_val_aux, v_targets=v_aux_tgt,
                 )
                 lw.backward()
                 torch.nn.utils.clip_grad_norm_(wm.trainable_parameters(), 10.0)
                 opt_wm.step()
                 wm.sync_ema(tau=args.wm_ema_tau)
 
-            # 2. Update 5-Ensemble Symlog Two-Hot Value Critic V_psi(z) via Real TD(lambda)
+            # 2. Update 5-Ensemble Symlog Two-Hot Value Critic V_psi(z) via Real TD(lambda) + DreamerV3 slowreg
             wm.eval()
             critic.train()
             cr_m: dict[str, float] = {}
@@ -890,7 +911,7 @@ def run_training(args: argparse.Namespace) -> dict:
                     z_c, _, _, _ = wm.encode_sequence(b_c.obs, b_c.act, b_c.is_first, use_ema=True)
                 lv, g_lam_v, cr_m = compute_value_critic_loss(
                     critic, target_critic, z_c, b_c.rew, b_c.cont, b_c.is_first,
-                    gamma=cfg.gamma, lam=args.td_lambda,
+                    gamma=cfg.gamma, lam=args.td_lambda, slowreg_weight=args.v_slowreg,
                 )
                 opt_critic.zero_grad()
                 lv.backward()
@@ -1300,8 +1321,11 @@ def run_training(args: argparse.Namespace) -> dict:
                         f"id15_iqm={id_iqm:+7.1f} (mean={eval_rec['id15']['mean']:+6.1f}±{eval_rec['id15']['se']:.1f} "
                         f"land={eval_rec['id15']['n_land']}/{eval_rec['id15']['n_seeds']}){ood_str} "
                         f"nodes={eval_rec['eff_nodes']:.1f} (act={eval_rec['active_slots']:.0f}/{m_max}) "
-                        f"wm_mae={eval_rec['wm_term_rew_mae']:.1f} cont_rec={eval_rec['wm_term_cont_recall']:.2f} "
-                        f"ol_mse={eval_rec['wm_ol_e_mse']:.4f}",
+                        f"wm_mae={eval_rec['wm_term_rew_mae']:.1f} (ex={eval_rec['wm_term_exact_e_mae']:.1f} "
+                        f"pr={eval_rec['wm_term_prior_mean']:+.0f}/{eval_rec['wm_term_true_mean']:+.0f}) "
+                        f"cont_rec={eval_rec['wm_term_cont_recall']:.2f} "
+                        f"r2={eval_rec['e_to_obs_r2_mean']:.2f}(min={eval_rec['e_to_obs_r2_min']:.2f}) "
+                        f"rank={eval_rec['e_eff_rank']:.1f}",
                         flush=True,
                     )
 
@@ -1327,6 +1351,9 @@ def run_training(args: argparse.Namespace) -> dict:
                 "l_dyn": round(wm_m.get("l_dyn", 0.0), 4),
                 "l_rew": round(wm_m.get("l_rew", 0.0), 4),
                 "l_cont": round(wm_m.get("l_cont", 0.0), 4),
+                "l_idm": round(wm_m.get("l_idm", 0.0), 4),
+                "l_bt": round(wm_m.get("l_bt", 0.0), 4),
+                "l_val_aux": round(wm_m.get("l_val_aux", 0.0), 4),
                 "l_coord": round(wm_m.get("l_coord", 0.0), 4),
                 "raw_kl": round(wm_m.get("raw_kl", 0.0), 2),
                 "e_mse_open": round(wm_m.get("e_mse_open", 0.0), 5),
@@ -1336,6 +1363,8 @@ def run_training(args: argparse.Namespace) -> dict:
                 "v_ens_std": round(cr_m.get("v_ens_std", 0.0), 2),
                 "ret_scale": round(cr_m.get("ret_scale", 1.0), 2),
                 "l_cons": round(live_m.get("l_cons", arch_j_m.get("arch_l_cons", 0.0)), 4),
+                "cons_pos_frac": round(live_m.get("cons_pos_adv_frac", 0.0), 3),
+                "topk_flip_rate": round(live_m.get("topk_flip_rate", 0.0), 3),
                 "l_load": round(live_m.get("l_load", 0.0), 4),
                 "l_awr": round(awr_loss_val, 4),
                 "buf_eps": len(buf),
@@ -1359,7 +1388,8 @@ def run_training(args: argparse.Namespace) -> dict:
             print(
                 f"it={it:3d} steps={total_env_steps:6d} live={row['screen_best']:7.1f} elite={row['elite_return']:7.1f} "
                 f"lcb={row['inc_lcb']:7.1f}(n={inc_n:2d}) id15={id_s} ood20={ood_s} nodes={row['eff_nodes']:.1f} "
-                f"dyn={row['l_dyn']:.3f} rew={row['l_rew']:.2f} lv={row['l_v']:.2f} cons={row['l_cons']:.3f} "
+                f"dyn={row['l_dyn']:.2f} idm={row['l_idm']:.2f} bt={row['l_bt']:.2f} rew={row['l_rew']:.2f} "
+                f"lv={row['l_v']:.2f} cons={row['l_cons']:.3f} flip={row['topk_flip_rate']:.2f} "
                 f"bmax={row['buf_max_ret']:+6.1f}{arch_s} dt={row['elapsed_s']:.1f}s",
                 flush=True,
             )
@@ -1385,7 +1415,7 @@ def run_training(args: argparse.Namespace) -> dict:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Strategy Critic v3 High-Capacity Trainer")
+    p = argparse.ArgumentParser(description="Strategy Critic v3.0.1 High-Capacity Trainer")
     p.add_argument("--env", type=str, default="LunarLanderContinuous-v3")
     p.add_argument("--mode", type=str, default="adam_only", choices=["adam_only", "architect_polish", "architect_only"])
     p.add_argument("--enable-gust", action="store_true")
@@ -1398,7 +1428,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--node-mlp-rank", type=int, default=8)
     p.add_argument("--d-s", type=int, default=16)
 
-    # Decoder-free SimNorm EMA Multi-Step WorldModel
+    # Decoder-free SimNorm EMA Multi-Step WorldModel + EP-IDM + Barlow Twins + val_aux (1-flag ablatable)
     p.add_argument("--d-e", type=int, default=32)
     p.add_argument("--simnorm-v", type=int, default=4)
     p.add_argument("--d-m", type=int, default=16)
@@ -1409,25 +1439,30 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--wm-train-horizon", type=int, default=4)
     p.add_argument("--wm-gamma", type=float, default=0.8)
     p.add_argument("--l-coord-weight", type=float, default=0.1)
+    p.add_argument("--lambda-idm", type=float, default=1.0)
+    p.add_argument("--lambda-bt", type=float, default=1.0)
+    p.add_argument("--lambda-val-aux", type=float, default=0.5)
     p.add_argument("--wm-ema-tau", type=float, default=0.99)
     p.add_argument("--wm-tail-frac", type=float, default=0.25)
 
-    # Behavioral Strategy Critic (5-Ensemble Symlog Two-Hot V_psi(z))
+    # Behavioral Strategy Critic (5-Ensemble Symlog Two-Hot V_psi(z) + slowreg + pessimistic ensemble)
     p.add_argument("--d-c", type=int, default=128)
     p.add_argument("--n-ens", type=int, default=5)
     p.add_argument("--val-bins", type=int, default=101)
     p.add_argument("--td-lambda", type=float, default=0.95)
-    p.add_argument("--imag-horizon", type=int, default=10)
+    p.add_argument("--v-slowreg", type=float, default=1.0)
+    p.add_argument("--imag-horizon", type=int, default=5)
     p.add_argument("--s-particles", type=int, default=1)
-    p.add_argument("--beta-unc", type=float, default=0.0)
+    p.add_argument("--beta-unc", type=float, default=0.5)
     p.add_argument("--lambda-load", type=float, default=0.01)
 
-    # Advantage-Weighted Real Consolidation (1-flag ablatable via --lambda-cons 0.0)
+    # Recalibrated Advantage-Weighted Real Consolidation (SPEAR/TSIL, 1-flag ablatable via --lambda-cons 0.0)
     p.add_argument("--lambda-cons", type=float, default=0.5)
     p.add_argument("--beta-cons", type=float, default=0.5)
     p.add_argument("--cons-batch-size", type=int, default=16)
     p.add_argument("--cons-seq-len", type=int, default=32)
     p.add_argument("--cons-recent-prob", type=float, default=0.5)
+    p.add_argument("--cons-top-q-prob", type=float, default=0.5)
 
     # Surgical Sparse StrategyArchitect
     p.add_argument("--d-a", type=int, default=96)
@@ -1456,10 +1491,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--critic-batch-size", type=int, default=16)
     p.add_argument("--critic-seq-len", type=int, default=32)
     p.add_argument("--critic-recent-prob", type=float, default=0.7)
-    p.add_argument("--critic-tau", type=float, default=0.99)
+    p.add_argument("--critic-tau", type=float, default=0.98)
 
     p.add_argument("--pool-size", type=int, default=6)
-    p.add_argument("--n-opt", type=int, default=24)
+    p.add_argument("--n-opt", type=int, default=12)
     p.add_argument("--m-start", type=int, default=32)
 
     # Decoupled deployment + Seed-Free Archive
@@ -1488,7 +1523,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--wm-lr", type=float, default=1e-3)
     p.add_argument("--critic-lr", type=float, default=1e-3)
     p.add_argument("--arch-lr", type=float, default=3e-4)
-    p.add_argument("--live-lr", type=float, default=3e-3)
+    p.add_argument("--live-lr", type=float, default=1e-3)
 
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")

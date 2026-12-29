@@ -44,7 +44,15 @@ def test_v3_symlog_twohot_roundtrip_and_gradients():
     assert torch.allclose(probs.sum(dim=-1), torch.ones_like(vals), atol=1e-6)
     logits = torch.log(probs.clamp(min=1e-12))
     decoded = th.decode(logits)
-    assert torch.allclose(decoded, vals, rtol=1e-3, atol=1e-2)
+    assert torch.allclose(decoded, vals, rtol=1e-2, atol=0.25)
+
+    # Zero logits decode cleanly to 0.0
+    assert abs(float(th.decode(torch.zeros(101)).item())) < 1e-4
+
+    # Bimodal mixture test (no Jensen collapse!): 80% at -100 + 20% at 0 must decode near -80.0 (not -39.1!)
+    p_mix = 0.8 * th.encode(torch.tensor(-100.0)) + 0.2 * th.encode(torch.tensor(0.0))
+    val_mix = float(th.decode(torch.log(p_mix.clamp(min=1e-12))).item())
+    assert abs(val_mix - (-80.0)) < 1.0, f"Expected real-space expectation ~ -80.0, got {val_mix}"
 
     raw_logits = torch.randn(7, 101, requires_grad=True)
     loss = th.loss(raw_logits, vals).mean()
@@ -406,3 +414,56 @@ def test_v3_ucb_lcb_archive_properties():
     brittle.mean_return = 135.0
     elites, contenders, promoted, _ = ucb_lcb_update_elites_and_prune(elites, contenders, sigma_buf, n_min=4)
     assert promoted is brittle and elites[0] is brittle
+
+
+def test_v3_0_1_grounding_and_spear_consolidation():
+    torch.manual_seed(42)
+    env = make_stoch_env("LunarLanderContinuous-v3", enable_wind=True, max_episode_steps=30)
+    buf = StratifiedEpisodeBuffer(max_episodes=20, seed=42)
+    try:
+        for sd in range(8):
+            buf.add_episode(rollout_random_episode(env, seed=sd, mode="mixed"))
+    finally:
+        env.close()
+
+    wm = WorldModel(d_obs=8, d_act=2, d_e=16, simnorm_v=4, d_m=8, d_h=32, n_w=4, k_w=4, rew_bins=51)
+    critic = ValueEnsembleCritic(d_z=24, d_hid=32, n_ens=3, num_bins=51)
+    tgt = critic.make_target_copy()
+
+    # Zero-init logits decode cleanly to ~0.0
+    assert float(critic.v_mean(torch.randn(4, 24)).abs().max().item()) < 1e-4
+
+    # Top-quartile sampling returns ep_ret and recent_median_return is finite
+    batch = buf.sample_sequences(6, 16, tail_frac=0.25, top_quartile_prob=0.5)
+    assert batch.ep_ret is not None and batch.ep_ret.shape == (6, 16)
+    med = buf.recent_median_return()
+    assert -1e6 < med < 1e6
+
+    # WM grounding losses (EP-IDM + Barlow Twins + val_aux + O(1) simplex KL) flow to all trainable params
+    wm.zero_grad()
+    loss, m = compute_world_model_loss(wm, batch, train_horizon=4, lambda_idm=1.0, lambda_bt=1.0, lambda_val_aux=0.5)
+    assert torch.isfinite(loss) and m["l_idm"] > 0.0 and m["l_bt"] > 0.0 and m["l_val_aux"] > 0.0
+    loss.backward()
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in wm.trainable_parameters())
+
+    diag = evaluate_wm_diagnostics(wm, buf.all_episodes(), horizon=4)
+    assert "e_to_obs_r2_mean" in diag and "e_eff_rank" in diag and "wm_term_exact_e_mae" in diag
+
+    # SPEAR/TSIL recalibrated L_cons zeroes out batches strictly below median_ret
+    g = StrategyGraph.random_init(1, 8, d_z=24, d_a=2, top_k=4, edge_rank=4, node_mlp_rank=4, d_s=4)
+    with torch.no_grad():
+        z_s, _, _, _ = wm.encode_sequence(batch.obs, batch.act, batch.is_first, use_ema=True)
+    l_zero, m_zero = compute_consolidation_loss(
+        critic, tgt, g, z_s, batch.act, batch.rew, batch.cont, batch.is_first, batch.is_valid_act,
+        ep_ret_seq=batch.ep_ret, median_ret=1e9, positive_adv_only=True,
+    )
+    assert float(l_zero.item()) == 0.0 and m_zero["cons_pos_adv_frac"] == 0.0
+
+    # Read-only topk_flip_rate is returned cleanly in [0, 1]
+    e0 = simnorm(torch.randn(1, 4, 16), 4)
+    _, _, m_im = compute_imagination_objective(
+        wm, critic, g, e0, torch.randn(1, 4, 32), torch.randn(1, 4, 24), torch.zeros(1, 4, 8), torch.zeros(1, 4, 4),
+        horizon=5, beta_unc=0.5,
+    )
+    assert 0.0 <= m_im["topk_flip_rate"] <= 1.0
+

@@ -1,14 +1,15 @@
-"""Decoder-Free Multi-Step World Model (WorldModel, v3).
+"""Decoder-Free Multi-Step World Model (WorldModel, v3.0.1).
 
-Architecture (per docs/MASTER_PLAN.md Section 2.2):
-  - 32-d decoder-free SimNorm EMA Encoder: e_t = SimNorm(Enc_theta(symlog(o_t))) (G=8 groups of V=4)
-    plus EMA target Enc_ema. Swappable between MLP (vectors) and CNN (pixels) with zero downstream changes.
+Strictly decoder-free representation grounding (per docs/MASTER_PLAN.md & v3.0.1 patch):
+  - 32-d decoder-free SimNorm EMA Encoder: e_t = SimNorm(Enc_theta(symlog(o_t))) (G=8, V=4),
+    swappable between MLP (vectors) and CNN (pixels) with zero downstream changes.
   - Recurrent belief: h_t = GRUCell([e_t, a_{t-1}], h_{t-1}), m_t = tanh(W_m h_t), z_t = [e_t, m_t].
-  - Belief-factored residual stochastic dynamics on the SimNorm simplex:
-    d_t = dyn_mlp([e_t, m_t, a_t]), discrete w_{t+1} (n_w x k_w categorical, 1% unimix),
-    e_hat_{t+1} = SimNorm(log(e_t) + pred_head([d_t, w_{t+1}])).
-  - Scale-free Symlog Two-Hot rew_head + class-balanced cont_head on [e_hat_{t+1}, d_t].
-  - Multi-step open-loop consistency loss (H_train=4, ablatable to 1) + l_coord EMA anchor.
+  - O(1)-scaled multi-step open-loop consistency on SimNorm simplex (KL summed across G groups, H_train=4).
+  - EP-IDM (k=1 and k=4): provably preserves unstable & controllable modes (Toso et al., 2026).
+  - Internal Barlow Twins L_BT(e_t, Proj(z_t)) (R2-Dreamer, ICLR 2026): lifts effective rank & preserves
+    sparse contact/subtle features with zero obs_dec and zero augmentation.
+  - Auxiliary two-hot value head val_aux + exact k=1 SymlogTwoHot rew_head (real-space expectation,
+    zero-init logits) + balanced k=1 cont_head + l_coord EMA anchor.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from __future__ import annotations
 import copy
 from typing import Sequence
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -42,6 +44,13 @@ def simnorm(x: torch.Tensor, group_size: int = 4) -> torch.Tensor:
     shape = x.shape
     g = shape[-1] // group_size
     return F.softmax(x.reshape(*shape[:-1], g, group_size), dim=-1).reshape(shape)
+
+
+def simplex_kl(target_e: torch.Tensor, pred_e: torch.Tensor) -> torch.Tensor:
+    """O(1)-scaled group-wise simplex KL divergence summed across all G groups (0 iff pred_e == target_e)."""
+    t = target_e.clamp(min=1e-6)
+    p = pred_e.clamp(min=1e-6)
+    return (t * (torch.log(t) - torch.log(p))).sum(dim=-1)
 
 
 class MLPObsEncoder(nn.Module):
@@ -94,8 +103,23 @@ def balanced_kl(
     return dyn_weight * kl_dyn + (1.0 - dyn_weight) * kl_rep
 
 
+def barlow_twins_loss(z1: torch.Tensor, z2: torch.Tensor, *, lambda_off: float = 0.0051) -> torch.Tensor:
+    """R2-Dreamer internal Barlow Twins loss L_BT(e_t, Proj(z_t)), normalized by feature dim D."""
+    N, D = z1.shape
+    if N < 4:
+        return torch.zeros((), device=z1.device, dtype=z1.dtype)
+    z1_n = (z1 - z1.mean(dim=0, keepdim=True)) / (z1.std(dim=0, unbiased=False, keepdim=True) + 1e-4)
+    z2_n = (z2 - z2.mean(dim=0, keepdim=True)) / (z2.std(dim=0, unbiased=False, keepdim=True) + 1e-4)
+    c = (z1_n.T @ z2_n) / float(N)  # [D, D]
+    diag = torch.diagonal(c)
+    on_diag = (diag - 1.0).pow(2).sum()
+    off_mask = 1.0 - torch.eye(D, device=z1.device, dtype=z1.dtype)
+    off_diag = (c.pow(2) * off_mask).sum()
+    return (on_diag + float(lambda_off) * off_diag) / float(D)
+
+
 class WorldModel(nn.Module):
-    """Decoder-free, SimNorm EMA, belief-factored multi-step stochastic World Model."""
+    """Decoder-free, SimNorm EMA, EP-IDM + Barlow-Twins grounded multi-step stochastic World Model."""
 
     def __init__(
         self,
@@ -124,7 +148,7 @@ class WorldModel(nn.Module):
         self.k_w = int(k_w)
         self.d_w = self.n_w * self.k_w
 
-        # Swappable decoder-free SimNorm encoder + EMA target copy (no obs_dec!)
+        # Swappable decoder-free SimNorm encoder + EMA target copy (strictly NO obs_dec!)
         self.obs_encoder: nn.Module = (
             obs_encoder
             if obs_encoder is not None
@@ -150,9 +174,22 @@ class WorldModel(nn.Module):
         nn.init.normal_(self.pred_head[-1].weight, mean=0.0, std=0.01)
         nn.init.zeros_(self.pred_head[-1].bias)
 
-        # Scale-free Symlog Two-Hot reward head + balanced continue head on [e_{t+1}, d_t]
+        # Decoder-free grounding heads (strictly inside WM training, 100% CNN-pixel swappable):
+        # 1. Endpoint Inverse Dynamics (EP-IDM k=1 and k=4)
+        self.idm1_head = _mlp(2 * self.d_e, [self.d_h], self.d_act)
+        self.idm4_head = _mlp(2 * self.d_e, [self.d_h], 4 * self.d_act)
+        # 2. Internal Barlow Twins projector: Proj(z_t) -> R^{d_e}
+        self.bt_proj = _mlp(self.d_z, [self.d_h], self.d_e)
+        # 3. Auxiliary SymlogTwoHot value head on z_t (zero-init logits)
         self.rew_twohot = SymlogTwoHot(num_bins=int(rew_bins), vmin=-10.0, vmax=10.0)
+        self.val_aux_head = _mlp(self.d_z, [128], self.rew_twohot.num_bins)
+        nn.init.zeros_(self.val_aux_head[-1].weight)
+        nn.init.zeros_(self.val_aux_head[-1].bias)
+
+        # Scale-free k=1 SymlogTwoHot reward head (zero-init logits) + balanced k=1 continue head
         self.rew_head = _mlp(self.d_e + self.d_h, [128, 128], self.rew_twohot.num_bins)
+        nn.init.zeros_(self.rew_head[-1].weight)
+        nn.init.zeros_(self.rew_head[-1].bias)
         self.cont_head = _mlp(self.d_e + self.d_h, [64, 64], 1)
 
     @torch.no_grad()
@@ -215,7 +252,7 @@ class WorldModel(nn.Module):
         """Deterministic belief rollout over [B, T, d_obs] -> (z, h, e, m)."""
         B, T, _ = obs.shape
         device, dtype = obs.device, obs.dtype
-        e = self.encode_obs(obs, use_ema=use_ema)  # [B, T, d_e]
+        e = self.encode_obs(obs, use_ema=use_ema)
         h_cur = torch.zeros(B, self.d_h, device=device, dtype=dtype)
         zero_a = torch.zeros(B, self.d_act, device=device, dtype=dtype)
         hs, ms = [], []
@@ -267,11 +304,6 @@ def _terminal_balance_weights(c_tgt: torch.Tensor, max_neg_w: float = 10.0) -> t
     return torch.ones_like(c_tgt)
 
 
-def _balanced_cont_bce(c_logits: torch.Tensor, c_tgt: torch.Tensor, max_neg_w: float = 10.0) -> torch.Tensor:
-    w_cont = _terminal_balance_weights(c_tgt, max_neg_w=max_neg_w)
-    return (F.binary_cross_entropy_with_logits(c_logits, c_tgt, reduction="none") * w_cont).sum() / w_cont.sum()
-
-
 def compute_world_model_loss(
     wm: WorldModel,
     batch: SequenceBatch,
@@ -279,8 +311,18 @@ def compute_world_model_loss(
     train_horizon: int = 4,
     gamma_wm: float = 0.8,
     l_coord_weight: float = 0.1,
+    lambda_idm: float = 1.0,
+    lambda_bt: float = 1.0,
+    lambda_val_aux: float = 0.5,
+    v_targets: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Multi-step open-loop consistency WorldModel loss (decoder-free SimNorm EMA JEPA + Two-Hot rew)."""
+    """Decoder-free SimNorm EMA multi-step WorldModel loss:
+      - O(1)-scaled group-wise simplex KL dynamics over k=1..H_train + balanced_kl
+      - Exact k=1 SymlogTwoHot rew_head + balanced cont_head (zero k=2..4 touchdown timing blur)
+      - EP-IDM (k=1 and k=4) preserving unstable/controllable modes
+      - Internal Barlow Twins L_BT(e_t, Proj(z_t)) preserving rank & sparse contacts
+      - Optional auxiliary two-hot value head val_aux + l_coord EMA anchor
+    """
     z, h, e, m = wm.encode_sequence(batch.obs, batch.act, batch.is_first, use_ema=False)
     with torch.no_grad():
         e_ema = wm.encode_obs(batch.obs, use_ema=True)
@@ -288,28 +330,90 @@ def compute_world_model_loss(
     B, T, _ = batch.obs.shape
     H_tr = max(1, min(int(train_horizon), max(1, T - 1)))
 
-    l_coord = (e - e_ema).pow(2).sum(dim=-1).mean()
+    l_coord = simplex_kl(e_ema, e).mean()
     l_m_reg = 0.005 * m.pow(2).sum(dim=-1).mean()
-
     zero = torch.zeros((), device=z.device, dtype=z.dtype)
+
+    # 1. R2-Dreamer Internal Barlow Twins L_BT(e_t, Proj(z_t))
+    if lambda_bt > 0.0:
+        e_flat = e.reshape(-1, wm.d_e)
+        k_flat = wm.bt_proj(z.reshape(-1, wm.d_z))
+        l_bt = barlow_twins_loss(e_flat, k_flat, lambda_off=0.0051)
+    else:
+        l_bt = zero
+
+    # 2. Auxiliary Two-Hot Value Head on z_t (defaults to batch.rtg if v_targets is None)
+    if lambda_val_aux > 0.0:
+        val_tgt = v_targets if v_targets is not None else batch.rtg
+        val_mask = batch.is_valid_act > 0.5
+        if val_mask.any():
+            v_logits = wm.val_aux_head(z[val_mask])
+            l_val_aux = wm.rew_twohot.loss(v_logits, val_tgt[val_mask]).mean()
+        else:
+            l_val_aux = zero
+    else:
+        l_val_aux = zero
+
     if T <= 1:
-        total = l_coord_weight * l_coord + l_m_reg
+        total = l_coord_weight * l_coord + lambda_bt * l_bt + lambda_val_aux * l_val_aux + l_m_reg
         return total, {
             "loss": float(total.item()), "l_dyn": 0.0, "l_kl": 0.0, "raw_kl": 0.0,
-            "e_mse_post": 0.0, "e_mse_prior": 0.0, "l_rew": 0.0, "l_cont": 0.0,
-            "l_coord": float(l_coord.item()), "l_m_reg": float(l_m_reg.item()),
-            "m_rms": float(m.detach().pow(2).mean().sqrt().item()),
+            "e_mse_post": 0.0, "e_mse_prior": 0.0, "e_mse_open": 0.0,
+            "l_rew": 0.0, "l_cont": 0.0, "l_idm": 0.0, "l_bt": float(l_bt.item()),
+            "l_val_aux": float(l_val_aux.item()), "l_coord": float(l_coord.item()),
+            "l_m_reg": float(l_m_reg.item()), "m_rms": float(m.detach().pow(2).mean().sqrt().item()),
         }
 
-    # Open-loop multi-step rollout starting from every valid t in [0..T-2]
-    e_cur = e[:, :-1]   # [B, T-1, d_e] (carries gradient into obs_encoder)
-    h_cur = h[:, :-1]   # [B, T-1, d_h]
-    alive = (1.0 - batch.is_first[:, 1:]) > 0.5  # [B, T-1]
+    # 3. EP-IDM (k=1 and k=4): provably preserves unstable/controllable modes in e_t
+    if lambda_idm > 0.0:
+        valid_1 = (1.0 - batch.is_first[:, 1:]) > 0.5
+        if valid_1.any():
+            idm1_in = torch.cat([e[:, :-1][valid_1], e[:, 1:][valid_1]], dim=-1)
+            a1_pred = torch.tanh(wm.idm1_head(idm1_in))
+            l_idm1 = F.mse_loss(a1_pred, batch.act[:, :-1][valid_1])
+        else:
+            l_idm1 = zero
+
+        if T >= 5:
+            valid_4 = (
+                ((1.0 - batch.is_first[:, 1 : T - 3]) > 0.5)
+                & ((1.0 - batch.is_first[:, 2 : T - 2]) > 0.5)
+                & ((1.0 - batch.is_first[:, 3 : T - 1]) > 0.5)
+                & ((1.0 - batch.is_first[:, 4:T]) > 0.5)
+                & (batch.cont[:, 0 : T - 4] > 0.5)
+                & (batch.cont[:, 1 : T - 3] > 0.5)
+                & (batch.cont[:, 2 : T - 2] > 0.5)
+            )
+            if valid_4.any():
+                idm4_in = torch.cat([e[:, :-4][valid_4], e[:, 4:][valid_4]], dim=-1)
+                a4_tgt = torch.cat(
+                    [
+                        batch.act[:, 0 : T - 4][valid_4],
+                        batch.act[:, 1 : T - 3][valid_4],
+                        batch.act[:, 2 : T - 2][valid_4],
+                        batch.act[:, 3 : T - 1][valid_4],
+                    ],
+                    dim=-1,
+                )
+                a4_pred = torch.tanh(wm.idm4_head(idm4_in))
+                l_idm4 = F.mse_loss(a4_pred, a4_tgt)
+            else:
+                l_idm4 = zero
+        else:
+            l_idm4 = zero
+        l_idm = 0.5 * (l_idm1 + l_idm4)
+    else:
+        l_idm = zero
+
+    # 4. Multi-step open-loop latent consistency (H_train=4) + STRICT k=1 reward & continue heads
+    e_cur = e[:, :-1]
+    h_cur = h[:, :-1]
+    alive = (1.0 - batch.is_first[:, 1:]) > 0.5
 
     dyn_acc = zero
     kl_acc = zero
-    rew_acc = zero
-    cont_acc = zero
+    l_rew = zero
+    l_cont = zero
     w_sum = 0.0
 
     raw_kl_1 = 0.0
@@ -322,15 +426,12 @@ def compute_world_model_loss(
         if k > 1:
             e_cur = e_cur[:, :-1]
             h_cur = h_cur[:, :-1]
-            # Valid only if prior step did not terminate and target step k is not a new reset
             alive = alive[:, :-1] & ((1.0 - batch.is_first[:, k:T]) > 0.5) & (batch.cont[:, k - 2 : T - 2] > 0.5)
 
         if not alive.any():
             break
 
         act_k = batch.act[:, k - 1 : T - 1]
-        rew_k = batch.rew[:, k - 1 : T - 1]
-        cont_k = batch.cont[:, k - 1 : T - 1]
         e_tgt_k = e_ema[:, k:T]
 
         m_cur = torch.tanh(wm.m_proj(h_cur))
@@ -344,26 +445,27 @@ def compute_world_model_loss(
         e_hat_post = wm.pred_e(e_cur, d_cur, w_post)
         e_hat_prior = wm.pred_e(e_cur, d_cur, w_prior)
 
-        # Combine posterior reconstruction + open-loop prior consistency on SimNorm EMA target
-        dyn_post = (e_hat_post - e_tgt_k).pow(2).sum(dim=-1)[alive].mean()
-        dyn_prior = (e_hat_prior - e_tgt_k).pow(2).sum(dim=-1)[alive].mean()
+        # O(1)-scaled group-wise simplex KL dynamics loss
+        dyn_post = simplex_kl(e_tgt_k, e_hat_post)[alive].mean()
+        dyn_prior = simplex_kl(e_tgt_k, e_hat_prior)[alive].mean()
         l_dyn_k = 0.5 * (dyn_post + dyn_prior)
         l_kl_k = balanced_kl(q_log[alive], p_log[alive], free_bits=1.0, dyn_weight=0.8)
 
-        # Reward & continue predicted from open-loop [e_hat_prior, d_cur] (exact match to imagine_step)
-        rh_in = torch.cat([e_hat_prior, d_cur], dim=-1)
-        c_tgt_k = cont_k[alive]
-        w_term = _terminal_balance_weights(c_tgt_k, max_neg_w=10.0)
-        r_logits = wm.rew_head(rh_in)
-        l_rew_k = (wm.rew_twohot.loss(r_logits[alive], rew_k[alive]) * w_term).sum() / w_term.sum()
-        c_logits = wm.cont_head(rh_in).squeeze(-1)[alive]
-        l_cont_k = (F.binary_cross_entropy_with_logits(c_logits, c_tgt_k, reduction="none") * w_term).sum() / w_term.sum()
+        # Train rew_head & cont_head STRICTLY on exact k=1 transitions (zero k=2..4 touchdown timing blur!)
+        if k == 1:
+            rew_1 = batch.rew[:, :-1]
+            cont_1 = batch.cont[:, :-1]
+            rh_in = torch.cat([e_hat_prior, d_cur], dim=-1)
+            c_tgt_1 = cont_1[alive]
+            w_term = _terminal_balance_weights(c_tgt_1, max_neg_w=10.0)
+            r_logits = wm.rew_head(rh_in)
+            l_rew = (wm.rew_twohot.loss(r_logits[alive], rew_1[alive]) * w_term).sum() / w_term.sum()
+            c_logits = wm.cont_head(rh_in).squeeze(-1)[alive]
+            l_cont = (F.binary_cross_entropy_with_logits(c_logits, c_tgt_1, reduction="none") * w_term).sum() / w_term.sum()
 
         wk = float(gamma_wm ** (k - 1))
         dyn_acc = dyn_acc + wk * l_dyn_k
         kl_acc = kl_acc + wk * l_kl_k
-        rew_acc = rew_acc + wk * l_rew_k
-        cont_acc = cont_acc + wk * l_cont_k
         w_sum += wk
 
         with torch.no_grad():
@@ -382,12 +484,20 @@ def compute_world_model_loss(
     if w_sum > 0.0:
         l_dyn = dyn_acc / w_sum
         l_kl = kl_acc / w_sum
-        l_rew = rew_acc / w_sum
-        l_cont = cont_acc / w_sum
     else:
-        l_dyn = l_kl = l_rew = l_cont = zero
+        l_dyn = l_kl = zero
 
-    total = l_dyn + 0.1 * l_kl + l_rew + 0.5 * l_cont + l_coord_weight * l_coord + l_m_reg
+    total = (
+        l_dyn
+        + 0.1 * l_kl
+        + l_rew
+        + 0.5 * l_cont
+        + float(lambda_idm) * l_idm
+        + float(lambda_bt) * l_bt
+        + float(lambda_val_aux) * l_val_aux
+        + float(l_coord_weight) * l_coord
+        + l_m_reg
+    )
     metrics = {
         "loss": float(total.item()),
         "l_dyn": float(l_dyn.item()),
@@ -398,6 +508,9 @@ def compute_world_model_loss(
         "e_mse_open": e_mse_open_last,
         "l_rew": float(l_rew.item()),
         "l_cont": float(l_cont.item()),
+        "l_idm": float(l_idm.item()),
+        "l_bt": float(l_bt.item()),
+        "l_val_aux": float(l_val_aux.item()),
         "l_coord": float(l_coord.item()),
         "l_m_reg": float(l_m_reg.item()),
         "m_rms": float(m.detach().pow(2).mean().sqrt().item()),
@@ -413,13 +526,18 @@ def evaluate_wm_diagnostics(
     horizon: int = 4,
     device: torch.device | str = "cpu",
 ) -> dict[str, float]:
-    """Read-only diagnostic: 1-step terminal rew MAE, terminal cont recall, and H-step open-loop e_mse."""
+    """Read-only diagnostic: terminal rew MAE (prior & exact e_next), cont recall, open-loop e_mse, and e_t R^2/rank."""
     was_train = wm.training
     wm.eval()
     term_rew_errs: list[float] = []
+    term_exact_errs: list[float] = []
+    term_pred_vals: list[float] = []
+    term_true_vals: list[float] = []
     term_cont_hits: list[float] = []
     nonterm_cont_hits: list[float] = []
     ol_mses: list[float] = []
+    obs_chunks: list[torch.Tensor] = []
+    e_chunks: list[torch.Tensor] = []
 
     for ep in episodes:
         L = ep.ep_len
@@ -428,22 +546,34 @@ def evaluate_wm_diagnostics(
         obs = ep.obs[: L + 1].to(device).unsqueeze(0)
         act = ep.act[: L + 1].to(device).unsqueeze(0)
         fir = ep.is_first[: L + 1].to(device).unsqueeze(0)
-        _, h_seq, e_seq, _ = wm.encode_sequence(obs, act, fir, use_ema=True)
-        e_t, h_t = e_seq[0, :-1], h_seq[0, :-1]
+        _, h_seq, e_seq, m_seq = wm.encode_sequence(obs, act, fir, use_ema=True)
+        obs_chunks.append(ep.obs[:L].cpu())
+        e_chunks.append(e_seq[0, :L].cpu())
+
+        e_t, h_t, m_t = e_seq[0, :-1], h_seq[0, :-1], m_seq[0, :-1]
+        e_n_true = e_seq[0, 1:]
         a_t = ep.act[:L].to(device)
-        _, _, _, r_hat, c_hat = wm.imagine_step(e_t, h_t, a_t)
+        d_t = wm.dyn_mlp(torch.cat([e_t, m_t, a_t], dim=-1))
+        p_logits = wm.prior(d_t).view(L, wm.n_w, wm.k_w)
+        e_pr = wm.pred_e(e_t, d_t, sample_cat_st(p_logits, unimix=0.01))
+        r_hat = wm.rew_twohot.decode(wm.rew_head(torch.cat([e_pr, d_t], dim=-1)))
+        r_exact = wm.rew_twohot.decode(wm.rew_head(torch.cat([e_n_true, d_t], dim=-1)))
+        c_hat = torch.sigmoid(wm.cont_head(torch.cat([e_pr, d_t], dim=-1))).squeeze(-1)
+
         r_true = ep.rew[:L].to(device)
         c_true = ep.cont[:L].to(device)
 
         tmask = c_true < 0.5
         if tmask.any():
             term_rew_errs.extend((r_hat[tmask] - r_true[tmask]).abs().tolist())
+            term_exact_errs.extend((r_exact[tmask] - r_true[tmask]).abs().tolist())
+            term_pred_vals.extend(r_hat[tmask].tolist())
+            term_true_vals.extend(r_true[tmask].tolist())
             term_cont_hits.extend((c_hat[tmask] < 0.5).float().tolist())
         ntmask = ~tmask
         if ntmask.any():
             nonterm_cont_hits.extend((c_hat[ntmask] >= 0.5).float().tolist())
 
-        # H-step open-loop rollout from mid-episode anchor (if episode long enough)
         H = min(int(horizon), L - 1)
         if H >= 1:
             t0 = max(0, (L - H) // 2)
@@ -453,11 +583,42 @@ def evaluate_wm_diagnostics(
                 ec, hc, _, _, _ = wm.imagine_step(ec, hc, a_t[t0 + k : t0 + k + 1])
             ol_mses.append(float((ec[0] - e_seq[0, t0 + H]).pow(2).mean().item()))
 
+    # Read-only linear probe R^2 (e_t -> obs) & effective rank (zero gradient, diagnostic only)
+    e_r2_mean = -1.0
+    e_r2_min = -1.0
+    e_eff_rank = -1.0
+    if obs_chunks:
+        Y = torch.cat(obs_chunks, dim=0).numpy()
+        E = torch.cat(e_chunks, dim=0).numpy()
+        if len(Y) >= 20:
+            X = np.concatenate([E, np.ones((len(E), 1), dtype=np.float32)], axis=1)
+            n_tr = max(10, int(0.8 * len(X)))
+            if n_tr < len(X):
+                W_ls, *_ = np.linalg.lstsq(X[:n_tr], Y[:n_tr], rcond=None)
+                Y_hat = X[n_tr:] @ W_ls
+                ss_res = ((Y[n_tr:] - Y_hat) ** 2).sum(axis=0)
+                ss_tot = ((Y[n_tr:] - Y[n_tr:].mean(axis=0)) ** 2).sum(axis=0) + 1e-8
+                r2_dims = 1.0 - ss_res / ss_tot
+                valid_dims = ((Y[n_tr:].std(axis=0)) > 1e-4)
+                if valid_dims.any():
+                    e_r2_mean = float(r2_dims[valid_dims].mean())
+                    e_r2_min = float(r2_dims[valid_dims].min())
+            sv = np.linalg.svd(E - E.mean(axis=0), compute_uv=False) ** 2
+            if sv.sum() > 1e-12:
+                p_sv = sv / sv.sum()
+                e_eff_rank = float(np.exp(-(p_sv * np.log(p_sv + 1e-12)).sum()))
+
     if was_train:
         wm.train()
     return {
         "wm_term_rew_mae": round(float(sum(term_rew_errs) / len(term_rew_errs)), 2) if term_rew_errs else -1.0,
+        "wm_term_exact_e_mae": round(float(sum(term_exact_errs) / len(term_exact_errs)), 2) if term_exact_errs else -1.0,
+        "wm_term_prior_mean": round(float(sum(term_pred_vals) / len(term_pred_vals)), 1) if term_pred_vals else 0.0,
+        "wm_term_true_mean": round(float(sum(term_true_vals) / len(term_true_vals)), 1) if term_true_vals else 0.0,
         "wm_term_cont_recall": round(float(sum(term_cont_hits) / len(term_cont_hits)), 3) if term_cont_hits else -1.0,
         "wm_nonterm_cont_acc": round(float(sum(nonterm_cont_hits) / len(nonterm_cont_hits)), 3) if nonterm_cont_hits else -1.0,
         "wm_ol_e_mse": round(float(sum(ol_mses) / len(ol_mses)), 5) if ol_mses else -1.0,
+        "e_to_obs_r2_mean": round(e_r2_mean, 3),
+        "e_to_obs_r2_min": round(e_r2_min, 3),
+        "e_eff_rank": round(e_eff_rank, 2),
     }

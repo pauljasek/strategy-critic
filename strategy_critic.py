@@ -5,6 +5,7 @@ Lambda-Returns (H=10..12), Explicit Node/Edge Blame, & Advantage-Weighted Real C
 from __future__ import annotations
 
 import copy
+import math
 
 import torch
 import torch.nn as nn
@@ -53,6 +54,9 @@ class ValueEnsembleCritic(nn.Module):
         self.n_ens = int(n_ens)
         self.twohot = SymlogTwoHot(num_bins=int(num_bins), vmin=-10.0, vmax=10.0)
         self.v_heads = nn.ModuleList([_MLPHead(self.d_z, self.d_hid, self.twohot.num_bins) for _ in range(self.n_ens)])
+        for h in self.v_heads:
+            nn.init.zeros_(h.out.weight)
+            nn.init.zeros_(h.out.bias)
         # Scale-free EMA return range (p95 - p05), DreamerV3 style
         self.register_buffer("ret_scale", torch.tensor(1.0, dtype=torch.float32))
         self.register_buffer("ret_scale_init", torch.tensor(0, dtype=torch.int64))
@@ -160,8 +164,9 @@ def compute_value_critic_loss(
     lam: float = 0.95,
     warmup: int = 4,
     bootstrap_p: float = 0.8,
+    slowreg_weight: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, float]]:
-    """Train 5-ensemble Symlog Two-Hot V_psi(z) via real-sequence TD(lambda)."""
+    """Train 5-ensemble Symlog Two-Hot V_psi(z) via real-sequence TD(lambda) + DreamerV3 slowreg."""
     B, T, _ = z_seq.shape
     assert T >= 2
     with torch.no_grad():
@@ -179,13 +184,14 @@ def compute_value_critic_loss(
     valid = (1.0 - is_first_seq[:, t0 + 1 :]) > 0.5  # [B, T-1-t0]
     z_in = z_seq[:, t0:-1]
     tgt = g_lam[:, t0:]
+    v_slow = v_tgt_all[:, t0:-1]
 
     if not valid.any():
         zero = torch.zeros((), device=z_seq.device, dtype=z_seq.dtype, requires_grad=True)
         return zero, tgt.detach(), {"l_v": 0.0, "v_mean": 0.0, "v_ens_std": 0.0, "ret_scale": float(critic.ret_scale.item())}
 
-    z_v = z_in[valid]    # [N, d_z]
-    tgt_v = tgt[valid]   # [N]
+    z_v = z_in[valid]
+    tgt_v = tgt[valid]
     logits = critic.forward_logits(z_v)  # [N, N_ens, num_bins]
     ce_ens = critic.twohot.loss(logits, tgt_v.unsqueeze(-1).expand(-1, critic.n_ens))  # [N, N_ens]
 
@@ -193,7 +199,15 @@ def compute_value_critic_loss(
     zero_rows = b_mask.sum(dim=-1) < 0.5
     if zero_rows.any():
         b_mask[zero_rows, 0] = 1.0
-    l_v = (ce_ens * b_mask).sum() / b_mask.sum().clamp(min=1.0)
+    l_td = (ce_ens * b_mask).sum() / b_mask.sum().clamp(min=1.0)
+
+    if slowreg_weight > 0.0:
+        v_slow_v = v_slow[valid].detach()
+        ce_slow = critic.twohot.loss(logits, v_slow_v.unsqueeze(-1).expand(-1, critic.n_ens))
+        l_slow = (ce_slow * b_mask).sum() / b_mask.sum().clamp(min=1.0)
+        l_v = l_td + float(slowreg_weight) * l_slow
+    else:
+        l_v = l_td
 
     with torch.no_grad():
         v_pred_ens = critic.twohot.decode(logits)
@@ -305,6 +319,14 @@ def compute_imagination_objective(
 
         eff_nodes = float(StrategyGraph.effective_active_nodes(p_sparse_bar).mean().item())
         active_slots = float((occ > (0.25 / float(M))).float().sum(dim=-1).mean().item())
+        # Read-only routing churn watch metric (Decision 4, no graph change): fraction of active set flipping per step
+        if H > 1:
+            act_m = (p_seq.detach() > 0.0).float()  # [N, H, M]
+            k_act = act_m.sum(dim=-1).clamp(min=1.0)
+            changed = (act_m[:, 1:] - act_m[:, :-1]).abs().sum(dim=-1) * 0.5
+            topk_flip_rate = float((changed / k_act[:, 1:]).mean().item())
+        else:
+            topk_flip_rate = 0.0
 
     blame = {"occ": occ, "node_blame": node_blame, "edge_blame": edge_blame}
     metrics = {
@@ -313,6 +335,7 @@ def compute_imagination_objective(
         "l_load": float(l_load.mean().item()),
         "eff_nodes_imag": eff_nodes,
         "active_slots_imag": active_slots,
+        "topk_flip_rate": topk_flip_rate,
     }
     return scores, blame, metrics
 
@@ -328,6 +351,9 @@ def compute_consolidation_loss(
     is_first_seq: torch.Tensor,
     valid_act_seq: torch.Tensor,
     *,
+    ep_ret_seq: torch.Tensor | None = None,
+    median_ret: float = -float("inf"),
+    positive_adv_only: bool = True,
     gamma: float = 0.99,
     lam: float = 0.95,
     beta_cons: float = 0.5,
@@ -335,10 +361,11 @@ def compute_consolidation_loss(
     tau_r: float = 0.2,
     adv_clip: float = 4.0,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Advantage-Weighted Real Strategy Consolidation (L_cons, Section 2.4).
+    """Recalibrated Advantage-Weighted Real Strategy Consolidation (SPEAR / TSIL style).
 
-    Scores real replay trajectories with V_psi(z_t) to compute advantages A_t = G_t^lambda - V(z_t)
-    and consolidates high-advantage real breakthroughs directly into StrategyGraph(s).
+    Filters strictly to positive step-level TD(lambda) advantages (A_t > 0) on episodes whose
+    return meets or exceeds the recent median P_50(D_R) so outdated mediocre trajectories stop
+    getting imitated as performance improves, while rare breakthroughs (+268/+247) lock in fast.
     Supports batched `graphs` (`B_g >= 1`), returning per-graph losses `[B_g]`.
     """
     B_c, T, _ = z_seq.shape
@@ -359,32 +386,49 @@ def compute_consolidation_loss(
         adv = g_real - v_cur  # [B_c, T-1]
         ret_s = critic.ret_scale.detach().clamp(min=1.0)
         adv_norm = adv / ret_s
-        raw_w = torch.exp((adv_norm / max(float(beta_cons), 1e-3)).clamp(-float(adv_clip), float(adv_clip)))
+
         valid_mask = valid_act_seq[:, :-1] * (1.0 - is_first_seq[:, 1:])
         t0 = min(int(warmup), max(0, T - 2))
         if t0 > 0:
             valid_mask = valid_mask.clone()
             valid_mask[:, :t0] = 0.0
+
+        # SPEAR / TSIL recalibration: require episode return >= recent median P_50 and positive step advantage
+        if ep_ret_seq is not None and math.isfinite(median_ret):
+            above_med = (ep_ret_seq[:, :-1] >= float(median_ret)).to(valid_mask.dtype)
+            valid_mask = valid_mask * above_med
+        if positive_adv_only:
+            pos_mask = (adv > 0.0).to(valid_mask.dtype)
+            valid_mask = valid_mask * pos_mask
+            raw_w = torch.exp((adv_norm.clamp(min=0.0) / max(float(beta_cons), 1e-3)).clamp(0.0, float(adv_clip)))
+        else:
+            raw_w = torch.exp((adv_norm / max(float(beta_cons), 1e-3)).clamp(-float(adv_clip), float(adv_clip)))
+
         w_masked = raw_w * valid_mask
-        w_norm = w_masked / w_masked.sum().clamp(min=1e-6)  # [B_c, T-1], sums to 1
+        w_total = w_masked.sum()
+        if float(w_total.item()) <= 1e-8:
+            zeros = torch.zeros(B_g, device=z_seq.device, dtype=z_seq.dtype)
+            return zeros, {"l_cons": 0.0, "cons_pos_adv_frac": 0.0, "cons_w_max": 0.0}
+        w_norm = w_masked / w_total  # [B_c, T-1], sums to 1
 
     # Unroll each graph across the real sequence batch
     if B_g == 1:
         g_exp = graphs.expand_batch(B_c)
         a_pred, _, _ = g_exp.route_sequence(z_seq[:, :-1], is_first=is_first_seq[:, :-1], tau_r=tau_r)
-        mse = (a_pred - act_seq[:, :-1]).pow(2).mean(dim=-1)  # [B_c, T-1]
-        l_cons = (w_norm * mse).sum().unsqueeze(0)  # [1]
+        mse = (a_pred - act_seq[:, :-1]).pow(2).mean(dim=-1)
+        l_cons = (w_norm * mse).sum().unsqueeze(0)
     else:
         g_rep = graphs.repeat_interleave(B_c)
         z_rep = z_seq[:, :-1].unsqueeze(0).expand(B_g, -1, -1, -1).reshape(B_g * B_c, T - 1, -1)
         f_rep = is_first_seq[:, :-1].unsqueeze(0).expand(B_g, -1, -1).reshape(B_g * B_c, T - 1)
         a_pred, _, _ = g_rep.route_sequence(z_rep, is_first=f_rep, tau_r=tau_r)
         a_pred = a_pred.view(B_g, B_c, T - 1, -1)
-        mse = (a_pred - act_seq[:, :-1].unsqueeze(0)).pow(2).mean(dim=-1)  # [B_g, B_c, T-1]
-        l_cons = (w_norm.unsqueeze(0) * mse).sum(dim=(1, 2))  # [B_g]
+        mse = (a_pred - act_seq[:, :-1].unsqueeze(0)).pow(2).mean(dim=-1)
+        l_cons = (w_norm.unsqueeze(0) * mse).sum(dim=(1, 2))
 
     with torch.no_grad():
-        pos_frac = float(((adv > 0.0) & (valid_mask > 0.5)).float().sum().item() / valid_mask.sum().clamp(min=1.0).item())
+        base_valid = (valid_act_seq[:, :-1] * (1.0 - is_first_seq[:, 1:])).sum().clamp(min=1.0).item()
+        pos_frac = float(valid_mask.sum().item() / base_valid)
         w_max = float(w_norm.max().item()) if w_norm.numel() else 0.0
     return l_cons, {
         "l_cons": float(l_cons.mean().item()),
@@ -495,9 +539,13 @@ def optimize_graphs_adam(
             )
             loss = -scores.sum()
             if cons_sampler is not None and lambda_cons > 0.0:
-                cz, ca, cr, cc, cf, cv = cons_sampler()
+                cb = cons_sampler()
+                cz, ca, cr, cc, cf, cv = cb[:6]
+                c_ep = cb[6] if len(cb) > 6 else None
+                c_med = float(cb[7]) if len(cb) > 7 else -float("inf")
                 l_cons, _ = compute_consolidation_loss(
                     critic, tgt_c, cur, cz, ca, cr, cc, cf, cv,
+                    ep_ret_seq=c_ep, median_ret=c_med,
                     gamma=gamma, lam=lam, beta_cons=beta_cons, tau_r=tau_r,
                 )
                 loss = loss + float(lambda_cons) * l_cons.sum()
@@ -525,7 +573,7 @@ def optimize_graphs_adam(
 class LiveGraphActor:
     """Persistent high-capacity modular StrategyGraph actor trained smoothly on J_imag + L_cons."""
 
-    def __init__(self, init_graph: StrategyGraph, *, lr: float = 3e-3):
+    def __init__(self, init_graph: StrategyGraph, *, lr: float = 1e-3):
         assert init_graph.batch_size == 1
         self.lr = float(lr)
         self.top_k = int(init_graph.top_k)
@@ -553,12 +601,12 @@ class LiveGraphActor:
         start_sampler,
         *,
         cons_sampler=None,
-        n_steps: int = 24,
+        n_steps: int = 12,
         gamma: float = 0.99,
         lam: float = 0.95,
-        horizon: int = 10,
+        horizon: int = 5,
         s_particles: int = 1,
-        beta_unc: float = 0.0,
+        beta_unc: float = 0.5,
         lambda_load: float = 0.01,
         lambda_cons: float = 0.5,
         beta_cons: float = 0.5,
@@ -574,7 +622,10 @@ class LiveGraphActor:
         wm.eval()
         critic.eval()
 
-        last_m: dict[str, float] = {"j_mean": 0.0, "g_imag_real": 0.0, "l_load": 0.0, "l_cons": 0.0, "eff_nodes_imag": 0.0}
+        last_m: dict[str, float] = {
+            "j_mean": 0.0, "g_imag_real": 0.0, "l_load": 0.0,
+            "l_cons": 0.0, "eff_nodes_imag": 0.0, "topk_flip_rate": 0.0,
+        }
         try:
             for _ in range(int(n_steps)):
                 cur = StrategyGraph(**self._tmap, top_k=self.top_k)
@@ -588,9 +639,13 @@ class LiveGraphActor:
                 loss = -scores.mean()
                 m_cons = {"l_cons": 0.0, "cons_pos_adv_frac": 0.0}
                 if cons_sampler is not None and lambda_cons > 0.0:
-                    cz, ca, cr, cc, cf, cv = cons_sampler()
+                    cb = cons_sampler()
+                    cz, ca, cr, cc, cf, cv = cb[:6]
+                    c_ep = cb[6] if len(cb) > 6 else None
+                    c_med = float(cb[7]) if len(cb) > 7 else -float("inf")
                     l_cons, m_cons = compute_consolidation_loss(
                         critic, target_critic, cur, cz, ca, cr, cc, cf, cv,
+                        ep_ret_seq=c_ep, median_ret=c_med,
                         gamma=gamma, lam=lam, beta_cons=beta_cons, tau_r=tau_r,
                     )
                     loss = loss + float(lambda_cons) * l_cons.mean()

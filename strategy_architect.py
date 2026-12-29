@@ -741,9 +741,12 @@ def compute_architect_j_imag_loss(
 
             l_cons_r = torch.zeros((), device=z_exp.device, dtype=z_exp.dtype)
             if cons_batch is not None and lambda_cons > 0.0:
-                cz, ca, cr, cc, cf, cv = cons_batch
+                cz, ca, cr, cc, cf, cv = cons_batch[:6]
+                c_ep = cons_batch[6] if len(cons_batch) > 6 else None
+                c_med = float(cons_batch[7]) if len(cons_batch) > 7 else -float("inf")
                 lc_vec, _ = compute_consolidation_loss(
                     critic, target_critic, g_r, cz, ca, cr, cc, cf, cv,
+                    ep_ret_seq=c_ep, median_ret=c_med,
                     gamma=gamma, lam=lam, beta_cons=beta_cons, tau_r=tau_r,
                 )
                 l_cons_r = lc_vec.mean()

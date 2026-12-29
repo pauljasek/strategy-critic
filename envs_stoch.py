@@ -218,6 +218,7 @@ class SequenceBatch:
     is_first: torch.Tensor      # [B, T]
     is_valid_act: torch.Tensor  # [B, T]
     rtg: torch.Tensor           # [B, T]
+    ep_ret: torch.Tensor | None = None  # [B, T] episode return of the episode owning each step
 
     def to(self, device: torch.device | str) -> "SequenceBatch":
         return SequenceBatch(
@@ -228,6 +229,7 @@ class SequenceBatch:
             is_first=self.is_first.to(device),
             is_valid_act=self.is_valid_act.to(device),
             rtg=self.rtg.to(device),
+            ep_ret=self.ep_ret.to(device) if self.ep_ret is not None else None,
         )
 
 
@@ -394,6 +396,22 @@ class StratifiedEpisodeBuffer:
             return []
         return [self._rng.choice(pool) for _ in range(n)]
 
+    def recent_median_return(self) -> float:
+        """Scale-free recent median return P_50(D_R) for SPEAR/TSIL advantage recalibration."""
+        pool = self.recent if self.recent else self.archive
+        if not pool:
+            return -float("inf")
+        return float(np.median([ep.ep_return for ep in pool]))
+
+    def _top_quartile_pool(self) -> list[EpisodeRecord]:
+        pool = self.all_episodes()
+        if len(pool) <= 4:
+            return pool
+        rets = np.asarray([ep.ep_return for ep in pool], dtype=np.float64)
+        q75 = float(np.quantile(rets, 0.75))
+        top = [ep for ep in pool if ep.ep_return >= q75]
+        return top if top else pool
+
     def sample_sequences(
         self,
         batch_size: int,
@@ -403,6 +421,7 @@ class StratifiedEpisodeBuffer:
         recent_only: bool = False,
         recent_prob: float = 0.5,
         tail_frac: float = 0.0,
+        top_quartile_prob: float = 0.0,
         gamma: float = 0.99,
     ) -> SequenceBatch:
         """Sample [B, T] contiguous sequences, packing episodes back-to-back across boundaries.
@@ -412,11 +431,14 @@ class StratifiedEpisodeBuffer:
           - The immediately following episode begins with `o_reset` (`is_first=1, is_valid_act=1`)
         When `tail_frac > 0`, that fraction of sequences anchor their initial slice to include the
         episode's final transition so sparse terminal dynamics/rewards/continuations stay well-covered.
+        When `top_quartile_prob > 0`, that fraction of sequences draw episodes from the top return
+        quartile of the buffer (100% scale-free) so rare high-return breakthroughs enter L_cons reliably.
         """
         assert len(self) > 0, "Cannot sample from an empty StratifiedEpisodeBuffer."
         sample_ep = self.recent[0] if self.recent else self.archive[0]
         d_obs = int(sample_ep.obs.shape[-1])
         d_act = int(sample_ep.act.shape[-1])
+        top_q_pool = self._top_quartile_pool() if top_quartile_prob > 0.0 else []
 
         obs_b = torch.zeros(batch_size, seq_len, d_obs, dtype=torch.float32)
         act_b = torch.zeros(batch_size, seq_len, d_act, dtype=torch.float32)
@@ -425,23 +447,26 @@ class StratifiedEpisodeBuffer:
         is_first_b = torch.zeros(batch_size, seq_len, dtype=torch.float32)
         is_valid_act_b = torch.zeros(batch_size, seq_len, dtype=torch.float32)
         rtg_b = torch.zeros(batch_size, seq_len, dtype=torch.float32)
+        ep_ret_b = torch.zeros(batch_size, seq_len, dtype=torch.float32)
 
         for b in range(batch_size):
             filled = 0
             first_chunk = True
             anchor_tail = tail_frac > 0.0 and (self._rng.random() < tail_frac)
+            use_top_q = bool(top_q_pool) and (self._rng.random() < top_quartile_prob)
             while filled < seq_len:
-                ep = self._pick_episode(recent_only=recent_only, recent_prob=recent_prob)
+                if use_top_q:
+                    ep = self._rng.choice(top_q_pool)
+                else:
+                    ep = self._pick_episode(recent_only=recent_only, recent_prob=recent_prob)
                 n_rows = ep.obs.shape[0]
                 rtg_ep = ep.compute_rtg(gamma=gamma)
                 if first_chunk and n_rows > 1:
                     if anchor_tail:
-                        # Guarantee final transition (n_rows - 2 -> n_rows - 1) lands inside [0..seq_len-1]
                         lo = max(0, n_rows - seq_len)
                         hi = max(lo, n_rows - 2)
                         start = self._rng.randint(lo, hi)
                     else:
-                        # Uniform start within episode (allow reaching end/boundary naturally)
                         max_start = max(0, n_rows - 2)
                         start = self._rng.randint(0, max_start)
                 else:
@@ -455,6 +480,7 @@ class StratifiedEpisodeBuffer:
                 is_first_b[b, filled:end] = ep.is_first[start : start + take]
                 is_valid_act_b[b, filled:end] = ep.is_valid_act[start : start + take]
                 rtg_b[b, filled:end] = rtg_ep[start : start + take]
+                ep_ret_b[b, filled:end] = float(ep.ep_return)
                 filled = end
                 first_chunk = False
 
@@ -466,6 +492,7 @@ class StratifiedEpisodeBuffer:
             is_first=is_first_b,
             is_valid_act=is_valid_act_b,
             rtg=rtg_b,
+            ep_ret=ep_ret_b,
         ).to(device)
 
     def collect_targets_for_popart(self, gamma: float = 0.99) -> tuple[torch.Tensor, torch.Tensor]:

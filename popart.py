@@ -106,7 +106,9 @@ class SymlogTwoHot(nn.Module):
         self.vmin = float(vmin)
         self.vmax = float(vmax)
         self.delta = (self.vmax - self.vmin) / float(self.num_bins - 1)
-        self.register_buffer("bins", torch.linspace(self.vmin, self.vmax, self.num_bins, dtype=torch.float32))
+        bins = torch.linspace(self.vmin, self.vmax, self.num_bins, dtype=torch.float32)
+        self.register_buffer("bins", bins)
+        self.register_buffer("bin_values", symexp(bins))
 
     def encode(self, x_real: torch.Tensor) -> torch.Tensor:
         """Encode real scalar targets `[...]` -> two-hot probabilities `[..., num_bins]`."""
@@ -122,10 +124,9 @@ class SymlogTwoHot(nn.Module):
         return out.to(x_real.dtype)
 
     def decode(self, logits: torch.Tensor) -> torch.Tensor:
-        """Decode logits `[..., num_bins]` -> expected real scalar value `[...]` via symexp."""
+        """Decode logits `[..., num_bins]` -> exact real-space expectation `probs @ symexp(bins)`."""
         probs = torch.softmax(logits, dim=-1)
-        symlog_val = (probs * self.bins.to(logits.dtype)).sum(dim=-1)
-        return symexp(symlog_val)
+        return (probs * self.bin_values.to(logits.dtype)).sum(dim=-1)
 
     def loss(self, logits: torch.Tensor, x_real: torch.Tensor) -> torch.Tensor:
         """Elementwise cross-entropy loss `[...]` between `logits [..., num_bins]` and `x_real [...]`."""
