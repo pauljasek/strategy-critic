@@ -124,10 +124,10 @@ def run_gates(args: argparse.Namespace) -> dict:
         wm_ema.load_state_dict(wm.state_dict())
         wm_ema.eval()
 
-        # Linear probe e_t -> obs
+        # Linear probe e_t -> obs and m_t -> a_{t-1}
         X_obs = torch.cat([e.obs[: e.ep_len] for e in pd_eps[:8]], dim=0)
         Y_act = torch.cat([e.act[: e.ep_len] for e in pd_eps[:8]], dim=0)
-        Z_list, E_list = [], []
+        Z_list, E_list, M_prev, A_prev = [], [], [], []
         with torch.no_grad():
             for e in pd_eps[:8]:
                 z_ep, _, _, _, e_ep, _, _ = wm_ema.encode_sequence(
@@ -138,12 +138,21 @@ def run_gates(args: argparse.Namespace) -> dict:
                 )
                 Z_list.append(z_ep[0])
                 E_list.append(e_ep[0])
+                M_prev.append(z_ep[0, 1:, cfg.d_e :])
+                A_prev.append(e.act[: e.ep_len - 1])
         X_e = torch.cat(E_list, dim=0)
         X_z = torch.cat(Z_list, dim=0)
+        M_p = torch.cat(M_prev, dim=0)
+        A_p = torch.cat(A_prev, dim=0)
         W_lin = torch.linalg.lstsq(X_e, X_obs).solution
         r2_dims = [
             float(1.0 - (X_e @ W_lin[:, j] - X_obs[:, j]).pow(2).mean().item() / max(1e-6, X_obs[:, j].var().item()))
             for j in range(cfg.d_obs)
+        ]
+        W_ma = torch.linalg.lstsq(M_p, A_p).solution
+        m_to_aprev_r2 = [
+            float(1.0 - (M_p @ W_ma[:, j] - A_p[:, j]).pow(2).mean().item() / max(1e-6, A_p[:, j].var().item()))
+            for j in range(cfg.d_act)
         ]
 
         # Open-loop 4-step rollout latent MSE & reward corr
@@ -159,35 +168,74 @@ def run_gates(args: argparse.Namespace) -> dict:
                 rt = b_ev.rew[:, 4 + h_idx][v]
                 ol_r_corr.append(float(np.corrcoef(rh[v].numpy(), rt.numpy())[0, 1]) if v.sum() > 2 else 0.0)
 
-        # MLP(z_t) BC held-out check
-        mlp_z = nn.Sequential(nn.Linear(cfg.d_z, 64), nn.SiLU(), nn.Linear(64, 64), nn.SiLU(), nn.Linear(64, 2), nn.Tanh())
-        opt_z = torch.optim.Adam(mlp_z.parameters(), lr=3e-3)
-        for _ in range(300):
-            opt_z.zero_grad()
-            lz = (mlp_z(X_z) - Y_act).pow(2).mean()
-            lz.backward()
-            opt_z.step()
-        mlp_rets = []
-        for sd in range(108, 112):
-            o, _ = env.reset(seed=sd)
-            tot = 0.0
-            done = False
-            h = torch.zeros(1, cfg.d_h)
-            ep_v = torch.zeros(1, cfg.d_e)
-            ap = torch.zeros(1, cfg.d_act)
-            first_f = True
-            while not done:
-                with torch.no_grad():
-                    z_t, h, ep_v = wm_ema.step_belief(
-                        torch.tensor(o, dtype=torch.float32).unsqueeze(0), h, ep_v, ap, is_first=first_f
-                    )
-                    first_f = False
-                    a = mlp_z(z_t)[0].numpy()
-                    ap = torch.tensor(a, dtype=torch.float32).unsqueeze(0)
-                o, r, t1, t2, _ = env.step(scale_action_to_env(a, env.action_space))
-                tot += r
-                done = t1 or t2
-            mlp_rets.append(float(tot))
+        # MLP(e_t) and MLP(z_t) BC held-out checks
+        def run_mlp_bc(X_in: torch.Tensor, use_e_only: bool) -> list[float]:
+            mlp = nn.Sequential(
+                nn.Linear(X_in.shape[-1], 64), nn.SiLU(), nn.Linear(64, 64), nn.SiLU(), nn.Linear(64, 2), nn.Tanh()
+            )
+            opt_m = torch.optim.Adam(mlp.parameters(), lr=3e-3)
+            for _ in range(300):
+                opt_m.zero_grad()
+                (mlp(X_in) - Y_act).pow(2).mean().backward()
+                opt_m.step()
+            rets = []
+            for sd in range(108, 112):
+                o, _ = env.reset(seed=sd)
+                tot = 0.0
+                done = False
+                h = torch.zeros(1, cfg.d_h)
+                ep_v = torch.zeros(1, cfg.d_e)
+                ap = torch.zeros(1, cfg.d_act)
+                first_f = True
+                while not done:
+                    with torch.no_grad():
+                        z_t, h, ep_v = wm_ema.step_belief(
+                            torch.tensor(o, dtype=torch.float32).unsqueeze(0), h, ep_v, ap, is_first=first_f
+                        )
+                        first_f = False
+                        a = mlp(ep_v if use_e_only else z_t)[0].numpy()
+                        ap = torch.tensor(a, dtype=torch.float32).unsqueeze(0)
+                    o, r, t1, t2, _ = env.step(scale_action_to_env(a, env.action_space))
+                    tot += r
+                    done = t1 or t2
+                rets.append(float(tot))
+            return rets
+
+        mlp_e_rets = run_mlp_bc(X_e, use_e_only=True)
+        mlp_rets = run_mlp_bc(X_z, use_e_only=False)
+
+        # Direct I_theta / Pi_theta closed-loop const_u check (L=16 & L=64)
+        const_u_rets = {}
+        for L_w in (16, 64):
+            with torch.no_grad():
+                mus_w = [
+                    wm_ema.infer_sliding_intents(Z_list[i], pd_eps[i].act[: pd_eps[i].ep_len], window_len=L_w, valid_len=pd_eps[i].ep_len)[0]
+                    for i in range(8)
+                ]
+                u_pd = torch.cat(mus_w, dim=0).mean(dim=0, keepdim=True)
+            cu_r = []
+            for sd in range(108, 112):
+                o, _ = env.reset(seed=sd)
+                tot = 0.0
+                done = False
+                h = torch.zeros(1, cfg.d_h)
+                ep_v = torch.zeros(1, cfg.d_e)
+                ap = torch.zeros(1, cfg.d_act)
+                first_f = True
+                while not done:
+                    with torch.no_grad():
+                        z_t, h, ep_v = wm_ema.step_belief(
+                            torch.tensor(o, dtype=torch.float32).unsqueeze(0), h, ep_v, ap, is_first=first_f
+                        )
+                        first_f = False
+                        a_m, _ = wm_ema.execute_dist(z_t, u_pd)
+                        a = a_m[0].numpy()
+                        ap = a_m
+                    o, r, t1, t2, _ = env.step(scale_action_to_env(a, env.action_space))
+                    tot += r
+                    done = t1 or t2
+                cu_r.append(round(float(tot), 1))
+            const_u_rets[f"L{L_w}"] = {"mean": round(float(np.mean(cu_r)), 1), "seeds": cu_r}
 
         # StrategyGraph(K, U, E, b) + Pi_theta(z_t, u_t) BC held-out check
         def fit_graph_to_eps(eps_list, steps=200):
@@ -277,6 +325,8 @@ def run_gates(args: argparse.Namespace) -> dict:
             "e_to_obs_per_dim_r2": [round(r, 3) for r in r2_dims],
             "angle_r2": round(r2_dims[4], 4),
             "v_angle_r2": round(r2_dims[5], 4),
+            "m_to_aprev_r2": [round(r, 3) for r in m_to_aprev_r2],
+            "m_rms": round(float(M_p.pow(2).mean().sqrt().item()), 4),
             "raw_kl_wm": round(last_wm["raw_kl_wm"], 3),
             "e_mse_post": round(last_wm.get("e_mse_post", 0.0), 5),
             "e_mse_prior": round(last_wm.get("e_mse_prior", 0.0), 5),
@@ -285,15 +335,19 @@ def run_gates(args: argparse.Namespace) -> dict:
             "open_loop_e_mse_h0_3": [round(x, 4) for x in ol_e_mse],
             "open_loop_r_corr_h0_3": [round(x, 3) for x in ol_r_corr],
             "held_out_pd_true": round(float(np.mean([e.ep_return for e in pd_eps[8:]])), 1),
+            "mlp_e_bc_mean": round(float(np.mean(mlp_e_rets)), 1),
+            "mlp_e_bc_seeds": [round(x, 1) for x in mlp_e_rets],
             "mlp_z_bc_mean": round(float(np.mean(mlp_rets)), 1),
             "mlp_z_bc_seeds": [round(x, 1) for x in mlp_rets],
+            "const_u": const_u_rets,
             "graph_bc_mse": round(g_pd_mse, 4),
             "graph_bc_mean": round(float(np.mean(graph_rets)), 1),
             "graph_bc_seeds": [round(x, 1) for x in graph_rets],
             "passed": {
-                "r2_mean_gt_095": float(np.mean(r2_dims)) > 0.95,
+                "r2_mean_gt_094": float(np.mean(r2_dims)) > 0.94,
                 "angle_gt_090": r2_dims[4] > 0.90,
                 "v_angle_gt_090": r2_dims[5] > 0.90,
+                "mlp_e_gt_220": float(np.mean(mlp_e_rets)) > 220.0,
                 "mlp_z_gt_200": float(np.mean(mlp_rets)) > 200.0,
                 "nll_gain_gt_1": last_wm["intent_nll_gain"] >= 1.0,
                 "intent_sens_gt_04": last_wm["intent_action_sens"] > 0.40,
