@@ -257,14 +257,19 @@ class WorldModel(nn.Module):
         return e_next, h_next, z_next, r_hat, c_hat
 
 
-def _balanced_cont_bce(c_logits: torch.Tensor, c_tgt: torch.Tensor, max_neg_w: float = 10.0) -> torch.Tensor:
+def _terminal_balance_weights(c_tgt: torch.Tensor, max_neg_w: float = 10.0) -> torch.Tensor:
+    """Scale-free, env-agnostic terminal weighting (cap 10x) using continuation c_tgt < 0.5."""
     n_neg = (c_tgt < 0.5).sum()
     if int(n_neg.item()) > 0:
         n_pos = (c_tgt >= 0.5).sum().to(c_tgt.dtype)
         neg_w = (n_pos / n_neg.to(c_tgt.dtype).clamp(min=1.0)).clamp(1.0, float(max_neg_w))
-        w_cont = torch.where(c_tgt < 0.5, neg_w, torch.ones_like(c_tgt))
-        return (F.binary_cross_entropy_with_logits(c_logits, c_tgt, reduction="none") * w_cont).sum() / w_cont.sum()
-    return F.binary_cross_entropy_with_logits(c_logits, c_tgt)
+        return torch.where(c_tgt < 0.5, neg_w, torch.ones_like(c_tgt))
+    return torch.ones_like(c_tgt)
+
+
+def _balanced_cont_bce(c_logits: torch.Tensor, c_tgt: torch.Tensor, max_neg_w: float = 10.0) -> torch.Tensor:
+    w_cont = _terminal_balance_weights(c_tgt, max_neg_w=max_neg_w)
+    return (F.binary_cross_entropy_with_logits(c_logits, c_tgt, reduction="none") * w_cont).sum() / w_cont.sum()
 
 
 def compute_world_model_loss(
@@ -347,10 +352,12 @@ def compute_world_model_loss(
 
         # Reward & continue predicted from open-loop [e_hat_prior, d_cur] (exact match to imagine_step)
         rh_in = torch.cat([e_hat_prior, d_cur], dim=-1)
+        c_tgt_k = cont_k[alive]
+        w_term = _terminal_balance_weights(c_tgt_k, max_neg_w=10.0)
         r_logits = wm.rew_head(rh_in)
-        l_rew_k = wm.rew_twohot.loss(r_logits[alive], rew_k[alive]).mean()
+        l_rew_k = (wm.rew_twohot.loss(r_logits[alive], rew_k[alive]) * w_term).sum() / w_term.sum()
         c_logits = wm.cont_head(rh_in).squeeze(-1)[alive]
-        l_cont_k = _balanced_cont_bce(c_logits, cont_k[alive])
+        l_cont_k = (F.binary_cross_entropy_with_logits(c_logits, c_tgt_k, reduction="none") * w_term).sum() / w_term.sum()
 
         wk = float(gamma_wm ** (k - 1))
         dyn_acc = dyn_acc + wk * l_dyn_k
