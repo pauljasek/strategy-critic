@@ -1,24 +1,27 @@
-"""Single-Objective, Modality-Appropriate World Model (WorldModel).
+"""Decoder-Free Multi-Step World Model (WorldModel, v3).
 
-Vector/proprioceptive default:
-  - Instantaneous state e_t = clip((symlog(o_t) - mu_0) / std_0, -5, 5) with frozen Step-0 stats (zero drift!).
-  - Minimal-sufficient recurrent belief: h_t = GRU([e_t, a_{t-1}], h_{t-1}), m_t = tanh(W_m h_t) (small-init, no LN).
-  - State readout: z_t = [e_t, m_t].
-  - Residual stochastic dynamics through d_t = dyn_mlp([e_t, m_t, a_t]), discrete w_{t+1} (16x16 categorical, 1% unimix),
-    e_hat_{t+1} = e_t + Pred([d_t, w_{t+1}]), r_hat & c_hat from [e_{t+1}, d_t].
-  - Single loss: L_W = l_dyn + 0.1 * l_kl + l_rew + 0.5 * l_cont + 0.005 * l_m_reg.
+Architecture (per docs/MASTER_PLAN.md Section 2.2):
+  - 32-d decoder-free SimNorm EMA Encoder: e_t = SimNorm(Enc_theta(symlog(o_t))) (G=8 groups of V=4)
+    plus EMA target Enc_ema. Swappable between MLP (vectors) and CNN (pixels) with zero downstream changes.
+  - Recurrent belief: h_t = GRUCell([e_t, a_{t-1}], h_{t-1}), m_t = tanh(W_m h_t), z_t = [e_t, m_t].
+  - Belief-factored residual stochastic dynamics on the SimNorm simplex:
+    d_t = dyn_mlp([e_t, m_t, a_t]), discrete w_{t+1} (n_w x k_w categorical, 1% unimix),
+    e_hat_{t+1} = SimNorm(log(e_t) + pred_head([d_t, w_{t+1}])).
+  - Scale-free Symlog Two-Hot rew_head + class-balanced cont_head on [e_hat_{t+1}, d_t].
+  - Multi-step open-loop consistency loss (H_train=4, ablatable to 1) + l_coord EMA anchor.
 """
 
 from __future__ import annotations
 
+import copy
 from typing import Sequence
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from envs_stoch import SequenceBatch
-from popart import PopArtScale, symlog
+from envs_stoch import EpisodeRecord, SequenceBatch
+from popart import SymlogTwoHot, symlog
 
 
 def _mlp(in_dim: int, hidden: Sequence[int], out_dim: int, *, final_ln: bool = False) -> nn.Sequential:
@@ -31,6 +34,29 @@ def _mlp(in_dim: int, hidden: Sequence[int], out_dim: int, *, final_ln: bool = F
     if final_ln:
         layers.append(nn.LayerNorm(int(out_dim)))
     return nn.Sequential(*layers)
+
+
+def simnorm(x: torch.Tensor, group_size: int = 4) -> torch.Tensor:
+    """Simplicial Normalization (TD-MPC2): group-wise softmax over V-dim simplexes."""
+    assert x.shape[-1] % group_size == 0, f"SimNorm dim {x.shape[-1]} not divisible by V={group_size}"
+    shape = x.shape
+    g = shape[-1] // group_size
+    return F.softmax(x.reshape(*shape[:-1], g, group_size), dim=-1).reshape(shape)
+
+
+class MLPObsEncoder(nn.Module):
+    """Decoder-free vector observation encoder -> SimNorm latent e_t."""
+
+    def __init__(self, d_obs: int, d_e: int = 32, hidden: int = 128, simnorm_v: int = 4):
+        super().__init__()
+        assert d_e % simnorm_v == 0
+        self.d_obs = int(d_obs)
+        self.d_e = int(d_e)
+        self.simnorm_v = int(simnorm_v)
+        self.net = _mlp(self.d_obs, [int(hidden), int(hidden)], self.d_e)
+
+    def forward(self, obs: torch.Tensor) -> torch.Tensor:
+        return simnorm(self.net(symlog(obs)), self.simnorm_v)
 
 
 def unimix_probs(logits: torch.Tensor, unimix: float = 0.01) -> torch.Tensor:
@@ -69,64 +95,92 @@ def balanced_kl(
 
 
 class WorldModel(nn.Module):
-    """Minimal, zero-drift, belief-factored stochastic World Model."""
+    """Decoder-free, SimNorm EMA, belief-factored multi-step stochastic World Model."""
 
     def __init__(
         self,
         d_obs: int,
         d_act: int,
         *,
+        d_e: int = 32,
+        simnorm_v: int = 4,
         d_m: int | None = None,
         d_h: int = 128,
         n_w: int = 16,
         k_w: int = 16,
+        rew_bins: int = 101,
+        obs_encoder: nn.Module | None = None,
     ):
         super().__init__()
         self.d_obs = int(d_obs)
         self.d_act = int(d_act)
-        self.d_e = self.d_obs
-        self.d_m = min(16, max(8, self.d_obs)) if d_m is None else int(d_m)
+        self.d_e = int(d_e)
+        self.simnorm_v = int(simnorm_v)
+        assert self.d_e % self.simnorm_v == 0, f"d_e={self.d_e} must be divisible by simnorm_v={self.simnorm_v}"
+        self.d_m = 16 if d_m is None else int(d_m)
         self.d_z = self.d_e + self.d_m
         self.d_h = int(d_h)
         self.n_w = int(n_w)
         self.k_w = int(k_w)
         self.d_w = self.n_w * self.k_w
 
-        # Frozen Step-0 observation statistics (symlog space -> zero coordinate drift)
-        self.register_buffer("obs_mean", torch.zeros(self.d_obs))
-        self.register_buffer("obs_std", torch.ones(self.d_obs))
+        # Swappable decoder-free SimNorm encoder + EMA target copy (no obs_dec!)
+        self.obs_encoder: nn.Module = (
+            obs_encoder
+            if obs_encoder is not None
+            else MLPObsEncoder(self.d_obs, d_e=self.d_e, hidden=self.d_h, simnorm_v=self.simnorm_v)
+        )
+        self.enc_ema: nn.Module = copy.deepcopy(self.obs_encoder)
+        for p in self.enc_ema.parameters():
+            p.requires_grad_(False)
+        self.enc_ema.eval()
 
-        # Minimal-sufficient recurrent belief core (small-init W_m, no LayerNorm)
+        # Recurrent belief core (preserves POMDP belief m_t)
         self.gru = nn.GRUCell(self.d_e + self.d_act, self.d_h)
         self.m_proj = nn.Linear(self.d_h, self.d_m)
         with torch.no_grad():
             self.m_proj.weight.mul_(0.1)
             self.m_proj.bias.zero_()
 
-        # Belief-factored residual stochastic dynamics
-        self.dyn_mlp = _mlp(self.d_z + self.d_act, [self.d_h], self.d_h, final_ln=True)
-        self.prior = _mlp(self.d_h, [128], self.d_w)
-        self.post = _mlp(self.d_h + self.d_e, [128], self.d_w)
-        self.pred_head = _mlp(self.d_h + self.d_w, [128], self.d_e)
+        # Belief-factored stochastic dynamics on SimNorm manifold
+        self.dyn_mlp = _mlp(self.d_z + self.d_act, [self.d_h, self.d_h], self.d_h, final_ln=True)
+        self.prior = _mlp(self.d_h, [self.d_h], self.d_w)
+        self.post = _mlp(self.d_h + self.d_e, [self.d_h], self.d_w)
+        self.pred_head = _mlp(self.d_h + self.d_w, [self.d_h], self.d_e)
         nn.init.normal_(self.pred_head[-1].weight, mean=0.0, std=0.01)
         nn.init.zeros_(self.pred_head[-1].bias)
 
-        # PopArt Reward & Continue heads on [e_{t+1}, dyn_ctx_t]
-        self.rew_trunk = _mlp(self.d_e + self.d_h, [128], 128)
-        self.rew_out = nn.Linear(128, 1)
-        self.rew_popart = PopArtScale()
-        self.cont_head = _mlp(self.d_e + self.d_h, [64], 1)
+        # Scale-free Symlog Two-Hot reward head + balanced continue head on [e_{t+1}, d_t]
+        self.rew_twohot = SymlogTwoHot(num_bins=int(rew_bins), vmin=-10.0, vmax=10.0)
+        self.rew_head = _mlp(self.d_e + self.d_h, [128, 128], self.rew_twohot.num_bins)
+        self.cont_head = _mlp(self.d_e + self.d_h, [64, 64], 1)
 
     @torch.no_grad()
-    def init_obs_stats(self, obs_all: torch.Tensor, *, var_floor: float = 0.1) -> None:
-        """Freeze Step-0 symlog observation mean and smooth std sqrt(var + var_floor) from cold-start buffer."""
-        s = symlog(obs_all.reshape(-1, self.d_obs).to(self.obs_mean.device, self.obs_mean.dtype))
-        self.obs_mean.copy_(s.mean(dim=0))
-        self.obs_std.copy_(torch.sqrt(s.var(dim=0, unbiased=False) + max(float(var_floor), 1e-4)))
+    def hard_sync_ema(self) -> None:
+        self.enc_ema.load_state_dict(self.obs_encoder.state_dict())
+        for p in self.enc_ema.parameters():
+            p.requires_grad_(False)
+        self.enc_ema.eval()
 
-    def encode_obs(self, obs: torch.Tensor) -> torch.Tensor:
-        """Zero-drift instantaneous state e_t in [-5, 5]^{d_e} (swappable for pixels later)."""
-        return ((symlog(obs) - self.obs_mean) / self.obs_std).clamp(-5.0, 5.0)
+    @torch.no_grad()
+    def sync_ema(self, tau: float = 0.99) -> None:
+        for po, pe in zip(self.obs_encoder.parameters(), self.enc_ema.parameters()):
+            pe.data.mul_(tau).add_(po.data, alpha=1.0 - tau)
+        for bo, be in zip(self.obs_encoder.buffers(), self.enc_ema.buffers()):
+            be.data.copy_(bo.data)
+
+    def trainable_parameters(self) -> list[nn.Parameter]:
+        return [p for p in self.parameters() if p.requires_grad]
+
+    def encode_obs(self, obs: torch.Tensor, *, use_ema: bool = True) -> torch.Tensor:
+        """Encode observations -> SimNorm latent e_t in simplex^G (decoder-free)."""
+        enc = self.enc_ema if use_ema else self.obs_encoder
+        return enc(obs)
+
+    def pred_e(self, e_cur: torch.Tensor, d_cur: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        """Residual prediction on the SimNorm manifold: SimNorm(log(e_cur) + delta)."""
+        delta = self.pred_head(torch.cat([d_cur, w], dim=-1))
+        return simnorm(torch.log(e_cur.clamp(min=1e-4)) + delta, self.simnorm_v)
 
     def step_belief(
         self,
@@ -135,9 +189,10 @@ class WorldModel(nn.Module):
         h_prev: torch.Tensor,
         *,
         is_first: bool = False,
+        use_ema: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Single online belief step: (o_t, a_{t-1}, h_{t-1}) -> (z_t, h_t, e_t)."""
-        e_t = self.encode_obs(obs_t)
+        e_t = self.encode_obs(obs_t, use_ema=use_ema)
         if is_first:
             h_in = torch.zeros_like(h_prev)
             a_in = torch.zeros_like(a_prev)
@@ -154,11 +209,13 @@ class WorldModel(nn.Module):
         obs: torch.Tensor,
         act: torch.Tensor,
         is_first: torch.Tensor,
+        *,
+        use_ema: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Deterministic belief rollout over [B, T, d_obs] -> (z, h, e, m)."""
         B, T, _ = obs.shape
         device, dtype = obs.device, obs.dtype
-        e = self.encode_obs(obs)  # [B, T, d_e]
+        e = self.encode_obs(obs, use_ema=use_ema)  # [B, T, d_e]
         h_cur = torch.zeros(B, self.d_h, device=device, dtype=dtype)
         zero_a = torch.zeros(B, self.d_act, device=device, dtype=dtype)
         hs, ms = [], []
@@ -190,88 +247,210 @@ class WorldModel(nn.Module):
         d_t = self.dyn_mlp(torch.cat([e_t, m_t, a_t], dim=-1))
         p_logits = self.prior(d_t).view(h_t.shape[0], self.n_w, self.k_w)
         w_next = sample_cat_st(p_logits, unimix=0.01)
-        e_next = (e_t + self.pred_head(torch.cat([d_t, w_next], dim=-1))).clamp(-5.0, 5.0)
+        e_next = self.pred_e(e_t, d_t, w_next)
         h_next = self.gru(torch.cat([e_next, a_t], dim=-1), h_t)
         m_next = torch.tanh(self.m_proj(h_next))
         z_next = torch.cat([e_next, m_next], dim=-1)
         rh_in = torch.cat([e_next, d_t], dim=-1)
-        r_hat = self.rew_out(self.rew_trunk(rh_in)).squeeze(-1) * self.rew_popart.scale
+        r_hat = self.rew_twohot.decode(self.rew_head(rh_in))
         c_hat = torch.sigmoid(self.cont_head(rh_in)).squeeze(-1)
         return e_next, h_next, z_next, r_hat, c_hat
+
+
+def _balanced_cont_bce(c_logits: torch.Tensor, c_tgt: torch.Tensor, max_neg_w: float = 10.0) -> torch.Tensor:
+    n_neg = (c_tgt < 0.5).sum()
+    if int(n_neg.item()) > 0:
+        n_pos = (c_tgt >= 0.5).sum().to(c_tgt.dtype)
+        neg_w = (n_pos / n_neg.to(c_tgt.dtype).clamp(min=1.0)).clamp(1.0, float(max_neg_w))
+        w_cont = torch.where(c_tgt < 0.5, neg_w, torch.ones_like(c_tgt))
+        return (F.binary_cross_entropy_with_logits(c_logits, c_tgt, reduction="none") * w_cont).sum() / w_cont.sum()
+    return F.binary_cross_entropy_with_logits(c_logits, c_tgt)
 
 
 def compute_world_model_loss(
     wm: WorldModel,
     batch: SequenceBatch,
     *,
-    update_popart: bool | None = None,
+    train_horizon: int = 4,
+    gamma_wm: float = 0.8,
+    l_coord_weight: float = 0.1,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Single clean WorldModel loss: l_dyn + 0.1*l_kl + l_rew + 0.5*l_cont + 0.005*l_m_reg."""
-    z, h, e, m = wm.encode_sequence(batch.obs, batch.act, batch.is_first)
+    """Multi-step open-loop consistency WorldModel loss (decoder-free SimNorm EMA JEPA + Two-Hot rew)."""
+    z, h, e, m = wm.encode_sequence(batch.obs, batch.act, batch.is_first, use_ema=False)
+    with torch.no_grad():
+        e_ema = wm.encode_obs(batch.obs, use_ema=True)
+
     B, T, _ = batch.obs.shape
-    valid = (1.0 - batch.is_first[:, 1:]).bool()  # [B, T-1]
+    H_tr = max(1, min(int(train_horizon), max(1, T - 1)))
 
-    if valid.any() and T > 1:
-        d_ctx = wm.dyn_mlp(torch.cat([e[:, :-1], m[:, :-1], batch.act[:, :-1]], dim=-1))  # [B, T-1, d_h]
-        p_log = wm.prior(d_ctx).view(B, T - 1, wm.n_w, wm.k_w)
-        q_log = wm.post(torch.cat([d_ctx, e[:, 1:].detach()], dim=-1)).view(B, T - 1, wm.n_w, wm.k_w)
+    l_coord = (e - e_ema).pow(2).sum(dim=-1).mean()
+    l_m_reg = 0.005 * m.pow(2).sum(dim=-1).mean()
+
+    zero = torch.zeros((), device=z.device, dtype=z.dtype)
+    if T <= 1:
+        total = l_coord_weight * l_coord + l_m_reg
+        return total, {
+            "loss": float(total.item()), "l_dyn": 0.0, "l_kl": 0.0, "raw_kl": 0.0,
+            "e_mse_post": 0.0, "e_mse_prior": 0.0, "l_rew": 0.0, "l_cont": 0.0,
+            "l_coord": float(l_coord.item()), "l_m_reg": float(l_m_reg.item()),
+            "m_rms": float(m.detach().pow(2).mean().sqrt().item()),
+        }
+
+    # Open-loop multi-step rollout starting from every valid t in [0..T-2]
+    e_cur = e[:, :-1]   # [B, T-1, d_e] (carries gradient into obs_encoder)
+    h_cur = h[:, :-1]   # [B, T-1, d_h]
+    alive = (1.0 - batch.is_first[:, 1:]) > 0.5  # [B, T-1]
+
+    dyn_acc = zero
+    kl_acc = zero
+    rew_acc = zero
+    cont_acc = zero
+    w_sum = 0.0
+
+    raw_kl_1 = 0.0
+    e_mse_post_1 = 0.0
+    e_mse_prior_1 = 0.0
+    e_mse_open_last = 0.0
+
+    for k in range(1, H_tr + 1):
+        L_k = T - k
+        if k > 1:
+            e_cur = e_cur[:, :-1]
+            h_cur = h_cur[:, :-1]
+            # Valid only if prior step did not terminate and target step k is not a new reset
+            alive = alive[:, :-1] & ((1.0 - batch.is_first[:, k:T]) > 0.5) & (batch.cont[:, k - 2 : T - 2] > 0.5)
+
+        if not alive.any():
+            break
+
+        act_k = batch.act[:, k - 1 : T - 1]
+        rew_k = batch.rew[:, k - 1 : T - 1]
+        cont_k = batch.cont[:, k - 1 : T - 1]
+        e_tgt_k = e_ema[:, k:T]
+
+        m_cur = torch.tanh(wm.m_proj(h_cur))
+        d_cur = wm.dyn_mlp(torch.cat([e_cur, m_cur, act_k], dim=-1))
+        p_log = wm.prior(d_cur).view(B, L_k, wm.n_w, wm.k_w)
+        q_log = wm.post(torch.cat([d_cur, e_tgt_k], dim=-1)).view(B, L_k, wm.n_w, wm.k_w)
+
         w_post = sample_cat_st(q_log, unimix=0.01)
+        w_prior = sample_cat_st(p_log, unimix=0.01)
 
-        e_curr = e[:, :-1].detach()
-        e_next = e[:, 1:].detach()
-        e_hat = e_curr + wm.pred_head(torch.cat([d_ctx, w_post], dim=-1))
-        l_dyn = 0.5 * (e_hat - e_next).pow(2).sum(dim=-1)[valid].mean()
-        l_kl = balanced_kl(q_log[valid], p_log[valid], free_bits=1.0, dyn_weight=0.8)
+        e_hat_post = wm.pred_e(e_cur, d_cur, w_post)
+        e_hat_prior = wm.pred_e(e_cur, d_cur, w_prior)
 
-        do_popart = wm.training if update_popart is None else bool(update_popart)
-        rew_tgt = batch.rew[:, :-1][valid]
-        if do_popart:
-            s_rew = wm.rew_popart.update(rew_tgt, [wm.rew_out])
-        else:
-            s_rew = float(wm.rew_popart.scale.item())
+        # Combine posterior reconstruction + open-loop prior consistency on SimNorm EMA target
+        dyn_post = (e_hat_post - e_tgt_k).pow(2).sum(dim=-1)[alive].mean()
+        dyn_prior = (e_hat_prior - e_tgt_k).pow(2).sum(dim=-1)[alive].mean()
+        l_dyn_k = 0.5 * (dyn_post + dyn_prior)
+        l_kl_k = balanced_kl(q_log[alive], p_log[alive], free_bits=1.0, dyn_weight=0.8)
 
-        rh_in = torch.cat([e[:, 1:], d_ctx], dim=-1)
-        r_pred_norm = wm.rew_out(wm.rew_trunk(rh_in)).squeeze(-1)
-        l_rew = F.mse_loss(r_pred_norm[valid], rew_tgt / s_rew)
-        c_logits = wm.cont_head(rh_in).squeeze(-1)[valid]
-        c_tgt = batch.cont[:, :-1][valid]
-        n_neg = (c_tgt < 0.5).sum()
-        if int(n_neg.item()) > 0:
-            n_pos = (c_tgt >= 0.5).sum().to(c_tgt.dtype)
-            neg_w = (n_pos / n_neg.to(c_tgt.dtype).clamp(min=1.0)).clamp(1.0, 10.0)
-            w_cont = torch.where(c_tgt < 0.5, neg_w, torch.ones_like(c_tgt))
-            l_cont = (F.binary_cross_entropy_with_logits(c_logits, c_tgt, reduction="none") * w_cont).sum() / w_cont.sum()
-        else:
-            l_cont = F.binary_cross_entropy_with_logits(c_logits, c_tgt)
+        # Reward & continue predicted from open-loop [e_hat_prior, d_cur] (exact match to imagine_step)
+        rh_in = torch.cat([e_hat_prior, d_cur], dim=-1)
+        r_logits = wm.rew_head(rh_in)
+        l_rew_k = wm.rew_twohot.loss(r_logits[alive], rew_k[alive]).mean()
+        c_logits = wm.cont_head(rh_in).squeeze(-1)[alive]
+        l_cont_k = _balanced_cont_bce(c_logits, cont_k[alive])
+
+        wk = float(gamma_wm ** (k - 1))
+        dyn_acc = dyn_acc + wk * l_dyn_k
+        kl_acc = kl_acc + wk * l_kl_k
+        rew_acc = rew_acc + wk * l_rew_k
+        cont_acc = cont_acc + wk * l_cont_k
+        w_sum += wk
 
         with torch.no_grad():
-            raw_kl = float(cat_kl(q_log[valid], p_log[valid], unimix=0.01).mean().item())
-            e_mse_post = float((e_hat - e_next).pow(2)[valid].mean().item())
-            w_prior = sample_cat_st(p_log, unimix=0.01)
-            e_hat_prior = e_curr + wm.pred_head(torch.cat([d_ctx, w_prior], dim=-1))
-            e_mse_prior = float((e_hat_prior - e_next).pow(2)[valid].mean().item())
+            mse_pr = float((e_hat_prior - e_tgt_k).pow(2)[alive].mean().item())
+            e_mse_open_last = mse_pr
+            if k == 1:
+                raw_kl_1 = float(cat_kl(q_log[alive], p_log[alive], unimix=0.01).mean().item())
+                e_mse_post_1 = float((e_hat_post - e_tgt_k).pow(2)[alive].mean().item())
+                e_mse_prior_1 = mse_pr
+
+        if k < H_tr:
+            e_cur = e_hat_prior
+            h_in_flat = torch.cat([e_cur, act_k], dim=-1).reshape(B * L_k, wm.d_e + wm.d_act)
+            h_cur = wm.gru(h_in_flat, h_cur.reshape(B * L_k, wm.d_h)).view(B, L_k, wm.d_h)
+
+    if w_sum > 0.0:
+        l_dyn = dyn_acc / w_sum
+        l_kl = kl_acc / w_sum
+        l_rew = rew_acc / w_sum
+        l_cont = cont_acc / w_sum
     else:
-        s_rew = float(wm.rew_popart.scale.item())
-        l_dyn = torch.zeros((), device=z.device, dtype=z.dtype)
-        l_kl = torch.zeros((), device=z.device, dtype=z.dtype)
-        l_rew = torch.zeros((), device=z.device, dtype=z.dtype)
-        l_cont = torch.zeros((), device=z.device, dtype=z.dtype)
-        raw_kl = e_mse_post = e_mse_prior = 0.0
+        l_dyn = l_kl = l_rew = l_cont = zero
 
-    l_m_reg = 0.005 * m.pow(2).sum(dim=-1).mean()
-    total = l_dyn + 0.1 * l_kl + l_rew + 0.5 * l_cont + l_m_reg
-
+    total = l_dyn + 0.1 * l_kl + l_rew + 0.5 * l_cont + l_coord_weight * l_coord + l_m_reg
     metrics = {
         "loss": float(total.item()),
         "l_dyn": float(l_dyn.item()),
         "l_kl": float(l_kl.item()),
-        "raw_kl": raw_kl,
-        "e_mse_post": e_mse_post,
-        "e_mse_prior": e_mse_prior,
+        "raw_kl": raw_kl_1,
+        "e_mse_post": e_mse_post_1,
+        "e_mse_prior": e_mse_prior_1,
+        "e_mse_open": e_mse_open_last,
         "l_rew": float(l_rew.item()),
         "l_cont": float(l_cont.item()),
+        "l_coord": float(l_coord.item()),
         "l_m_reg": float(l_m_reg.item()),
         "m_rms": float(m.detach().pow(2).mean().sqrt().item()),
-        "rew_scale": s_rew,
     }
     return total, metrics
+
+
+@torch.no_grad()
+def evaluate_wm_diagnostics(
+    wm: WorldModel,
+    episodes: Sequence[EpisodeRecord],
+    *,
+    horizon: int = 4,
+    device: torch.device | str = "cpu",
+) -> dict[str, float]:
+    """Read-only diagnostic: 1-step terminal rew MAE, terminal cont recall, and H-step open-loop e_mse."""
+    was_train = wm.training
+    wm.eval()
+    term_rew_errs: list[float] = []
+    term_cont_hits: list[float] = []
+    nonterm_cont_hits: list[float] = []
+    ol_mses: list[float] = []
+
+    for ep in episodes:
+        L = ep.ep_len
+        if L < 2:
+            continue
+        obs = ep.obs[: L + 1].to(device).unsqueeze(0)
+        act = ep.act[: L + 1].to(device).unsqueeze(0)
+        fir = ep.is_first[: L + 1].to(device).unsqueeze(0)
+        _, h_seq, e_seq, _ = wm.encode_sequence(obs, act, fir, use_ema=True)
+        e_t, h_t = e_seq[0, :-1], h_seq[0, :-1]
+        a_t = ep.act[:L].to(device)
+        _, _, _, r_hat, c_hat = wm.imagine_step(e_t, h_t, a_t)
+        r_true = ep.rew[:L].to(device)
+        c_true = ep.cont[:L].to(device)
+
+        tmask = c_true < 0.5
+        if tmask.any():
+            term_rew_errs.extend((r_hat[tmask] - r_true[tmask]).abs().tolist())
+            term_cont_hits.extend((c_hat[tmask] < 0.5).float().tolist())
+        ntmask = ~tmask
+        if ntmask.any():
+            nonterm_cont_hits.extend((c_hat[ntmask] >= 0.5).float().tolist())
+
+        # H-step open-loop rollout from mid-episode anchor (if episode long enough)
+        H = min(int(horizon), L - 1)
+        if H >= 1:
+            t0 = max(0, (L - H) // 2)
+            ec = e_seq[0, t0 : t0 + 1]
+            hc = h_seq[0, t0 : t0 + 1]
+            for k in range(H):
+                ec, hc, _, _, _ = wm.imagine_step(ec, hc, a_t[t0 + k : t0 + k + 1])
+            ol_mses.append(float((ec[0] - e_seq[0, t0 + H]).pow(2).mean().item()))
+
+    if was_train:
+        wm.train()
+    return {
+        "wm_term_rew_mae": round(float(sum(term_rew_errs) / len(term_rew_errs)), 2) if term_rew_errs else -1.0,
+        "wm_term_cont_recall": round(float(sum(term_cont_hits) / len(term_cont_hits)), 3) if term_cont_hits else -1.0,
+        "wm_nonterm_cont_acc": round(float(sum(nonterm_cont_hits) / len(nonterm_cont_hits)), 3) if nonterm_cont_hits else -1.0,
+        "wm_ol_e_mse": round(float(sum(ol_mses) / len(ol_mses)), 5) if ol_mses else -1.0,
+    }

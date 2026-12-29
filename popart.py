@@ -89,3 +89,47 @@ class PopArtScale(nn.Module):
 
     def denormalize(self, x_norm: torch.Tensor) -> torch.Tensor:
         return x_norm * self.scale
+
+
+class SymlogTwoHot(nn.Module):
+    """Scale-free symlog two-hot categorical regression (DreamerV3 / TD-MPC2).
+
+    Maps arbitrary scalar targets x in [-symexp(vmax), +symexp(vmax)] into a two-hot
+    distribution over `num_bins` linearly spaced bins in symlog space [vmin, vmax].
+    Default: 101 bins in [-10.0, 10.0] (real range ~[-22,025, +22,025], symlog step 0.2).
+    """
+
+    def __init__(self, num_bins: int = 101, vmin: float = -10.0, vmax: float = 10.0):
+        super().__init__()
+        assert num_bins >= 3 and vmax > vmin
+        self.num_bins = int(num_bins)
+        self.vmin = float(vmin)
+        self.vmax = float(vmax)
+        self.delta = (self.vmax - self.vmin) / float(self.num_bins - 1)
+        self.register_buffer("bins", torch.linspace(self.vmin, self.vmax, self.num_bins, dtype=torch.float32))
+
+    def encode(self, x_real: torch.Tensor) -> torch.Tensor:
+        """Encode real scalar targets `[...]` -> two-hot probabilities `[..., num_bins]`."""
+        y = symlog(x_real.float()).clamp(self.vmin, self.vmax)
+        pos = (y - self.vmin) / self.delta
+        k_lo = pos.floor().long().clamp(0, self.num_bins - 2)
+        k_hi = k_lo + 1
+        w_hi = (pos - k_lo.to(pos.dtype)).clamp(0.0, 1.0)
+        w_lo = 1.0 - w_hi
+        out = torch.zeros(*x_real.shape, self.num_bins, device=x_real.device, dtype=torch.float32)
+        out.scatter_(-1, k_lo.unsqueeze(-1), w_lo.unsqueeze(-1))
+        out.scatter_(-1, k_hi.unsqueeze(-1), w_hi.unsqueeze(-1))
+        return out.to(x_real.dtype)
+
+    def decode(self, logits: torch.Tensor) -> torch.Tensor:
+        """Decode logits `[..., num_bins]` -> expected real scalar value `[...]` via symexp."""
+        probs = torch.softmax(logits, dim=-1)
+        symlog_val = (probs * self.bins.to(logits.dtype)).sum(dim=-1)
+        return symexp(symlog_val)
+
+    def loss(self, logits: torch.Tensor, x_real: torch.Tensor) -> torch.Tensor:
+        """Elementwise cross-entropy loss `[...]` between `logits [..., num_bins]` and `x_real [...]`."""
+        target = self.encode(x_real.detach())
+        log_probs = torch.log_softmax(logits, dim=-1)
+        return -(target * log_probs).sum(dim=-1)
+

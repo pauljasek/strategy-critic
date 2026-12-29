@@ -1,6 +1,5 @@
-"""Plain PopArt-TQC Q_psi(z, a), Scalar Baseline V_zeta(z), & G^(0..4) Imagination Optimization.
-
-No F_psi graph backprop (no aQ), no Q_ref, no 3-head V_ref ensemble, no Fisher-z gate.
+"""Behavioral Strategy Critic (v3): Symlog Two-Hot 5-Ensemble V_psi(z), Multi-Step Imagination
+Lambda-Returns (H=10..12), Explicit Node/Edge Blame, & Advantage-Weighted Real Consolidation.
 """
 
 from __future__ import annotations
@@ -11,7 +10,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from popart import PopArtScale
+from popart import SymlogTwoHot
 from strategy_graph import StrategyGraph
 from world_motor import WorldModel
 
@@ -33,80 +32,75 @@ class _MLPHead(nn.Module):
         return self.out(self.net(x))
 
 
-class PopArtTQCCritic(nn.Module):
-    """N_ens x K_q distributional PopArt-TQC action-value critic Q_psi(z, a) + scalar baseline V_zeta(z)."""
+class ValueEnsembleCritic(nn.Module):
+    """LayerNorm Symlog Two-Hot 5-Ensemble State-Value Critic V_psi(z).
+
+    Replaces PopArt-TQC Q(z, a) + scalar V_zeta to eliminate off-policy OOD action
+    overestimation, quantile collapse, and weak |dQ/da|.
+    """
 
     def __init__(
         self,
         d_z: int,
-        d_a: int,
         *,
         d_hid: int = 128,
         n_ens: int = 5,
-        n_quant: int = 16,
-        drop_top_k: int = 2,
-        prior_scale: float = 0.25,
+        num_bins: int = 101,
     ):
         super().__init__()
         self.d_z = int(d_z)
-        self.d_a = int(d_a)
+        self.d_hid = int(d_hid)
         self.n_ens = int(n_ens)
-        self.n_quant = int(n_quant)
-        self.drop_top_k = int(drop_top_k)
-        self.prior_scale = float(prior_scale)
+        self.twohot = SymlogTwoHot(num_bins=int(num_bins), vmin=-10.0, vmax=10.0)
+        self.v_heads = nn.ModuleList([_MLPHead(self.d_z, self.d_hid, self.twohot.num_bins) for _ in range(self.n_ens)])
+        # Scale-free EMA return range (p95 - p05), DreamerV3 style
+        self.register_buffer("ret_scale", torch.tensor(1.0, dtype=torch.float32))
+        self.register_buffer("ret_scale_init", torch.tensor(0, dtype=torch.int64))
 
-        self.ret_popart = PopArtScale()
-        taus = (torch.arange(self.n_quant, dtype=torch.float32) + 0.5) / self.n_quant
-        self.register_buffer("taus", taus)
+    def forward_logits(self, z: torch.Tensor) -> torch.Tensor:
+        """Return ensemble logits `[..., N_ens, num_bins]` for any leading shape `[..., d_z]`."""
+        return torch.stack([h(z) for h in self.v_heads], dim=-2)
 
-        self.q_heads = nn.ModuleList([_MLPHead(self.d_z + self.d_a, d_hid, self.n_quant) for _ in range(self.n_ens)])
-        self.q_priors = nn.ModuleList([_MLPHead(self.d_z + self.d_a, d_hid // 2, self.n_quant) for _ in range(self.n_ens)])
-        for p in self.q_priors.parameters():
-            p.requires_grad_(False)
+    def v_ensemble(self, z: torch.Tensor) -> torch.Tensor:
+        """Return real-valued ensemble predictions `[..., N_ens]`."""
+        return self.twohot.decode(self.forward_logits(z))
 
-        self.v_head = _MLPHead(self.d_z, d_hid, 1)
+    def v_mean(self, z: torch.Tensor) -> torch.Tensor:
+        return self.v_ensemble(z).mean(dim=-1)
 
-    def all_popart_layers(self, target: "PopArtTQCCritic | None" = None) -> list[nn.Linear]:
-        layers = [h.out for h in self.q_heads] + [self.v_head.out]
-        if target is not None:
-            layers += [h.out for h in target.q_heads] + [target.v_head.out]
-        return layers
-
-    def forward_quantiles(self, z: torch.Tensor, a: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Returns (q_norm [B, N_ens, K_q], q_real [B, N_ens, K_q])."""
-        xa = torch.cat([z, a], dim=-1)
-        outs = []
-        for head, prior in zip(self.q_heads, self.q_priors):
-            q_n = head(xa) + self.prior_scale * prior(xa)
-            outs.append(q_n)
-        q_norm = torch.stack(outs, dim=1)  # [B, N_ens, K_q]
-        q_real = q_norm * self.ret_popart.scale
-        return q_norm, q_real
-
-    def q_mean(self, z: torch.Tensor, a: torch.Tensor) -> torch.Tensor:
-        _, q_real = self.forward_quantiles(z, a)
-        return q_real.mean(dim=(-2, -1))
-
-    def q_agg(self, z: torch.Tensor, a: torch.Tensor, alpha_cvar: float = 1.0, beta_unc: float = 0.0) -> torch.Tensor:
-        """Mean (alpha_cvar >= 1.0) or bottom-alpha CVaR over pooled quantiles, minus optional beta_unc * std(Q_ens)."""
-        _, q_real = self.forward_quantiles(z, a)  # [B, N_ens, K_q]
-        flat = q_real.reshape(q_real.shape[0], -1)  # [B, N_ens * K_q]
-        if alpha_cvar >= 0.999:
-            val = flat.mean(dim=-1)
-        else:
-            k_keep = max(1, int(round(float(alpha_cvar) * flat.shape[-1])))
-            sorted_q, _ = torch.sort(flat, dim=-1)
-            val = sorted_q[:, :k_keep].mean(dim=-1)
+    def v_agg(self, z: torch.Tensor, *, beta_unc: float = 0.0) -> torch.Tensor:
+        v_ens = self.v_ensemble(z)
+        val = v_ens.mean(dim=-1)
         if beta_unc > 0.0 and self.n_ens > 1:
-            ens_means = q_real.mean(dim=-1)  # [B, N_ens]
-            val = val - float(beta_unc) * ens_means.std(dim=-1, unbiased=False)
+            val = val - float(beta_unc) * v_ens.std(dim=-1, unbiased=False)
         return val
 
-    def v_value(self, z: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        v_norm = self.v_head(z).squeeze(-1)
-        return v_norm, v_norm * self.ret_popart.scale
+    @torch.no_grad()
+    def update_ret_scale(
+        self,
+        returns: torch.Tensor,
+        *,
+        decay: float = 0.99,
+        sync_target: "ValueEnsembleCritic | None" = None,
+    ) -> float:
+        """Update scale-free EMA of (p95 - p05) return spread (clamped >= 1.0)."""
+        flat = returns.detach().float().reshape(-1)
+        if flat.numel() >= 4:
+            q05 = float(torch.quantile(flat, 0.05).item())
+            q95 = float(torch.quantile(flat, 0.95).item())
+            span = max(1.0, q95 - q05)
+            if int(self.ret_scale_init.item()) == 0:
+                self.ret_scale.fill_(span)
+                self.ret_scale_init.fill_(1)
+            else:
+                new_s = max(1.0, float(decay) * float(self.ret_scale.item()) + (1.0 - float(decay)) * span)
+                self.ret_scale.fill_(new_s)
+            if sync_target is not None:
+                sync_target.ret_scale.copy_(self.ret_scale)
+                sync_target.ret_scale_init.copy_(self.ret_scale_init)
+        return float(self.ret_scale.item())
 
-    def make_target_copy(self) -> "PopArtTQCCritic":
+    def make_target_copy(self) -> "ValueEnsembleCritic":
         tgt = copy.deepcopy(self)
         tgt.requires_grad_(False)
         tgt.eval()
@@ -122,188 +116,353 @@ def soft_update_target(online: nn.Module, target: nn.Module, tau: float = 0.99) 
         b_t.data.copy_(b_o.data)
 
 
-def quantile_huber_loss(
-    q_pred_norm: torch.Tensor,
-    target_norm: torch.Tensor,
-    taus: torch.Tensor,
+def compute_lambda_returns(
+    rew: torch.Tensor,
+    cont: torch.Tensor,
+    v_next: torch.Tensor,
     *,
-    mask: torch.Tensor | None = None,
+    is_first_next: torch.Tensor | None = None,
+    gamma: float = 0.99,
+    lam: float = 0.95,
 ) -> torch.Tensor:
-    """TQC quantile Huber loss.
+    """Compute TD(lambda) returns G_t^lambda over [B, L] (differentiable when inputs require grad).
 
-    Args:
-        q_pred_norm: [B, N_ens, K_q]
-        target_norm: [B, N_tgt]
-        taus:        [K_q]
-        mask:        optional [B, N_ens] Bernoulli bootstrap mask
+    For real packed sequences, pass `is_first_next = is_first[:, 1:]`: whenever `is_first_next[:, t+1] == 1`,
+    step `t+1` crosses an episode boundary so step `t` bootstraps purely from `v_next[:, t]` (zero leakage).
     """
-    # diff: [B, N_ens, K_q, N_tgt]
-    diff = target_norm.unsqueeze(1).unsqueeze(2) - q_pred_norm.unsqueeze(-1)
-    huber = F.smooth_l1_loss(diff, torch.zeros_like(diff), reduction="none", beta=1.0)
-    weight = (taus.view(1, 1, -1, 1) - (diff.detach() < 0.0).to(diff.dtype)).abs()
-    loss_ens = (weight * huber).mean(dim=(-2, -1))  # [B, N_ens]
-    if mask is not None:
-        return (loss_ens * mask).sum() / mask.sum().clamp(min=1.0)
-    return loss_ens.mean()
+    B, L = rew.shape
+    outs: list[torch.Tensor] = [torch.zeros(B, device=rew.device, dtype=rew.dtype)] * L
+    g_next = v_next[:, L - 1]
+    for t in range(L - 1, -1, -1):
+        if t == L - 1:
+            boot = v_next[:, t]
+        else:
+            if is_first_next is not None:
+                same_ep = 1.0 - is_first_next[:, t + 1].to(rew.dtype)
+                boot = same_ep * ((1.0 - lam) * v_next[:, t] + lam * g_next) + (1.0 - same_ep) * v_next[:, t]
+            else:
+                boot = (1.0 - lam) * v_next[:, t] + lam * g_next
+        g_cur = rew[:, t] + gamma * cont[:, t] * boot
+        outs[t] = g_cur
+        g_next = g_cur
+    return torch.stack(outs, dim=1)
 
 
-def compute_critic_loss(
-    critic: PopArtTQCCritic,
-    target_critic: PopArtTQCCritic,
-    z_t: torch.Tensor,
-    a_t: torch.Tensor,
-    r_t: torch.Tensor,
-    c_t: torch.Tensor,
-    z_next: torch.Tensor,
-    a_next: torch.Tensor,
+def compute_value_critic_loss(
+    critic: ValueEnsembleCritic,
+    target_critic: ValueEnsembleCritic,
+    z_seq: torch.Tensor,
+    rew_seq: torch.Tensor,
+    cont_seq: torch.Tensor,
+    is_first_seq: torch.Tensor,
     *,
     gamma: float = 0.99,
-    act_noise_std: float = 0.10,
+    lam: float = 0.95,
+    warmup: int = 4,
     bootstrap_p: float = 0.8,
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, float]]:
-    """Compute PopArt-TQC TD loss on Q_psi(z, a) + scalar MSE loss on V_zeta(z).
-
-    Returns (total_loss, td_targets_real_for_popart, metrics).
-    """
-    q_pred_norm, q_pred_real = critic.forward_quantiles(z_t, a_t)
-    s_ret = critic.ret_popart.scale.clamp(min=1e-2)
-
+    """Train 5-ensemble Symlog Two-Hot V_psi(z) via real-sequence TD(lambda)."""
+    B, T, _ = z_seq.shape
+    assert T >= 2
     with torch.no_grad():
-        if act_noise_std > 0.0:
-            a_next_noisy = (a_next + torch.randn_like(a_next) * act_noise_std).clamp(-1.0, 1.0)
-        else:
-            a_next_noisy = a_next
-        _, q_next_real = target_critic.forward_quantiles(z_next, a_next_noisy)  # [B, N_ens, K_q]
-        flat_next = q_next_real.reshape(z_t.shape[0], -1)
-        sorted_next, _ = torch.sort(flat_next, dim=-1)
-        n_drop = critic.n_ens * critic.drop_top_k
-        n_keep = max(1, flat_next.shape[-1] - n_drop)
-        q_trunc = sorted_next[:, :n_keep]  # [B, n_keep]
-        y_real = r_t.unsqueeze(-1) + gamma * c_t.unsqueeze(-1) * q_trunc
-        y_norm = y_real / s_ret
+        v_tgt_all = target_critic.v_mean(z_seq)  # [B, T]
+        g_lam = compute_lambda_returns(
+            rew_seq[:, :-1],
+            cont_seq[:, :-1],
+            v_tgt_all[:, 1:],
+            is_first_next=is_first_seq[:, 1:],
+            gamma=gamma,
+            lam=lam,
+        )  # [B, T-1]
 
-        # Target for scalar V_zeta(z): sg(Q_mean(z_t, a_t))
-        v_tgt_norm = q_pred_real.mean(dim=(-2, -1)) / s_ret
+    t0 = min(int(warmup), max(0, T - 2))
+    valid = (1.0 - is_first_seq[:, t0 + 1 :]) > 0.5  # [B, T-1-t0]
+    z_in = z_seq[:, t0:-1]
+    tgt = g_lam[:, t0:]
 
-    b_mask = (torch.rand(z_t.shape[0], critic.n_ens, device=z_t.device) < bootstrap_p).to(z_t.dtype)
-    # Guarantee every sample updates at least one head
+    if not valid.any():
+        zero = torch.zeros((), device=z_seq.device, dtype=z_seq.dtype, requires_grad=True)
+        return zero, tgt.detach(), {"l_v": 0.0, "v_mean": 0.0, "v_ens_std": 0.0, "ret_scale": float(critic.ret_scale.item())}
+
+    z_v = z_in[valid]    # [N, d_z]
+    tgt_v = tgt[valid]   # [N]
+    logits = critic.forward_logits(z_v)  # [N, N_ens, num_bins]
+    ce_ens = critic.twohot.loss(logits, tgt_v.unsqueeze(-1).expand(-1, critic.n_ens))  # [N, N_ens]
+
+    b_mask = (torch.rand(z_v.shape[0], critic.n_ens, device=z_v.device) < bootstrap_p).to(z_v.dtype)
     zero_rows = b_mask.sum(dim=-1) < 0.5
     if zero_rows.any():
         b_mask[zero_rows, 0] = 1.0
+    l_v = (ce_ens * b_mask).sum() / b_mask.sum().clamp(min=1.0)
 
-    l_q = quantile_huber_loss(q_pred_norm, y_norm, critic.taus, mask=b_mask)
-    v_norm, _ = critic.v_value(z_t)
-    l_v = F.mse_loss(v_norm, v_tgt_norm)
-    total = l_q + 0.5 * l_v
+    with torch.no_grad():
+        v_pred_ens = critic.twohot.decode(logits)
+        v_mean = float(v_pred_ens.mean().item())
+        v_std = float(v_pred_ens.std(dim=-1, unbiased=False).mean().item()) if critic.n_ens > 1 else 0.0
 
     metrics = {
-        "l_q": float(l_q.item()),
         "l_v": float(l_v.item()),
-        "q_mean": float(q_pred_real.mean().item()),
-        "v_mean": float((v_norm * s_ret).mean().item()),
-        "ret_scale": float(s_ret.item()),
+        "v_mean": v_mean,
+        "v_ens_std": v_std,
+        "g_lam_mean": float(tgt_v.mean().item()),
+        "ret_scale": float(critic.ret_scale.item()),
     }
-    return total, y_real.mean(dim=-1).detach(), metrics
+    return l_v, tgt_v.detach(), metrics
 
 
 def compute_imagination_objective(
     wm: WorldModel,
-    critic: PopArtTQCCritic,
+    critic: ValueEnsembleCritic,
     graphs: StrategyGraph,
     e_starts: torch.Tensor,
     h_starts: torch.Tensor,
     z_starts: torch.Tensor,
     p_starts: torch.Tensor,
+    s_starts: torch.Tensor,
     *,
     gamma: float = 0.99,
-    horizon: int = 4,
-    s_particles: int = 4,
-    alpha_cvar: float = 1.0,
+    lam: float = 0.95,
+    horizon: int = 10,
+    s_particles: int = 1,
     beta_unc: float = 0.0,
-    lambda_pars: float = 0.005,
+    lambda_load: float = 0.01,
     tau_r: float = 0.2,
-) -> tuple[torch.Tensor, dict[str, float]]:
-    """Unified multi-horizon G^(0..H) objective directly through Q_psi(z, a).
+) -> tuple[torch.Tensor, dict[str, torch.Tensor], dict[str, float]]:
+    """Multi-step behavioral Strategy Evaluation inside WorldModel (H=10..12) + Node/Edge Blame.
 
-    Args:
-        graphs:   StrategyGraph with batch size B
-        e_starts: [B, M_start, d_e]
-        h_starts: [B, M_start, d_h]
-        z_starts: [B, M_start, d_z]
-        p_starts: [B, M_start, M_max] (p_{t-1} preceding start state)
     Returns:
-        scores: [B] normalized objective per candidate graph
+        scores: [B] scale-free normalized objective minus MoE load-balancing penalty
+        blame:  dict with `occ [B, M]`, `node_blame [B, M]`, `edge_blame [B, M, M]`
+        metrics: scalar telemetry dict
     """
     B, M_s, _ = z_starts.shape
-    S = int(s_particles)
+    H = max(1, int(horizon))
+    S = max(1, int(s_particles))
     N = B * M_s * S
+    M = graphs.m_max
 
     g_rep = graphs.repeat_interleave(M_s * S)
     e_cur = e_starts.unsqueeze(2).expand(B, M_s, S, -1).reshape(N, wm.d_e)
     h_cur = h_starts.unsqueeze(2).expand(B, M_s, S, -1).reshape(N, wm.d_h)
     z_cur = z_starts.unsqueeze(2).expand(B, M_s, S, -1).reshape(N, wm.d_z)
-    p_prev = p_starts.unsqueeze(2).expand(B, M_s, S, -1).reshape(N, graphs.m_max)
+    p_prev = p_starts.unsqueeze(2).expand(B, M_s, S, -1).reshape(N, M)
+    s_prev = s_starts.unsqueeze(2).expand(B, M_s, S, -1).reshape(N, graphs.d_s)
 
-    # h = 0: exact real start state (zero world-model error)
-    a_cur, p_cur = g_rep.route_step(z_cur, p_prev, tau_r=tau_r)
-    g_h_list = [critic.q_agg(z_cur, a_cur, alpha_cvar=alpha_cvar, beta_unc=beta_unc)]
-    p_accum = p_cur
+    z_list = [z_cur]
+    r_list: list[torch.Tensor] = []
+    c_list: list[torch.Tensor] = []
+    p_list: list[torch.Tensor] = []
+    p_prev_list: list[torch.Tensor] = []
+    pd_list: list[torch.Tensor] = []
 
-    cum_r = torch.zeros(N, device=z_cur.device, dtype=z_cur.dtype)
-    cum_disc = torch.ones(N, device=z_cur.device, dtype=z_cur.dtype)
+    for _ in range(H):
+        p_prev_list.append(p_prev)
+        a_cur, p_cur, s_cur, pd_cur = g_rep.route_step(z_cur, p_prev, s_prev, tau_r=tau_r, return_dense_p=True)
+        e_next, h_next, z_next, r_hat, c_hat = wm.imagine_step(e_cur, h_cur, a_cur)
+        r_list.append(r_hat)
+        c_list.append(c_hat)
+        p_list.append(p_cur)
+        pd_list.append(pd_cur)
+        z_list.append(z_next)
+        e_cur, h_cur, z_cur, p_prev, s_prev = e_next, h_next, z_next, p_cur, s_cur
 
-    for _ in range(int(horizon)):
-        e_cur, h_cur, z_cur, r_hat, c_hat = wm.imagine_step(e_cur, h_cur, a_cur)
-        cum_r = cum_r + cum_disc * r_hat
-        cum_disc = cum_disc * (gamma * c_hat)
-        a_cur, p_cur = g_rep.route_step(z_cur, p_cur, tau_r=tau_r)
-        p_accum = p_accum + p_cur
-        g_h = cum_r + cum_disc * critic.q_agg(z_cur, a_cur, alpha_cvar=alpha_cvar, beta_unc=beta_unc)
-        g_h_list.append(g_h)
+    z_all = torch.stack(z_list, dim=1)     # [N, H+1, d_z]
+    r_seq = torch.stack(r_list, dim=1)     # [N, H]
+    c_seq = torch.stack(c_list, dim=1)     # [N, H]
+    p_seq = torch.stack(p_list, dim=1)     # [N, H, M]
+    p_prev_seq = torch.stack(p_prev_list, dim=1)  # [N, H, M]
+    pd_seq = torch.stack(pd_list, dim=1)   # [N, H, M]
 
-    g_avg = torch.stack(g_h_list, dim=0).mean(dim=0).view(B, M_s * S).mean(dim=-1)
-    s_ret = critic.ret_popart.scale.detach().clamp(min=1e-2)
-    p_bar = (p_accum / float(horizon + 1)).view(B, M_s * S, graphs.m_max).mean(dim=1)
-    h_norm = StrategyGraph.normalized_usage_entropy(p_bar)
-    scores = (g_avg / s_ret) - lambda_pars * h_norm
-    return scores, {
+    v_all = critic.v_agg(z_all, beta_unc=beta_unc)  # [N, H+1]
+    g_lam = compute_lambda_returns(r_seq, c_seq, v_all[:, 1:], gamma=gamma, lam=lam)  # [N, H]
+
+    # Continuation discount weights w_h = prod_{j<h} (gamma * c_j), detached in outer average
+    with torch.no_grad():
+        disc_step = (gamma * c_seq.detach()).clamp(0.0, 1.0)
+        ones = torch.ones(N, 1, device=z_cur.device, dtype=z_cur.dtype)
+        w_h = torch.cumprod(torch.cat([ones, disc_step[:, :-1]], dim=1), dim=1)  # [N, H]
+        w_norm = w_h / w_h.sum(dim=1, keepdim=True).clamp(min=1e-6)
+
+    g_traj = (w_norm * g_lam).sum(dim=1).view(B, M_s * S).mean(dim=-1)  # [B]
+    ret_s = critic.ret_scale.detach().clamp(min=1.0)
+    j_norm = g_traj / ret_s
+
+    p_sparse_bar = p_seq.view(B, M_s * S, H, M).mean(dim=(1, 2))
+    p_dense_bar = pd_seq.view(B, M_s * S, H, M).mean(dim=(1, 2))
+    l_load = StrategyGraph.load_balance_loss(p_sparse_bar, p_dense_bar)  # [B]
+    scores = j_norm - float(lambda_load) * l_load
+
+    # Explicit Per-Node & Per-Edge Blame (docs/MASTER_PLAN.md Section 2.3)
+    with torch.no_grad():
+        adv = (g_lam - v_all[:, :-1]).detach().view(B, M_s * S * H)  # [B, T_tot]
+        p_flat = p_seq.detach().view(B, M_s * S * H, M)
+        pp_flat = p_prev_seq.detach().view(B, M_s * S * H, M)
+        occ = p_flat.mean(dim=1)  # [B, M]
+        p_sum = p_flat.sum(dim=1)
+        node_blame = (p_flat * adv.unsqueeze(-1)).sum(dim=1) / (p_sum + 1e-6)
+        edge_mass = torch.einsum("bti,btj->bij", pp_flat, p_flat)
+        edge_blame = torch.einsum("bti,btj,bt->bij", pp_flat, p_flat, adv) / (edge_mass + 1e-6)
+
+        eff_nodes = float(StrategyGraph.effective_active_nodes(p_sparse_bar).mean().item())
+        active_slots = float((occ > (0.25 / float(M))).float().sum(dim=-1).mean().item())
+
+    blame = {"occ": occ, "node_blame": node_blame, "edge_blame": edge_blame}
+    metrics = {
         "j_mean": float(scores.mean().item()),
-        "g_avg_real": float(g_avg.mean().item()),
-        "eff_nodes_imag": float(StrategyGraph.effective_active_nodes(p_bar).mean().item()),
+        "g_imag_real": float(g_traj.mean().item()),
+        "l_load": float(l_load.mean().item()),
+        "eff_nodes_imag": eff_nodes,
+        "active_slots_imag": active_slots,
     }
+    return scores, blame, metrics
+
+
+def compute_consolidation_loss(
+    critic: ValueEnsembleCritic,
+    target_critic: ValueEnsembleCritic,
+    graphs: StrategyGraph,
+    z_seq: torch.Tensor,
+    act_seq: torch.Tensor,
+    rew_seq: torch.Tensor,
+    cont_seq: torch.Tensor,
+    is_first_seq: torch.Tensor,
+    valid_act_seq: torch.Tensor,
+    *,
+    gamma: float = 0.99,
+    lam: float = 0.95,
+    beta_cons: float = 0.5,
+    warmup: int = 4,
+    tau_r: float = 0.2,
+    adv_clip: float = 4.0,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Advantage-Weighted Real Strategy Consolidation (L_cons, Section 2.4).
+
+    Scores real replay trajectories with V_psi(z_t) to compute advantages A_t = G_t^lambda - V(z_t)
+    and consolidates high-advantage real breakthroughs directly into StrategyGraph(s).
+    Supports batched `graphs` (`B_g >= 1`), returning per-graph losses `[B_g]`.
+    """
+    B_c, T, _ = z_seq.shape
+    B_g = graphs.batch_size
+    assert T >= 2
+
+    with torch.no_grad():
+        v_tgt = target_critic.v_mean(z_seq)  # [B_c, T]
+        g_real = compute_lambda_returns(
+            rew_seq[:, :-1],
+            cont_seq[:, :-1],
+            v_tgt[:, 1:],
+            is_first_next=is_first_seq[:, 1:],
+            gamma=gamma,
+            lam=lam,
+        )
+        v_cur = critic.v_mean(z_seq[:, :-1])
+        adv = g_real - v_cur  # [B_c, T-1]
+        ret_s = critic.ret_scale.detach().clamp(min=1.0)
+        adv_norm = adv / ret_s
+        raw_w = torch.exp((adv_norm / max(float(beta_cons), 1e-3)).clamp(-float(adv_clip), float(adv_clip)))
+        valid_mask = valid_act_seq[:, :-1] * (1.0 - is_first_seq[:, 1:])
+        t0 = min(int(warmup), max(0, T - 2))
+        if t0 > 0:
+            valid_mask = valid_mask.clone()
+            valid_mask[:, :t0] = 0.0
+        w_masked = raw_w * valid_mask
+        w_norm = w_masked / w_masked.sum().clamp(min=1e-6)  # [B_c, T-1], sums to 1
+
+    # Unroll each graph across the real sequence batch
+    if B_g == 1:
+        g_exp = graphs.expand_batch(B_c)
+        a_pred, _, _ = g_exp.route_sequence(z_seq[:, :-1], is_first=is_first_seq[:, :-1], tau_r=tau_r)
+        mse = (a_pred - act_seq[:, :-1]).pow(2).mean(dim=-1)  # [B_c, T-1]
+        l_cons = (w_norm * mse).sum().unsqueeze(0)  # [1]
+    else:
+        g_rep = graphs.repeat_interleave(B_c)
+        z_rep = z_seq[:, :-1].unsqueeze(0).expand(B_g, -1, -1, -1).reshape(B_g * B_c, T - 1, -1)
+        f_rep = is_first_seq[:, :-1].unsqueeze(0).expand(B_g, -1, -1).reshape(B_g * B_c, T - 1)
+        a_pred, _, _ = g_rep.route_sequence(z_rep, is_first=f_rep, tau_r=tau_r)
+        a_pred = a_pred.view(B_g, B_c, T - 1, -1)
+        mse = (a_pred - act_seq[:, :-1].unsqueeze(0)).pow(2).mean(dim=-1)  # [B_g, B_c, T-1]
+        l_cons = (w_norm.unsqueeze(0) * mse).sum(dim=(1, 2))  # [B_g]
+
+    with torch.no_grad():
+        pos_frac = float(((adv > 0.0) & (valid_mask > 0.5)).float().sum().item() / valid_mask.sum().clamp(min=1.0).item())
+        w_max = float(w_norm.max().item()) if w_norm.numel() else 0.0
+    return l_cons, {
+        "l_cons": float(l_cons.mean().item()),
+        "cons_pos_adv_frac": pos_frac,
+        "cons_w_max": w_max,
+    }
+
+
+def _make_graph_params(g: StrategyGraph) -> tuple[list[nn.Parameter], dict[str, torch.Tensor]]:
+    K = nn.Parameter(g.K.detach().clone())
+    U = nn.Parameter(g.U.detach().clone())
+    E_out = nn.Parameter(g.E_out.detach().clone())
+    E_in = nn.Parameter(g.E_in.detach().clone())
+    b = nn.Parameter(g.b.detach().clone())
+    params: list[nn.Parameter] = [K, U, E_out, E_in, b]
+
+    if g.mlp_rank > 0:
+        A: torch.Tensor = nn.Parameter(g.A.detach().clone())
+        B_w: torch.Tensor = nn.Parameter(g.B_w.detach().clone())
+        params.extend([A, B_w])
+    else:
+        A = g.A.detach().clone()
+        B_w = g.B_w.detach().clone()
+
+    if g.d_s > 0:
+        S_g: torch.Tensor = nn.Parameter(g.S_g.detach().clone())
+        S_u: torch.Tensor = nn.Parameter(g.S_u.detach().clone())
+        params.extend([S_g, S_u])
+    else:
+        S_g = g.S_g.detach().clone()
+        S_u = g.S_u.detach().clone()
+
+    tensors = {"K": K, "U": U, "E_out": E_out, "E_in": E_in, "b": b, "A": A, "B_w": B_w, "S_g": S_g, "S_u": S_u}
+    return params, tensors
+
+
+def _canonicalize_params_inplace(t: dict[str, torch.Tensor], top_k: int) -> None:
+    with torch.no_grad():
+        c = StrategyGraph(
+            K=t["K"].data, U=t["U"].data, E_out=t["E_out"].data, E_in=t["E_in"].data, b=t["b"].data,
+            A=t["A"].data, B_w=t["B_w"].data, S_g=t["S_g"].data, S_u=t["S_u"].data, top_k=top_k,
+        ).canonicalize()
+        for k in ("K", "U", "E_out", "E_in", "b", "A", "B_w", "S_g", "S_u"):
+            t[k].data.copy_(getattr(c, k))
 
 
 def optimize_graphs_adam(
     wm: WorldModel,
-    critic: PopArtTQCCritic,
+    critic: ValueEnsembleCritic,
     seed_graphs: StrategyGraph,
     e_starts: torch.Tensor,
     h_starts: torch.Tensor,
     z_starts: torch.Tensor,
     p_starts: torch.Tensor,
+    s_starts: torch.Tensor,
     *,
+    target_critic: ValueEnsembleCritic | None = None,
     n_steps: int = 12,
-    lr: float = 1e-2,
+    lr: float = 5e-3,
     gamma: float = 0.99,
-    horizon: int = 4,
+    lam: float = 0.95,
+    horizon: int = 10,
     s_particles: int = 1,
-    alpha_cvar: float = 0.85,
-    lambda_pars: float = 0.005,
+    beta_unc: float = 0.0,
+    lambda_load: float = 0.01,
+    lambda_cons: float = 0.0,
+    beta_cons: float = 0.5,
     tau_r: float = 0.2,
-    use_linear_feedback: bool = True,
     start_sampler=None,
+    cons_sampler=None,
 ) -> tuple[StrategyGraph, torch.Tensor]:
-    """Optimize a batch of StrategyGraph candidates on J_imag(G^(0..H)) with canonicalized Adam.
-
-    When `start_sampler` is provided, resamples fresh `(e_s, h_s, z_s, p_s)` on every step to prevent
-    overfitting to a small fixed set of start states.
-    """
+    """Optimize a batch of modular StrategyGraph candidates on J_imag + lambda_cons * L_cons."""
     if n_steps <= 0:
         with torch.no_grad():
-            sc, _ = compute_imagination_objective(
-                wm, critic, seed_graphs, e_starts, h_starts, z_starts, p_starts,
-                gamma=gamma, horizon=horizon, s_particles=s_particles,
-                alpha_cvar=alpha_cvar, lambda_pars=lambda_pars, tau_r=tau_r,
+            sc, _, _ = compute_imagination_objective(
+                wm, critic, seed_graphs, e_starts, h_starts, z_starts, p_starts, s_starts,
+                gamma=gamma, lam=lam, horizon=horizon, s_particles=s_particles,
+                beta_unc=beta_unc, lambda_load=lambda_load, tau_r=tau_r,
             )
         return seed_graphs.detach().canonicalize(), sc.detach()
 
@@ -316,46 +475,41 @@ def optimize_graphs_adam(
     wm_was_train, cr_was_train = wm.training, critic.training
     wm.eval()
     critic.eval()
+    tgt_c = target_critic if target_critic is not None else critic
 
     try:
-        K = nn.Parameter(seed_graphs.K.detach().clone())
-        U = nn.Parameter(seed_graphs.U.detach().clone())
-        E = nn.Parameter(seed_graphs.E.detach().clone())
-        b = nn.Parameter(seed_graphs.b.detach().clone())
-        assert seed_graphs.W is not None
-        if use_linear_feedback:
-            W = nn.Parameter(seed_graphs.W.detach().clone())
-            params = [K, U, E, b, W]
-        else:
-            W = torch.zeros_like(seed_graphs.W.detach())
-            params = [K, U, E, b]
+        params, tmap = _make_graph_params(seed_graphs)
         opt = torch.optim.Adam(params, lr=lr)
         last_scores = torch.zeros(seed_graphs.batch_size, device=seed_graphs.device)
         for step_idx in range(n_steps):
             opt.zero_grad()
-            cur = StrategyGraph(K=K, U=U, E=E, b=b, W=W)
+            cur = StrategyGraph(**tmap, top_k=seed_graphs.top_k)
             if start_sampler is not None and step_idx > 0:
-                e_s, h_s, z_s, p_s = start_sampler(cur.detach())
+                e_s, h_s, z_s, p_s, s_s = start_sampler(cur.detach())
             else:
-                e_s, h_s, z_s, p_s = e_starts, h_starts, z_starts, p_starts
-            scores, _ = compute_imagination_objective(
-                wm, critic, cur, e_s, h_s, z_s, p_s,
-                gamma=gamma, horizon=horizon, s_particles=s_particles,
-                alpha_cvar=alpha_cvar, lambda_pars=lambda_pars, tau_r=tau_r,
+                e_s, h_s, z_s, p_s, s_s = e_starts, h_starts, z_starts, p_starts, s_starts
+            scores, _, _ = compute_imagination_objective(
+                wm, critic, cur, e_s, h_s, z_s, p_s, s_s,
+                gamma=gamma, lam=lam, horizon=horizon, s_particles=s_particles,
+                beta_unc=beta_unc, lambda_load=lambda_load, tau_r=tau_r,
             )
-            (-scores.sum()).backward()
+            loss = -scores.sum()
+            if cons_sampler is not None and lambda_cons > 0.0:
+                cz, ca, cr, cc, cf, cv = cons_sampler()
+                l_cons, _ = compute_consolidation_loss(
+                    critic, tgt_c, cur, cz, ca, cr, cc, cf, cv,
+                    gamma=gamma, lam=lam, beta_cons=beta_cons, tau_r=tau_r,
+                )
+                loss = loss + float(lambda_cons) * l_cons.sum()
+            loss.backward()
             torch.nn.utils.clip_grad_norm_(params, 5.0)
             opt.step()
-            with torch.no_grad():
-                c = StrategyGraph(K=K.data, U=U.data, E=E.data, b=b.data, W=W.data).canonicalize()
-                K.data.copy_(c.K)
-                U.data.copy_(c.U)
-                E.data.copy_(c.E)
-                b.data.copy_(c.b)
-                if use_linear_feedback:
-                    W.data.copy_(c.W)
+            _canonicalize_params_inplace(tmap, seed_graphs.top_k)
             last_scores = scores.detach()
-        out = StrategyGraph(K=K.detach(), U=U.detach(), E=E.detach(), b=b.detach(), W=W.detach()).canonicalize()
+
+        out = StrategyGraph(
+            **{k: v.detach() for k, v in tmap.items()}, top_k=seed_graphs.top_k
+        ).canonicalize()
         return out, last_scores
     finally:
         for p, r in zip(wm.parameters(), wm_req):
@@ -369,64 +523,47 @@ def optimize_graphs_adam(
 
 
 class LiveGraphActor:
-    """Persistent single-graph Adam actor for smooth cumulative improvement alongside UCB/LCB elitism."""
+    """Persistent high-capacity modular StrategyGraph actor trained smoothly on J_imag + L_cons."""
 
-    def __init__(
-        self,
-        init_graph: StrategyGraph,
-        *,
-        lr: float = 5e-3,
-        use_linear_feedback: bool = True,
-    ):
+    def __init__(self, init_graph: StrategyGraph, *, lr: float = 3e-3):
         assert init_graph.batch_size == 1
-        assert init_graph.W is not None
         self.lr = float(lr)
-        self.use_linear_feedback = bool(use_linear_feedback)
-        self.K = nn.Parameter(init_graph.K.detach().clone())
-        self.U = nn.Parameter(init_graph.U.detach().clone())
-        self.E = nn.Parameter(init_graph.E.detach().clone())
-        self.b = nn.Parameter(init_graph.b.detach().clone())
-        if self.use_linear_feedback:
-            self.W: torch.Tensor = nn.Parameter(init_graph.W.detach().clone())
-            self._params = [self.K, self.U, self.E, self.b, self.W]
-        else:
-            self.W = torch.zeros_like(init_graph.W.detach())
-            self._params = [self.K, self.U, self.E, self.b]
+        self.top_k = int(init_graph.top_k)
+        self._params, self._tmap = _make_graph_params(init_graph.canonicalize())
         self.opt = torch.optim.Adam(self._params, lr=self.lr)
 
     def graph(self) -> StrategyGraph:
         return StrategyGraph(
-            K=self.K.detach(), U=self.U.detach(), E=self.E.detach(), b=self.b.detach(), W=self.W.detach()
+            **{k: v.detach() for k, v in self._tmap.items()}, top_k=self.top_k
         ).canonicalize()
 
     @torch.no_grad()
     def sync_from(self, g: StrategyGraph) -> None:
-        assert g.batch_size == 1 and g.W is not None
-        gc = g.detach().to(self.K.device).canonicalize()
-        self.K.data.copy_(gc.K)
-        self.U.data.copy_(gc.U)
-        self.E.data.copy_(gc.E)
-        self.b.data.copy_(gc.b)
-        if self.use_linear_feedback:
-            self.W.data.copy_(gc.W)
-        else:
-            self.W.zero_()
+        assert g.batch_size == 1
+        gc = g.detach().to(self._tmap["K"].device).canonicalize()
+        for k in ("K", "U", "E_out", "E_in", "b", "A", "B_w", "S_g", "S_u"):
+            self._tmap[k].data.copy_(getattr(gc, k))
         self.opt = torch.optim.Adam(self._params, lr=self.lr)
 
     def update(
         self,
         wm: WorldModel,
-        critic: PopArtTQCCritic,
+        critic: ValueEnsembleCritic,
+        target_critic: ValueEnsembleCritic,
         start_sampler,
         *,
+        cons_sampler=None,
         n_steps: int = 24,
         gamma: float = 0.99,
-        horizon: int = 4,
+        lam: float = 0.95,
+        horizon: int = 10,
         s_particles: int = 1,
-        alpha_cvar: float = 0.85,
-        lambda_pars: float = 0.005,
+        beta_unc: float = 0.0,
+        lambda_load: float = 0.01,
+        lambda_cons: float = 0.5,
+        beta_cons: float = 0.5,
         tau_r: float = 0.2,
-    ) -> float:
+    ) -> dict[str, float]:
         wm_req = [p.requires_grad for p in wm.parameters()]
         cr_req = [p.requires_grad for p in critic.parameters()]
         for p in wm.parameters():
@@ -436,31 +573,32 @@ class LiveGraphActor:
         wm_was_train, cr_was_train = wm.training, critic.training
         wm.eval()
         critic.eval()
-        last_score = 0.0
+
+        last_m: dict[str, float] = {"j_mean": 0.0, "g_imag_real": 0.0, "l_load": 0.0, "l_cons": 0.0, "eff_nodes_imag": 0.0}
         try:
             for _ in range(int(n_steps)):
-                cur = StrategyGraph(K=self.K, U=self.U, E=self.E, b=self.b, W=self.W)
-                e_s, h_s, z_s, p_s = start_sampler(cur.detach())
+                cur = StrategyGraph(**self._tmap, top_k=self.top_k)
+                e_s, h_s, z_s, p_s, s_s = start_sampler(cur.detach())
                 self.opt.zero_grad()
-                scores, _ = compute_imagination_objective(
-                    wm, critic, cur, e_s, h_s, z_s, p_s,
-                    gamma=gamma, horizon=horizon, s_particles=s_particles,
-                    alpha_cvar=alpha_cvar, lambda_pars=lambda_pars, tau_r=tau_r,
+                scores, _, m_imag = compute_imagination_objective(
+                    wm, critic, cur, e_s, h_s, z_s, p_s, s_s,
+                    gamma=gamma, lam=lam, horizon=horizon, s_particles=s_particles,
+                    beta_unc=beta_unc, lambda_load=lambda_load, tau_r=tau_r,
                 )
-                (-scores.mean()).backward()
+                loss = -scores.mean()
+                m_cons = {"l_cons": 0.0, "cons_pos_adv_frac": 0.0}
+                if cons_sampler is not None and lambda_cons > 0.0:
+                    cz, ca, cr, cc, cf, cv = cons_sampler()
+                    l_cons, m_cons = compute_consolidation_loss(
+                        critic, target_critic, cur, cz, ca, cr, cc, cf, cv,
+                        gamma=gamma, lam=lam, beta_cons=beta_cons, tau_r=tau_r,
+                    )
+                    loss = loss + float(lambda_cons) * l_cons.mean()
+                loss.backward()
                 torch.nn.utils.clip_grad_norm_(self._params, 5.0)
                 self.opt.step()
-                with torch.no_grad():
-                    c = StrategyGraph(
-                        K=self.K.data, U=self.U.data, E=self.E.data, b=self.b.data, W=self.W.data
-                    ).canonicalize()
-                    self.K.data.copy_(c.K)
-                    self.U.data.copy_(c.U)
-                    self.E.data.copy_(c.E)
-                    self.b.data.copy_(c.b)
-                    if self.use_linear_feedback:
-                        self.W.data.copy_(c.W)
-                last_score = float(scores[0].item())
+                _canonicalize_params_inplace(self._tmap, self.top_k)
+                last_m = {**m_imag, **m_cons}
         finally:
             for p, r in zip(wm.parameters(), wm_req):
                 p.requires_grad_(r)
@@ -470,17 +608,17 @@ class LiveGraphActor:
                 wm.train()
             if cr_was_train:
                 critic.train()
-        return last_score
+        return last_m
 
     def state_dict(self) -> dict:
         return {
             "graph": self.graph().state_dict(),
             "opt": self.opt.state_dict(),
             "lr": self.lr,
-            "use_linear_feedback": self.use_linear_feedback,
+            "top_k": self.top_k,
         }
 
     def load_state_dict(self, d: dict) -> None:
-        g = StrategyGraph.from_state_dict(d["graph"], device=self.K.device)
+        g = StrategyGraph.from_state_dict(d["graph"], device=self._tmap["K"].device)
         self.sync_from(g)
         self.opt.load_state_dict(d["opt"])
