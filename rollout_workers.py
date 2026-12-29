@@ -175,32 +175,100 @@ def _init_worker(env_cfg: dict, wm_cfg: dict, base_seed: int, id_queue) -> None:
     _W_WM.eval()
 
 
-def _run_worker_chunk(payload: tuple[dict, list[RolloutTask]]) -> list[RolloutResult]:
-    """Load `wm_state_dict` once per chunk, then execute all assigned unseeded rollouts."""
+def _tensors_to_numpy(obj):
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().cpu().numpy()
+    if isinstance(obj, dict):
+        return {k: _tensors_to_numpy(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_tensors_to_numpy(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_tensors_to_numpy(v) for v in obj)
+    return obj
+
+
+def _numpy_to_tensors(obj):
+    if isinstance(obj, np.ndarray):
+        return torch.from_numpy(obj.copy())
+    if isinstance(obj, dict):
+        return {k: _numpy_to_tensors(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_numpy_to_tensors(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_numpy_to_tensors(v) for v in obj)
+    return obj
+
+
+def _pack_episode_np(ep: EpisodeRecord) -> dict:
+    return {
+        "obs": ep.obs.detach().cpu().numpy(),
+        "act": ep.act.detach().cpu().numpy(),
+        "rew": ep.rew.detach().cpu().numpy(),
+        "cont": ep.cont.detach().cpu().numpy(),
+        "is_first": ep.is_first.detach().cpu().numpy(),
+        "is_valid_act": ep.is_valid_act.detach().cpu().numpy(),
+        "ep_return": ep.ep_return,
+        "ep_len": ep.ep_len,
+        "seed": ep.seed,
+        "iteration": ep.iteration,
+        "policy_id": ep.policy_id,
+        "is_exploratory": ep.is_exploratory,
+        "is_switched": ep.is_switched,
+        "terminated": ep.terminated,
+        "truncated": ep.truncated,
+    }
+
+
+def _unpack_episode_np(d: dict) -> EpisodeRecord:
+    return EpisodeRecord(
+        obs=torch.from_numpy(d["obs"].copy()),
+        act=torch.from_numpy(d["act"].copy()),
+        rew=torch.from_numpy(d["rew"].copy()),
+        cont=torch.from_numpy(d["cont"].copy()),
+        is_first=torch.from_numpy(d["is_first"].copy()),
+        is_valid_act=torch.from_numpy(d["is_valid_act"].copy()),
+        ep_return=float(d["ep_return"]),
+        ep_len=int(d["ep_len"]),
+        seed=int(d["seed"]),
+        iteration=int(d["iteration"]),
+        policy_id=int(d["policy_id"]),
+        graph_state=None,
+        is_exploratory=bool(d["is_exploratory"]),
+        is_switched=bool(d["is_switched"]),
+        terminated=bool(d["terminated"]),
+        truncated=bool(d["truncated"]),
+    )
+
+
+def _run_worker_chunk(payload: tuple[dict, list[tuple]]) -> list[tuple]:
+    """Load `wm_state_dict` (NumPy) once per chunk, execute unseeded rollouts, return plain NumPy payloads (zero FDs)."""
     assert _W_ENV is not None and _W_WM is not None
-    wm_sd, tasks = payload
-    _W_WM.load_state_dict(wm_sd)
+    wm_sd_np, tasks = payload
+    _W_WM.load_state_dict(_numpy_to_tensors(wm_sd_np))
     _W_WM.eval()
-    results: list[RolloutResult] = []
-    for t in tasks:
-        g = StrategyGraph.from_state_dict(t.graph_state, device="cpu")
+    results: list[tuple] = []
+    for task_idx, g_sd_np, policy_id, iteration, action_noise_std, tau_r in tasks:
+        g = StrategyGraph.from_state_dict(_numpy_to_tensors(g_sd_np), device="cpu")
         ep, eff, act_s, occ = _execute_single_unseeded(
             _W_ENV,
             _W_WM,
             g,
-            policy_id=t.policy_id,
-            iteration=t.iteration,
-            action_noise_std=t.action_noise_std,
-            tau_r=t.tau_r,
+            policy_id=policy_id,
+            iteration=iteration,
+            action_noise_std=action_noise_std,
+            tau_r=tau_r,
             device="cpu",
             noise_rng=_W_RNG,
         )
-        results.append(RolloutResult(task_idx=t.task_idx, episode=ep, eff_nodes=eff, active_slots=act_s, occ=occ))
+        results.append((task_idx, _pack_episode_np(ep), eff, act_s, occ.detach().cpu().numpy()))
     return results
 
 
 class ParallelRolloutPool:
-    """Chunked multiprocessing `spawn` pool (with `--num-workers 1` in-process fallback)."""
+    """Chunked multiprocessing `spawn` pool (with `--num-workers 1` in-process fallback).
+
+    All IPC payloads use plain NumPy arrays so zero PyTorch `/dev/shm` file descriptors are ever allocated.
+    """
 
     def __init__(
         self,
@@ -265,14 +333,26 @@ class ParallelRolloutPool:
             out.sort(key=lambda r: r.task_idx)
             return out
 
-        wm_sd_cpu = {k: v.detach().cpu() for k, v in wm.state_dict().items()}
+        wm_sd_np = _tensors_to_numpy(wm.state_dict())
         n_chunks = min(self.num_workers, len(tasks))
-        buckets: list[list[RolloutTask]] = [[] for _ in range(n_chunks)]
+        buckets: list[list[tuple]] = [[] for _ in range(n_chunks)]
         for i, t in enumerate(tasks):
-            buckets[i % n_chunks].append(t)
-        payloads = [(wm_sd_cpu, b) for b in buckets if b]
+            buckets[i % n_chunks].append(
+                (t.task_idx, _tensors_to_numpy(t.graph_state), t.policy_id, t.iteration, t.action_noise_std, t.tau_r)
+            )
+        payloads = [(wm_sd_np, b) for b in buckets if b]
         chunk_results = self._pool.map(_run_worker_chunk, payloads)
-        flat = [r for chunk in chunk_results for r in chunk]
+        flat = [
+            RolloutResult(
+                task_idx=int(t_idx),
+                episode=_unpack_episode_np(ep_np),
+                eff_nodes=float(eff),
+                active_slots=float(act_s),
+                occ=torch.from_numpy(occ_np.copy()),
+            )
+            for chunk in chunk_results
+            for (t_idx, ep_np, eff, act_s, occ_np) in chunk
+        ]
         flat.sort(key=lambda r: r.task_idx)
         return flat
 

@@ -1324,41 +1324,40 @@ def run_training(args: argparse.Namespace) -> dict:
 
                 n_adam = max(0, n_opt_cands - 1)
                 if n_adam > 0:
-                    seed_list: list[StrategyGraph] = []
+                    t_short = max(1, args.n_opt // 4)
+                    t_mid = max(1, (3 * args.n_opt) // 4)
+                    t_long = max(1, (3 * args.n_opt) // 2)
+                    depths = [t_short, t_mid, t_long]
+                    bucket_seeds: dict[int, list[StrategyGraph]] = {}
                     for ai in range(n_adam):
                         if archive.entries and (ai < int(0.8 * n_adam) or ai == 0):
                             par = archive.entries[ai % len(archive.entries)].graph.to(device)
                             if ai >= len(archive.entries):
                                 par = mutate_graph_subset(par, sigma=0.15)
-                            seed_list.append(par)
                         else:
-                            seed_list.append(_new_random_graph(m_max))
-                    seed_batch = StrategyGraph.cat(seed_list)
-                    t_short = max(1, args.n_opt // 4)
-                    t_mid = max(1, (3 * args.n_opt) // 4)
-                    t_long = max(1, (3 * args.n_opt) // 2)
-                    depths = [t_short, t_mid, t_long]
-                    step_budgets = [depths[ai % 3] for ai in range(n_adam)]
-                    beta_vec = torch.empty(n_adam, device=device, dtype=torch.float32).uniform_(-0.5, 0.5)
+                            par = _new_random_graph(m_max)
+                        d_steps = depths[ai % 3]
+                        bucket_seeds.setdefault(d_steps, []).append(par)
 
-                    e_ad, h_ad, z_ad, p_ad, s_ad = _sample_starts(seed_batch, m_override=pool_m_start)
-                    opt_out, _ = optimize_graphs_adam(
-                        wm, critic, seed_batch, e_ad, h_ad, z_ad, p_ad, s_ad,
-                        target_critic=target_critic,
-                        n_steps=max(step_budgets), lr=args.live_lr,
-                        gamma=cfg.gamma, lam=args.td_lambda,
-                        horizon=args.imag_horizon, s_particles=args.s_particles,
-                        beta_unc=beta_vec, lambda_load=args.lambda_load,
-                        lambda_cons=args.lambda_cons, beta_cons=args.beta_cons,
-                        cons_adv_thresh=args.cons_adv_thresh,
-                        actor_grad=args.actor_grad, eta_ent=args.eta_ent,
-                        step_budgets=step_budgets,
-                        cons_sampler=_sample_cons if args.lambda_cons > 0.0 else None,
-                    )
-                    for i in range(n_adam):
-                        cand_graphs.append(opt_out.slice_single(i).to("cpu"))
-                        cand_sources.append("adam")
-                        cand_briefs.append(float(beta_vec[i].item()))
+                    # Run each depth bucket for its exact step count (pure J_imag; L_cons stays on live_actor)
+                    for d_steps, b_list in bucket_seeds.items():
+                        b_batch = StrategyGraph.cat(b_list)
+                        b_beta = torch.empty(len(b_list), device=device, dtype=torch.float32).uniform_(-0.5, 0.5)
+                        e_ad, h_ad, z_ad, p_ad, s_ad = _sample_starts(b_batch, m_override=pool_m_start)
+                        opt_out, _ = optimize_graphs_adam(
+                            wm, critic, b_batch, e_ad, h_ad, z_ad, p_ad, s_ad,
+                            target_critic=target_critic,
+                            n_steps=d_steps, lr=args.live_lr,
+                            gamma=cfg.gamma, lam=args.td_lambda,
+                            horizon=args.imag_horizon, s_particles=args.s_particles,
+                            beta_unc=b_beta, lambda_load=args.lambda_load,
+                            lambda_cons=0.0,
+                            actor_grad=args.actor_grad, eta_ent=args.eta_ent,
+                        )
+                        for i in range(len(b_list)):
+                            cand_graphs.append(opt_out.slice_single(i).to("cpu"))
+                            cand_sources.append("adam")
+                            cand_briefs.append(float(b_beta[i].item()))
 
                 # Optional AWR update in architect_polish mode
                 if is_arch_polish and architect is not None and opt_arch is not None and awr_queue:
