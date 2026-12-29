@@ -378,6 +378,7 @@ def test_v2_architect_only_zero_adam_elite_safety_and_checkpoint_parity(tmp_path
         assert s2["history"][1][key] == ref["history"][1][key], f"architect_only resume mismatch on {key}"
 
     # Force a losing screen round from ckpt1 and assert elites[0] tensors remain bit-identical
+    ck1["elites"][0]["returns"] = [1e6] * 8
     ck1["elites"][0]["mean_return"] = 1e6
     ckpt_safe = str(tmp_path / "arch_only_safe.pt")
     torch.save(ck1, ckpt_safe)
@@ -386,4 +387,164 @@ def test_v2_architect_only_zero_adam_elite_safety_and_checkpoint_parity(tmp_path
     ck_after = torch.load(ckpt_safe, map_location="cpu", weights_only=False)
     for k, v0 in e0_before.items():
         assert torch.equal(ck_after["elites"][0]["graph"][k], v0), f"elites[0].{k} was mutated!"
+
+
+def test_v2_ucb_lcb_no_lockout():
+    from train_graph import (
+        EliteEntry,
+        policy_ucb_lcb,
+        ucb_lcb_select_challenger,
+        ucb_lcb_update_elites_and_prune,
+    )
+
+    sigma_buf = 100.0
+    g_inc = StrategyGraph.random_init(1, 6, d_z=16, d_a=2, n_active=3)
+    g_steady = StrategyGraph.random_init(1, 6, d_z=16, d_a=2, n_active=3)
+
+    # Lucky incumbent with two +200 draws; steady challenger with -50 draws
+    inc = EliteEntry(policy_id=1, graph=g_inc, mean_return=200.0, source="adam", iteration=1, returns=[200.0, 200.0])
+    steady = EliteEntry(policy_id=2, graph=g_steady, mean_return=-50.0, source="adam", iteration=1, returns=[-50.0] * 4)
+
+    elites = [inc]
+    contenders = [steady]
+    _, _, lcb_start, _ = policy_ucb_lcb(inc.returns, sigma_buf)
+
+    # Simulate fresh low-return (-160) refreshes on the lucky incumbent
+    replaced = False
+    for _ in range(10):
+        inc.returns = (inc.returns + [-160.0])[-16:]
+        inc.mean_return = float(sum(inc.returns) / len(inc.returns))
+        # Ensure challenger stays in pool while incumbent regresses (re-add if pruned early on lucky spike)
+        if steady not in contenders and steady not in elites:
+            contenders.append(steady)
+        elites, contenders, promoted, _ = ucb_lcb_update_elites_and_prune(
+            elites, contenders, sigma_buf, n_min=4, max_elites=6, max_contenders=6, n0=2.0, z=1.0
+        )
+        if promoted is steady:
+            replaced = True
+            break
+
+    _, _, lcb_end, _ = policy_ucb_lcb(inc.returns, sigma_buf)
+    assert lcb_end < lcb_start, "Incumbent LCB did not drop after fresh low-return refreshes"
+    assert replaced and elites[0] is steady, "Steady -50 challenger failed to replace regressed lucky incumbent"
+    assert inc in elites[1:], "Displaced incumbent should remain in elites[1:] with history intact"
+    assert ucb_lcb_select_challenger(elites[0], contenders, sigma_buf) is None or len(contenders) <= 6
+
+
+def test_v2_ucb_lcb_no_one_ep_churn():
+    from train_graph import (
+        EliteEntry,
+        policy_ucb_lcb,
+        ucb_lcb_select_challenger,
+        ucb_lcb_update_elites_and_prune,
+    )
+
+    sigma_buf = 100.0
+    g_inc = StrategyGraph.random_init(1, 6, d_z=16, d_a=2, n_active=3)
+    g_brittle = StrategyGraph.random_init(1, 6, d_z=16, d_a=2, n_active=3)
+
+    # Steady -100 incumbent (n=8) vs single lucky +200 contender (n=1)
+    inc = EliteEntry(policy_id=1, graph=g_inc, mean_return=-100.0, source="adam", iteration=1, returns=[-100.0] * 8)
+    brittle = EliteEntry(policy_id=2, graph=g_brittle, mean_return=200.0, source="arch_elite", iteration=2, returns=[200.0])
+
+    # Exact n=1 Empirical-Bayes property: sigma_hat == sigma_buf
+    mu1, sig1, lcb1, ucb1 = policy_ucb_lcb(brittle.returns, sigma_buf, n0=2.0, z=1.0)
+    assert abs(sig1 - sigma_buf) < 1e-9 and abs(mu1 - 200.0) < 1e-9
+    assert ucb1 > lcb1
+
+    # Step 1: At n=1, lucky +200 earns confirmation via UCB but CANNOT take elites[0] (n < 4)
+    chosen = ucb_lcb_select_challenger(inc, [brittle], sigma_buf, n0=2.0, z=1.0)
+    assert chosen is brittle, "High-UCB lucky contender should be selected for confirmation episodes"
+
+    elites, contenders, promoted, _ = ucb_lcb_update_elites_and_prune(
+        [inc], [brittle], sigma_buf, n_min=4, max_elites=6, max_contenders=6, n0=2.0, z=1.0
+    )
+    assert promoted is None and elites[0] is inc, "1-ep lucky contender must not displace mature incumbent"
+    assert brittle in contenders, "High-UCB contender must remain in contender pool"
+
+    # Step 2: After confirmation reveals brittle tail [+200, -150, -180, -200], LCB loses cleanly to steady -100
+    brittle.returns = [200.0, -150.0, -180.0, -200.0]
+    brittle.mean_return = -82.5
+    _, _, lcb_inc, _ = policy_ucb_lcb(inc.returns, sigma_buf, n0=2.0, z=1.0)
+    _, _, lcb_brittle, _ = policy_ucb_lcb(brittle.returns, sigma_buf, n0=2.0, z=1.0)
+    assert lcb_brittle < lcb_inc, f"Brittle LCB ({lcb_brittle:.1f}) should lose to steady incumbent LCB ({lcb_inc:.1f})"
+
+    elites, contenders, promoted, _ = ucb_lcb_update_elites_and_prune(
+        elites, contenders, sigma_buf, n_min=4, max_elites=6, max_contenders=6, n0=2.0, z=1.0
+    )
+    assert promoted is None and elites[0] is inc, "Brittle contender must not displace steady incumbent"
+
+
+def test_v2_seed_free_training_and_ucb_lcb_checkpoint_parity(tmp_path, monkeypatch):
+    import gymnasium as gym
+    import train_graph
+
+    seeded_training_resets: list[tuple] = []
+    orig_make = train_graph.make_stoch_env
+
+    class _NoSeedGuardWrapper(gym.Wrapper):
+        def reset(self, *args, **kwargs):
+            if args or ("seed" in kwargs and kwargs["seed"] is not None):
+                seeded_training_resets.append((args, dict(kwargs)))
+            return self.env.reset(*args, **kwargs)
+
+    def _wrapped_make(*args, **kwargs):
+        return _NoSeedGuardWrapper(orig_make(*args, **kwargs))
+
+    monkeypatch.setattr(train_graph, "make_stoch_env", _wrapped_make)
+
+    parser = build_parser()
+    base = [
+        "--env", "LunarLanderContinuous-v3",
+        "--mode", "adam_only",
+        "--max-episode-steps", "30",
+        "--m-max", "6",
+        "--d-m", "8",
+        "--d-h", "32",
+        "--n-w", "8",
+        "--k-w", "8",
+        "--d-c", "32",
+        "--n-ens", "3",
+        "--n-quant", "8",
+        "--cold-start-episodes", "4",
+        "--wm-warmup-steps", "2",
+        "--critic-warmup-steps", "2",
+        "--wm-steps", "2",
+        "--wm-batch-size", "4",
+        "--wm-seq-len", "16",
+        "--critic-steps", "2",
+        "--critic-batch-size", "8",
+        "--pool-size", "4",
+        "--n-opt", "2",
+        "--m-start", "4",
+        "--s-particles", "2",
+        "--screen-eps", "2",
+        "--confirm-eps", "2",
+        "--explore-eps", "1",
+        "--eval-every", "0",  # disable external fixed-seed eval so ONLY training resets occur
+        "--seed", "23",
+        "--device", "cpu",
+    ]
+    ckpt_ref = str(tmp_path / "ref.pt")
+    ref = run_training(parser.parse_args(base + ["--iterations", "3", "--save-ckpt", ckpt_ref]))
+    assert not seeded_training_resets, f"Training loop called env.reset with seed: {seeded_training_resets}"
+    assert len(ref["history"]) == 3
+    assert ref["history"][-1]["inc_n"] >= 2
+    assert "inc_lcb" in ref["history"][-1] and "contender_pool_size" in ref["history"][-1]
+
+    ckpt_res = str(tmp_path / "res.pt")
+    s1 = run_training(parser.parse_args(base + ["--iterations", "1", "--ckpt-every", "1", "--save-ckpt", ckpt_res]))
+    assert len(s1["history"]) == 1
+    s2 = run_training(parser.parse_args(base + ["--iterations", "3", "--resume-ckpt", ckpt_res, "--save-ckpt", ckpt_res]))
+    assert not seeded_training_resets, f"Resumed training loop called env.reset with seed: {seeded_training_resets}"
+
+    for it_idx in (1, 2):
+        for key in ("env_steps", "screen_best", "elite_return", "inc_lcb", "inc_n", "contender_pool_size", "confirm_eps_used", "winner_source"):
+            assert s2["history"][it_idx][key] == ref["history"][it_idx][key], f"Mismatch on iter {it_idx+1} {key}"
+
+    ck_a = torch.load(ckpt_ref, map_location="cpu", weights_only=False)
+    ck_b = torch.load(ckpt_res, map_location="cpu", weights_only=False)
+    assert [e["returns"] for e in ck_a["elites"]] == [e["returns"] for e in ck_b["elites"]]
+    assert [c["returns"] for c in ck_a["contenders"]] == [c["returns"] for c in ck_b["contenders"]]
+
 

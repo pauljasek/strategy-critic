@@ -478,7 +478,7 @@ class StratifiedEpisodeBuffer:
 def rollout_random_episode(
     env: gym.Env,
     *,
-    seed: int = 0,
+    seed: int | None = None,
     iteration: int = 0,
     smooth_corr: float = 0.5,
     mode: str = "mixed",
@@ -489,17 +489,24 @@ def rollout_random_episode(
       - "ar1": correlated random walk controlled by `smooth_corr`
       - "linear": random closed-loop tanh-linear policy (diverse persistent behaviors)
       - "piecewise": piecewise-constant action segments switching every 4..24 steps
-      - "mixed": deterministically rotates across ("linear", "piecewise", "ar1") by `seed`
+      - "mixed": rotates across ("linear", "piecewise", "ar1")
     """
-    obs, _ = env.reset(seed=int(seed))
-    rng = np.random.default_rng(int(seed) + 7919)
+    if seed is None:
+        obs, _ = env.reset()
+        action_seed = random.getrandbits(63)
+        rec_seed = -1
+    else:
+        obs, _ = env.reset(seed=int(seed))
+        action_seed = int(seed) + 7919
+        rec_seed = int(seed)
+    rng = np.random.default_rng(action_seed)
     d_obs = int(np.prod(env.observation_space.shape))
     d_act = int(np.prod(env.action_space.shape))
     prev_a = np.zeros(d_act, dtype=np.float32)
 
     chosen_mode = mode
     if mode == "mixed":
-        chosen_mode = ("linear", "piecewise", "ar1")[int(abs(seed)) % 3]
+        chosen_mode = ("linear", "piecewise", "ar1")[int(abs(action_seed)) % 3]
 
     W = rng.normal(0.0, 0.8, size=(d_act, d_obs)).astype(np.float32)
     b = rng.normal(0.0, 0.5, size=(d_act,)).astype(np.float32)
@@ -540,7 +547,7 @@ def rollout_random_episode(
         act_list,
         rew_list,
         cont_list,
-        seed=seed,
+        seed=rec_seed,
         iteration=iteration,
         is_exploratory=True,
         terminated=terminated,

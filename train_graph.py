@@ -58,7 +58,13 @@ class EliteEntry:
     mean_return: float
     source: str
     iteration: int
+    returns: list[float] = field(default_factory=list)
     episodes: list[EpisodeRecord] = field(default_factory=list)
+
+    def record_episode(self, ep: EpisodeRecord, *, window: int = 16, max_episodes: int = 6) -> None:
+        self.returns = (self.returns + [float(ep.ep_return)])[-window:]
+        self.mean_return = float(np.mean(self.returns))
+        self.episodes = (self.episodes + [ep])[-max_episodes:]
 
 
 @dataclass
@@ -69,24 +75,176 @@ class AWRPair:
     advantage: float
 
 
+def buffer_return_std(buf: StratifiedEpisodeBuffer) -> float:
+    """Running episode-return standard deviation across the replay buffer (scale-invariant prior)."""
+    eps = buf.all_episodes()
+    if len(eps) < 2:
+        return 1.0
+    rets = np.asarray([ep.ep_return for ep in eps], dtype=np.float64)
+    return max(float(rets.std()), 1e-3)
+
+
+def policy_ucb_lcb(
+    returns: list[float],
+    sigma_buf: float,
+    *,
+    n0: float = 2.0,
+    z: float = 1.0,
+) -> tuple[float, float, float, float]:
+    """Empirical-Bayes shrunk `(mu, sigma_hat, lcb, ucb)` for a policy's sliding return window.
+
+    At `n = 1`, `sigma_hat == sigma_buf` identically (no zero-variance fluke or divide-by-zero).
+    As `n` grows, `sigma_hat` smoothly tracks the policy's own return spread.
+    """
+    n = len(returns)
+    sb = max(float(sigma_buf), 1e-3)
+    if n == 0:
+        return -1e9, sb, -1e9, 1e9
+    arr = np.asarray(returns, dtype=np.float64)
+    mu = float(arr.mean())
+    sse = float(((arr - mu) ** 2).sum())
+    var_hat = (float(n0) * (sb ** 2) + sse) / (float(n0) + max(n - 1, 0))
+    sigma_hat = math.sqrt(max(var_hat, 1e-12))
+    se = sigma_hat / math.sqrt(n)
+    return mu, sigma_hat, mu - float(z) * se, mu + float(z) * se
+
+
+def ucb_lcb_select_challenger(
+    incumbent: EliteEntry,
+    contenders: list[EliteEntry],
+    sigma_buf: float,
+    *,
+    n0: float = 2.0,
+    z: float = 1.0,
+) -> EliteEntry | None:
+    """Return the highest-UCB contender whose `UCB(G) > LCB(incumbent)`, or None."""
+    if not contenders:
+        return None
+    _, _, inc_lcb, _ = policy_ucb_lcb(incumbent.returns, sigma_buf, n0=n0, z=z)
+    best_c: EliteEntry | None = None
+    best_ucb = -float("inf")
+    for c in contenders:
+        _, _, _, c_ucb = policy_ucb_lcb(c.returns, sigma_buf, n0=n0, z=z)
+        if c_ucb > inc_lcb and c_ucb > best_ucb:
+            best_ucb = c_ucb
+            best_c = c
+    return best_c
+
+
+def ucb_lcb_update_elites_and_prune(
+    elites: list[EliteEntry],
+    contenders: list[EliteEntry],
+    sigma_buf: float,
+    *,
+    n_min: int = 4,
+    max_elites: int = 6,
+    max_contenders: int = 6,
+    n0: float = 2.0,
+    z: float = 1.0,
+) -> tuple[list[EliteEntry], list[EliteEntry], EliteEntry | None, EliteEntry | None]:
+    """Apply `n_min`-gated LCB promotion, elite re-ranking, and dominated-contender pruning.
+
+    Returns `(elites, contenders, promoted_contender_or_None, displaced_incumbent_or_None)`.
+    """
+    any_mature = any(len(e.returns) >= n_min for e in elites) or any(len(c.returns) >= n_min for c in contenders)
+
+    def _elite_sort_key(e: EliteEntry) -> tuple[int, float]:
+        _, _, lcb, _ = policy_ucb_lcb(e.returns, sigma_buf, n0=n0, z=z)
+        mature_flag = 1 if (len(e.returns) >= n_min) else 0
+        return (mature_flag if any_mature else 1, lcb)
+
+    # First re-rank existing elites (handles incumbent regressing after refresh)
+    elites = sorted(elites, key=_elite_sort_key, reverse=True)
+    promoted: EliteEntry | None = None
+    displaced: EliteEntry | None = None
+
+    if elites and contenders:
+        inc = elites[0]
+        inc_key = _elite_sort_key(inc)
+        eligible = [c for c in contenders if (len(c.returns) >= n_min)] if any_mature else list(contenders)
+        if eligible:
+            best_c = max(eligible, key=_elite_sort_key)
+            if _elite_sort_key(best_c) > inc_key:
+                promoted = best_c
+                displaced = inc
+                contenders = [c for c in contenders if c is not best_c]
+                elites = [best_c] + elites
+                elites = sorted(elites, key=_elite_sort_key, reverse=True)[:max_elites]
+    elif not elites and contenders:
+        best_c = max(contenders, key=_elite_sort_key)
+        promoted = best_c
+        contenders = [c for c in contenders if c is not best_c]
+        elites = [best_c]
+
+    elites = elites[:max_elites]
+
+    # Prune dominated contenders (UCB <= LCB(elites[0])) and cap at top max_contenders by UCB
+    if elites and contenders:
+        _, _, inc_lcb, _ = policy_ucb_lcb(elites[0].returns, sigma_buf, n0=n0, z=z)
+        scored = []
+        for c in contenders:
+            _, _, _, c_ucb = policy_ucb_lcb(c.returns, sigma_buf, n0=n0, z=z)
+            if c_ucb > inc_lcb:
+                scored.append((c_ucb, c))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        contenders = [c for _, c in scored[:max_contenders]]
+    else:
+        contenders = contenders[:max_contenders]
+
+    return elites, contenders, promoted, displaced
+
+
+def _seed_env_rng_once(env, seed: int) -> None:
+    """Initialize environment RNGs once at construction so training calls plain `env.reset()`."""
+    env.unwrapped._np_random = np.random.default_rng(int(seed))
+    if hasattr(env, "_rng") and isinstance(env._rng, np.random.Generator):
+        env._rng = np.random.default_rng(int(seed) + 100003)
+
+
+def _get_env_rng_state(env) -> dict:
+    st = {"np_random_bg": env.unwrapped.np_random.bit_generator.state}
+    if hasattr(env, "_rng") and isinstance(env._rng, np.random.Generator):
+        st["wrapper_rng_bg"] = env._rng.bit_generator.state
+    return st
+
+
+def _set_env_rng_state(env, st: dict | None) -> None:
+    if not st:
+        return
+    if "np_random_bg" in st:
+        if getattr(env.unwrapped, "_np_random", None) is None:
+            env.unwrapped._np_random = np.random.default_rng(0)
+        env.unwrapped._np_random.bit_generator.state = st["np_random_bg"]
+    if "wrapper_rng_bg" in st and hasattr(env, "_rng") and isinstance(env._rng, np.random.Generator):
+        env._rng.bit_generator.state = st["wrapper_rng_bg"]
+
+
 @torch.no_grad()
 def rollout_graph(
     env,
     wm: WorldModel,
     graph: StrategyGraph,
     *,
-    seed: int,
+    seed: int | None = None,
     policy_id: int = -1,
     iteration: int = 0,
     action_noise_std: float = 0.0,
     tau_r: float = 0.2,
     device: torch.device | str = "cpu",
 ) -> tuple[EpisodeRecord, float]:
-    """Roll out a direct-action StrategyGraph in `env`; returns `(EpisodeRecord, eff_nodes)`."""
+    """Roll out a direct-action StrategyGraph in `env`; returns `(EpisodeRecord, eff_nodes)`.
+
+    When `seed is None` (all training rollouts), calls plain `env.reset()` with no seed argument.
+    """
     was_train = wm.training
     wm.eval()
     g = graph.to(device)
-    obs, _ = env.reset(seed=int(seed))
+    if seed is None:
+        obs, _ = env.reset()
+        rec_seed = -1
+    else:
+        obs, _ = env.reset(seed=int(seed))
+        rec_seed = int(seed)
     obs_list = [np.asarray(obs, dtype=np.float32)]
     act_list: list[np.ndarray] = []
     rew_list: list[float] = []
@@ -126,7 +284,7 @@ def rollout_graph(
     eff_nodes = float(StrategyGraph.effective_active_nodes(p_bar).item())
     ep = build_episode_record(
         obs_list, act_list, rew_list, cont_list,
-        policy_id=policy_id, seed=seed, iteration=iteration,
+        policy_id=policy_id, seed=rec_seed, iteration=iteration,
         terminated=terminated, truncated=truncated,
     )
     return ep, eff_nodes
@@ -374,6 +532,7 @@ def run_training(args: argparse.Namespace) -> dict:
     buf = StratifiedEpisodeBuffer(max_episodes=args.buffer_episodes, seed=args.seed)
 
     elites: list[EliteEntry] = []
+    contenders: list[EliteEntry] = []
     awr_queue: list[AWRPair] = []
     policy_graphs: dict[int, StrategyGraph] = {}
     winner_counts: dict[str, int] = {
@@ -384,185 +543,193 @@ def run_training(args: argparse.Namespace) -> dict:
     history: list[dict] = []
     start_iter = 1
 
-    if getattr(args, "resume_ckpt", ""):
-        ckpt = torch.load(args.resume_ckpt, map_location=device, weights_only=False)
-        wm.load_state_dict(ckpt["wm"])
-        critic.load_state_dict(ckpt["critic"])
-        target_critic.load_state_dict(ckpt["target_critic"])
-        if architect is not None and ckpt.get("architect") is not None:
-            architect.load_state_dict(ckpt["architect"])
-        opt_wm.load_state_dict(ckpt["opt_wm"])
-        opt_critic.load_state_dict(ckpt["opt_critic"])
-        if opt_arch is not None and ckpt.get("opt_arch") is not None:
-            opt_arch.load_state_dict(ckpt["opt_arch"])
+    env_train = env_factory()
+    _seed_env_rng_once(env_train, args.seed * 10007 + 17)
 
-        bs = ckpt["buf"]
-        buf.recent = list(bs["recent"])
-        buf.archive = list(bs["archive"])
-        buf.total_added = int(bs["total_added"])
-        buf._rng.setstate(bs["rng_state"])
-
-        elites = [
-            EliteEntry(
-                policy_id=int(e["policy_id"]),
-                graph=StrategyGraph.from_state_dict(e["graph"], device="cpu"),
-                mean_return=float(e["mean_return"]),
-                source=str(e["source"]),
-                iteration=int(e["iteration"]),
-                episodes=list(e["episodes"]),
-            )
-            for e in ckpt["elites"]
-        ]
-        awr_queue = [
-            AWRPair(
-                parent_graph=StrategyGraph.from_state_dict(p["parent_graph"], device="cpu"),
-                parent_ep=p["parent_ep"],
-                winner_ep=p["winner_ep"],
-                advantage=float(p["advantage"]),
-            )
-            for p in ckpt["awr_queue"]
-        ]
-        policy_graphs = {
-            int(k): StrategyGraph.from_state_dict(v, device="cpu")
-            for k, v in ckpt["policy_graphs"].items()
+    def _entry_to_dict(e: EliteEntry) -> dict:
+        return {
+            "policy_id": e.policy_id,
+            "graph": e.graph.state_dict(),
+            "mean_return": e.mean_return,
+            "source": e.source,
+            "iteration": e.iteration,
+            "returns": list(e.returns),
+            "episodes": e.episodes,
         }
-        winner_counts = dict(ckpt["winner_counts"])
-        next_policy_id = int(ckpt["next_policy_id"])
-        total_env_steps = int(ckpt["total_env_steps"])
-        history = list(ckpt["history"])
-        start_iter = int(ckpt["iter"]) + 1
 
-        random.setstate(ckpt["py_rng_state"])
-        np.random.set_state(ckpt["np_rng_state"])
-        torch.set_rng_state(ckpt["torch_rng_state"].cpu())
-        print(
-            f"[v2 resume] ckpt={args.resume_ckpt} from_iter={start_iter - 1} steps={total_env_steps} elites={len(elites)}",
-            flush=True,
+    def _entry_from_dict(e: dict) -> EliteEntry:
+        rets = [float(x) for x in e.get("returns", [])]
+        if not rets:
+            rets = [float(e["mean_return"])]
+        return EliteEntry(
+            policy_id=int(e["policy_id"]),
+            graph=StrategyGraph.from_state_dict(e["graph"], device="cpu"),
+            mean_return=float(np.mean(rets)),
+            source=str(e["source"]),
+            iteration=int(e["iteration"]),
+            returns=rets,
+            episodes=list(e["episodes"]),
         )
-    else:
-        # Step 0: Cold-Start Random Buffer + Freeze Obs Stats + PopArt Init + Warmup
-        env_cs = env_factory()
-        try:
-            for i in range(args.cold_start_episodes):
-                ep = rollout_random_episode(env_cs, seed=args.seed * 1000 + i, iteration=0, mode="mixed")
+
+    try:
+        if getattr(args, "resume_ckpt", ""):
+            ckpt = torch.load(args.resume_ckpt, map_location=device, weights_only=False)
+            wm.load_state_dict(ckpt["wm"])
+            critic.load_state_dict(ckpt["critic"])
+            target_critic.load_state_dict(ckpt["target_critic"])
+            if architect is not None and ckpt.get("architect") is not None:
+                architect.load_state_dict(ckpt["architect"])
+            opt_wm.load_state_dict(ckpt["opt_wm"])
+            opt_critic.load_state_dict(ckpt["opt_critic"])
+            if opt_arch is not None and ckpt.get("opt_arch") is not None:
+                opt_arch.load_state_dict(ckpt["opt_arch"])
+
+            bs = ckpt["buf"]
+            buf.recent = list(bs["recent"])
+            buf.archive = list(bs["archive"])
+            buf.total_added = int(bs["total_added"])
+            buf._rng.setstate(bs["rng_state"])
+
+            elites = [_entry_from_dict(e) for e in ckpt["elites"]]
+            contenders = [_entry_from_dict(c) for c in ckpt.get("contenders", [])]
+            awr_queue = [
+                AWRPair(
+                    parent_graph=StrategyGraph.from_state_dict(p["parent_graph"], device="cpu"),
+                    parent_ep=p["parent_ep"],
+                    winner_ep=p["winner_ep"],
+                    advantage=float(p["advantage"]),
+                )
+                for p in ckpt["awr_queue"]
+            ]
+            policy_graphs = {
+                int(k): StrategyGraph.from_state_dict(v, device="cpu")
+                for k, v in ckpt["policy_graphs"].items()
+            }
+            winner_counts = dict(ckpt["winner_counts"])
+            next_policy_id = int(ckpt["next_policy_id"])
+            total_env_steps = int(ckpt["total_env_steps"])
+            history = list(ckpt["history"])
+            start_iter = int(ckpt["iter"]) + 1
+
+            random.setstate(ckpt["py_rng_state"])
+            np.random.set_state(ckpt["np_rng_state"])
+            torch.set_rng_state(ckpt["torch_rng_state"].cpu())
+            _set_env_rng_state(env_train, ckpt.get("env_rng_state"))
+            print(
+                f"[v2 resume] ckpt={args.resume_ckpt} from_iter={start_iter - 1} steps={total_env_steps} "
+                f"elites={len(elites)} contenders={len(contenders)}",
+                flush=True,
+            )
+        else:
+            # Step 0: Cold-Start Random Buffer + Freeze Obs Stats + PopArt Init + Warmup (seed-free resets)
+            for _ in range(args.cold_start_episodes):
+                ep = rollout_random_episode(env_train, seed=None, iteration=0, mode="mixed")
                 buf.add_episode(ep)
                 total_env_steps += ep.ep_len
-        finally:
-            env_cs.close()
 
-        all_obs = torch.cat([ep.obs for ep in buf.all_episodes()], dim=0)
-        wm.init_obs_stats(all_obs)
-        init_rews, init_rtgs = buf.collect_targets_for_popart(gamma=cfg.gamma)
-        s_rew_0 = wm.rew_popart.init_from_targets(init_rews)
-        s_ret_0 = critic.ret_popart.init_from_targets(init_rtgs, sync_peers=[target_critic.ret_popart])
+            all_obs = torch.cat([ep.obs for ep in buf.all_episodes()], dim=0)
+            wm.init_obs_stats(all_obs)
+            init_rews, init_rtgs = buf.collect_targets_for_popart(gamma=cfg.gamma)
+            s_rew_0 = wm.rew_popart.init_from_targets(init_rews)
+            s_ret_0 = critic.ret_popart.init_from_targets(init_rtgs, sync_peers=[target_critic.ret_popart])
 
-        wm.train()
-        for _ in range(args.wm_warmup_steps):
-            b_w = buf.sample_sequences(args.wm_batch_size, args.wm_seq_len, device=device, gamma=cfg.gamma)
-            opt_wm.zero_grad()
-            lw, _ = compute_world_model_loss(wm, b_w)
-            lw.backward()
-            torch.nn.utils.clip_grad_norm_(wm.parameters(), 10.0)
-            opt_wm.step()
+            wm.train()
+            for _ in range(args.wm_warmup_steps):
+                b_w = buf.sample_sequences(args.wm_batch_size, args.wm_seq_len, device=device, gamma=cfg.gamma)
+                opt_wm.zero_grad()
+                lw, _ = compute_world_model_loss(wm, b_w)
+                lw.backward()
+                torch.nn.utils.clip_grad_norm_(wm.parameters(), 10.0)
+                opt_wm.step()
 
-        g_fb = StrategyGraph.random_init(1, m_max, wm.d_z, cfg.d_act, n_active=4, device=device)
-        wm.eval()
-        critic.train()
-        for _ in range(args.critic_warmup_steps):
-            zt, at, rt, ct, zn, an = sample_critic_batch(
-                buf, wm, policy_graphs, g_fb, batch_size=args.critic_batch_size, device=device
+            g_fb = StrategyGraph.random_init(1, m_max, wm.d_z, cfg.d_act, n_active=4, device=device)
+            wm.eval()
+            critic.train()
+            for _ in range(args.critic_warmup_steps):
+                zt, at, rt, ct, zn, an = sample_critic_batch(
+                    buf, wm, policy_graphs, g_fb, batch_size=args.critic_batch_size, device=device
+                )
+                lc, y_real, _ = compute_critic_loss(critic, target_critic, zt, at, rt, ct, zn, an, gamma=cfg.gamma)
+                opt_critic.zero_grad()
+                lc.backward()
+                torch.nn.utils.clip_grad_norm_([p for p in critic.parameters() if p.requires_grad], 10.0)
+                opt_critic.step()
+                soft_update_target(critic, target_critic, tau=0.98)
+                critic.ret_popart.update(y_real, critic.all_popart_layers(target_critic), sync_peers=[target_critic.ret_popart])
+            target_critic.load_state_dict(critic.state_dict())
+
+            print(
+                f"[v2 init] env={cfg.env_name} mode={args.mode} d_e={wm.d_e} d_m={wm.d_m} d_z={wm.d_z} "
+                f"M={m_max} s_rew={s_rew_0:.2f} s_ret={s_ret_0:.2f} cold_eps={len(buf)} steps={total_env_steps}",
+                flush=True,
             )
-            lc, y_real, _ = compute_critic_loss(critic, target_critic, zt, at, rt, ct, zn, an, gamma=cfg.gamma)
-            opt_critic.zero_grad()
-            lc.backward()
-            torch.nn.utils.clip_grad_norm_([p for p in critic.parameters() if p.requires_grad], 10.0)
-            opt_critic.step()
-            soft_update_target(critic, target_critic, tau=0.98)
-            critic.ret_popart.update(y_real, critic.all_popart_layers(target_critic), sync_peers=[target_critic.ret_popart])
-        target_critic.load_state_dict(critic.state_dict())
 
-        print(
-            f"[v2 init] env={cfg.env_name} mode={args.mode} d_e={wm.d_e} d_m={wm.d_m} d_z={wm.d_z} "
-            f"M={m_max} s_rew={s_rew_0:.2f} s_ret={s_ret_0:.2f} cold_eps={len(buf)} steps={total_env_steps}",
-            flush=True,
-        )
+        def _build_summary() -> dict:
+            return {
+                "config": vars(args),
+                "total_elapsed_s": round(time.time() - t_start, 2),
+                "total_env_steps": total_env_steps,
+                "best_elite_return": round(elites[0].mean_return, 2) if elites else None,
+                "winner_counts": dict(winner_counts),
+                "final_row": history[-1] if history else None,
+                "history": history,
+            }
 
-    def _build_summary() -> dict:
-        return {
-            "config": vars(args),
-            "total_elapsed_s": round(time.time() - t_start, 2),
-            "total_env_steps": total_env_steps,
-            "best_elite_return": round(elites[0].mean_return, 2) if elites else None,
-            "winner_counts": dict(winner_counts),
-            "final_row": history[-1] if history else None,
-            "history": history,
-        }
+        def _save_ckpt(cur_iter: int, path: str) -> None:
+            parent = os.path.dirname(os.path.abspath(path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            payload = {
+                "version": "v2",
+                "iter": int(cur_iter),
+                "args": vars(args),
+                "wm": wm.state_dict(),
+                "critic": critic.state_dict(),
+                "target_critic": target_critic.state_dict(),
+                "architect": architect.state_dict() if architect is not None else None,
+                "opt_wm": opt_wm.state_dict(),
+                "opt_critic": opt_critic.state_dict(),
+                "opt_arch": opt_arch.state_dict() if opt_arch is not None else None,
+                "buf": {
+                    "recent": buf.recent,
+                    "archive": buf.archive,
+                    "total_added": buf.total_added,
+                    "rng_state": buf._rng.getstate(),
+                },
+                "elites": [_entry_to_dict(e) for e in elites],
+                "contenders": [_entry_to_dict(c) for c in contenders],
+                "awr_queue": [
+                    {
+                        "parent_graph": p.parent_graph.state_dict(),
+                        "parent_ep": p.parent_ep,
+                        "winner_ep": p.winner_ep,
+                        "advantage": p.advantage,
+                    }
+                    for p in awr_queue
+                ],
+                "policy_graphs": {k: v.state_dict() for k, v in policy_graphs.items()},
+                "winner_counts": dict(winner_counts),
+                "next_policy_id": next_policy_id,
+                "total_env_steps": total_env_steps,
+                "history": list(history),
+                "py_rng_state": random.getstate(),
+                "np_rng_state": np.random.get_state(),
+                "torch_rng_state": torch.get_rng_state(),
+                "env_rng_state": _get_env_rng_state(env_train),
+            }
+            tmp = path + ".tmp"
+            torch.save(payload, tmp)
+            os.replace(tmp, path)
 
-    def _save_ckpt(cur_iter: int, path: str) -> None:
-        parent = os.path.dirname(os.path.abspath(path))
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        payload = {
-            "version": "v2",
-            "iter": int(cur_iter),
-            "args": vars(args),
-            "wm": wm.state_dict(),
-            "critic": critic.state_dict(),
-            "target_critic": target_critic.state_dict(),
-            "architect": architect.state_dict() if architect is not None else None,
-            "opt_wm": opt_wm.state_dict(),
-            "opt_critic": opt_critic.state_dict(),
-            "opt_arch": opt_arch.state_dict() if opt_arch is not None else None,
-            "buf": {
-                "recent": buf.recent,
-                "archive": buf.archive,
-                "total_added": buf.total_added,
-                "rng_state": buf._rng.getstate(),
-            },
-            "elites": [
-                {
-                    "policy_id": e.policy_id,
-                    "graph": e.graph.state_dict(),
-                    "mean_return": e.mean_return,
-                    "source": e.source,
-                    "iteration": e.iteration,
-                    "episodes": e.episodes,
-                }
-                for e in elites
-            ],
-            "awr_queue": [
-                {
-                    "parent_graph": p.parent_graph.state_dict(),
-                    "parent_ep": p.parent_ep,
-                    "winner_ep": p.winner_ep,
-                    "advantage": p.advantage,
-                }
-                for p in awr_queue
-            ],
-            "policy_graphs": {k: v.state_dict() for k, v in policy_graphs.items()},
-            "winner_counts": dict(winner_counts),
-            "next_policy_id": next_policy_id,
-            "total_env_steps": total_env_steps,
-            "history": list(history),
-            "py_rng_state": random.getstate(),
-            "np_rng_state": np.random.get_state(),
-            "torch_rng_state": torch.get_rng_state(),
-        }
-        tmp = path + ".tmp"
-        torch.save(payload, tmp)
-        os.replace(tmp, path)
+        def _save_summary(path: str) -> None:
+            parent = os.path.dirname(os.path.abspath(path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(_build_summary(), f, indent=2)
+            os.replace(tmp, path)
 
-    def _save_summary(path: str) -> None:
-        parent = os.path.dirname(os.path.abspath(path))
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        tmp = path + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(_build_summary(), f, indent=2)
-        os.replace(tmp, path)
-
-    env_train = env_factory()
-    try:
         for it in range(start_iter, args.iterations + 1):
             it_t0 = time.time()
 
@@ -880,132 +1047,141 @@ def run_training(args: argparse.Namespace) -> dict:
                             cand_sources.append("arch_polish")
                             cand_parents.append(arch_pars[n_raw + i])
 
-            # 5. Lean 8 eps/iter Single-Stream Rollout Budget
-            sel_idx = select_diverse_top_k(wm, buf, cand_graphs, cand_scores, k=args.screen_eps, device=device)
-            screen_seed = 10000 + args.seed * 100000 + it * 100
+            # 5. Seed-Free UCB/LCB Racing (8 unseeded eps/iter: 1 refresh + 3 screen + 2 confirm + 2 explore)
+            # Every training rollout uses plain env.reset() with no seed argument.
+            eval_w = args.eval_window
+            n_min = args.n_min_crown
+            r_n0 = args.race_n0
+            r_z = args.race_z
+
+            # 5a. Unconditional Incumbent Refresh (1 unseeded ep)
+            inc_eff = None
+            if elites:
+                inc0 = elites[0]
+                ep_inc, inc_eff = rollout_graph(
+                    env_train, wm, inc0.graph, seed=None, policy_id=inc0.policy_id, iteration=it, device=device
+                )
+                buf.add_episode(ep_inc)
+                total_env_steps += ep_inc.ep_len
+                inc0.record_episode(ep_inc, window=eval_w)
+
+            # 5b. Screen New Drafts (3 unseeded eps; 4 on iter 1 when elites is empty)
+            k_screen = args.screen_eps if elites else (args.screen_eps + 1)
+            k_screen = min(k_screen, len(cand_graphs))
+            sel_idx = select_diverse_top_k(wm, buf, cand_graphs, cand_scores, k=k_screen, device=device)
             screen_results: list[tuple[int, EpisodeRecord, float, int]] = []
             for ci in sel_idx:
                 pid = next_policy_id
                 next_policy_id += 1
                 policy_graphs[pid] = cand_graphs[ci]
                 ep, eff = rollout_graph(
-                    env_train, wm, cand_graphs[ci], seed=screen_seed, policy_id=pid, iteration=it, device=device
+                    env_train, wm, cand_graphs[ci], seed=None, policy_id=pid, iteration=it, device=device
                 )
                 buf.add_episode(ep)
                 total_env_steps += ep.ep_len
                 screen_results.append((ci, ep, eff, pid))
+                contenders.append(
+                    EliteEntry(
+                        policy_id=pid,
+                        graph=cand_graphs[ci].clone(),
+                        mean_return=float(ep.ep_return),
+                        source=cand_sources[ci],
+                        iteration=it,
+                        returns=[float(ep.ep_return)],
+                        episodes=[ep],
+                    )
+                )
 
             best_ci, best_ep, best_eff, best_pid = max(screen_results, key=lambda x: x[1].ep_return)
             iter_winner_src = "incumbent"
             iter_best_ret = best_ep.ep_return
 
-            # 2 confirm eps (paired CRN against elites[0] when threatening elite, else extra exploration)
-            confirm_seed = screen_seed + 1
+            # Cold-start provisional crown on iter 1 so adaptive confirmation can race against elites[0]
+            sigma_buf = buffer_return_std(buf)
             if not elites:
-                elites.append(
-                    EliteEntry(
-                        policy_id=best_pid,
-                        graph=cand_graphs[best_ci].clone(),
-                        mean_return=best_ep.ep_return,
-                        source=cand_sources[best_ci],
-                        iteration=it,
-                        episodes=[best_ep],
-                    )
+                elites, contenders, init_prom, _ = ucb_lcb_update_elites_and_prune(
+                    elites, contenders, sigma_buf,
+                    n_min=n_min, max_elites=args.max_elites, max_contenders=args.max_contenders,
+                    n0=r_n0, z=r_z,
                 )
-                iter_winner_src = cand_sources[best_ci]
-                # Use the 2 remaining confirm slots as exploration on iter 1
-                for k_e in range(2):
-                    g_e = cand_graphs[sel_idx[k_e % len(sel_idx)]]
+                if init_prom is not None:
+                    iter_winner_src = init_prom.source
+
+            # 5c. Adaptive UCB Confirmation (2 unseeded eps on highest-UCB challenger clearing inc LCB)
+            confirm_eps_used = 0
+            challenger = ucb_lcb_select_challenger(elites[0], contenders, sigma_buf, n0=r_n0, z=r_z)
+            if challenger is not None and args.confirm_eps > 0:
+                for _ in range(args.confirm_eps):
+                    ep_c, _ = rollout_graph(
+                        env_train, wm, challenger.graph, seed=None,
+                        policy_id=challenger.policy_id, iteration=it, device=device,
+                    )
+                    buf.add_episode(ep_c)
+                    total_env_steps += ep_c.ep_len
+                    challenger.record_episode(ep_c, window=eval_w)
+                    confirm_eps_used += 1
+            else:
+                for k_e in range(args.confirm_eps):
+                    g_e = elites[k_e % len(elites)].graph
                     ep_x, _ = rollout_graph(
-                        env_train, wm, g_e, seed=confirm_seed + 10 + k_e,
+                        env_train, wm, g_e, seed=None,
                         iteration=it, action_noise_std=args.explore_noise, device=device,
                     )
                     buf.add_episode(ep_x)
                     total_env_steps += ep_x.ep_len
-            else:
-                inc = elites[0]
-                threatens = best_ep.ep_return >= (inc.mean_return - args.confirm_margin)
-                if threatens:
-                    ep_cand_c, eff_c = rollout_graph(
-                        env_train, wm, cand_graphs[best_ci], seed=confirm_seed,
-                        policy_id=best_pid, iteration=it, device=device,
-                    )
-                    ep_inc_c, _ = rollout_graph(
-                        env_train, wm, inc.graph, seed=confirm_seed,
-                        policy_id=inc.policy_id, iteration=it, device=device,
-                    )
-                    buf.add_episode(ep_cand_c)
-                    buf.add_episode(ep_inc_c)
-                    total_env_steps += ep_cand_c.ep_len + ep_inc_c.ep_len
 
-                    # Update incumbent EMA on fresh confirm seed
-                    inc.mean_return = 0.65 * inc.mean_return + 0.35 * ep_inc_c.ep_return
-                    inc.episodes = (inc.episodes + [ep_inc_c])[-6:]
-
-                    if ep_cand_c.ep_return > ep_inc_c.ep_return:
-                        cand_mean = 0.5 * (best_ep.ep_return + ep_cand_c.ep_return)
-                        elites.append(
-                            EliteEntry(
-                                policy_id=best_pid,
-                                graph=cand_graphs[best_ci].clone(),
-                                mean_return=cand_mean,
-                                source=cand_sources[best_ci],
-                                iteration=it,
-                                episodes=[best_ep, ep_cand_c],
-                            )
-                        )
-                        elites.sort(key=lambda e: e.mean_return, reverse=True)
-                        elites = elites[: args.max_elites]
-                        iter_winner_src = cand_sources[best_ci]
-                        iter_best_ret = cand_mean
-                        # Record verified matched-seed AWR pair!
+            # 5d. LCB Promotion (n >= n_min once any policy is mature) & Dominated Contender Pruning
+            sigma_buf = buffer_return_std(buf)
+            elites, contenders, promoted, displaced = ucb_lcb_update_elites_and_prune(
+                elites, contenders, sigma_buf,
+                n_min=n_min, max_elites=args.max_elites, max_contenders=args.max_contenders,
+                n0=r_n0, z=r_z,
+            )
+            if promoted is not None:
+                iter_winner_src = promoted.source
+                iter_best_ret = promoted.mean_return
+                if displaced is not None and displaced.episodes and promoted.episodes:
+                    adv = float(promoted.mean_return - displaced.mean_return)
+                    if adv > 0.0:
                         awr_queue.append(
                             AWRPair(
-                                parent_graph=inc.graph.clone(),
-                                parent_ep=ep_inc_c,
-                                winner_ep=ep_cand_c,
-                                advantage=ep_cand_c.ep_return - ep_inc_c.ep_return,
+                                parent_graph=displaced.graph.clone(),
+                                parent_ep=displaced.episodes[-1],
+                                winner_ep=promoted.episodes[-1],
+                                advantage=adv,
                             )
                         )
                         if len(awr_queue) > 64:
                             awr_queue.pop(0)
-                    else:
-                        elites.sort(key=lambda e: e.mean_return, reverse=True)
-                        iter_winner_src = "incumbent"
-                else:
-                    for k_e in range(2):
-                        g_e = elites[k_e % len(elites)].graph
-                        ep_x, _ = rollout_graph(
-                            env_train, wm, g_e, seed=confirm_seed + 10 + k_e,
-                            iteration=it, action_noise_std=args.explore_noise, device=device,
-                        )
-                        buf.add_episode(ep_x)
-                        total_env_steps += ep_x.ep_len
 
             winner_counts[iter_winner_src] = winner_counts.get(iter_winner_src, 0) + 1
 
-            # 2 noisy exploration eps (clipped std = 0.15) around elites/random graphs
+            # 5e. Noisy Exploration (2 unseeded eps around incumbent/random graphs)
             for k_ex in range(args.explore_eps):
                 if elites and k_ex == 0:
                     g_ex = elites[0].graph
                 else:
                     g_ex = StrategyGraph.random_init(1, m_max, wm.d_z, cfg.d_act, n_active=random.randint(2, m_max))
                 ep_ex, _ = rollout_graph(
-                    env_train, wm, g_ex, seed=confirm_seed + 40 + k_ex,
+                    env_train, wm, g_ex, seed=None,
                     iteration=it, action_noise_std=args.explore_noise, device=device,
                 )
                 buf.add_episode(ep_ex)
                 total_env_steps += ep_ex.ep_len
 
-            # Evict stale policy_graphs not referenced by elites or buffer
+            # Evict stale policy_graphs not referenced by elites, contenders, or buffer
             if len(policy_graphs) > 128:
-                keep_ids = {e.policy_id for e in elites} | {ep.policy_id for ep in buf.all_episodes() if ep.policy_id > 0}
+                keep_ids = (
+                    {e.policy_id for e in elites}
+                    | {c.policy_id for c in contenders}
+                    | {ep.policy_id for ep in buf.all_episodes() if ep.policy_id > 0}
+                )
                 policy_graphs = {k: v for k, v in policy_graphs.items() if k in keep_ids}
 
-            # 6. Separate Fixed-Seed ID (wind=15) & OOD (wind=20) Evaluations (not added to training buffer/steps)
+            # 6. Separate Fixed-Seed ID (wind=15) & OOD (wind=20) Evaluations (strictly external to training)
             id_eval = None
             ood_eval = None
-            eval_eff = best_eff
+            eval_eff = inc_eff if inc_eff is not None else best_eff
             if args.eval_every > 0 and (it % args.eval_every == 0 or it == args.iterations):
                 env_id = env_factory()
                 try:
@@ -1022,13 +1198,20 @@ def run_training(args: argparse.Namespace) -> dict:
                     finally:
                         env_ood.close()
 
+            inc_mu, _, inc_lcb, _ = policy_ucb_lcb(elites[0].returns, sigma_buf, n0=r_n0, z=r_z)
+            inc_n = len(elites[0].returns)
+
             row = {
                 "iter": it,
                 "env_steps": total_env_steps,
                 "elapsed_s": round(time.time() - it_t0, 2),
                 "screen_best": round(best_ep.ep_return, 2),
                 "iter_best": round(iter_best_ret, 2),
-                "elite_return": round(elites[0].mean_return, 2),
+                "elite_return": round(inc_mu, 2),
+                "inc_lcb": round(inc_lcb, 2),
+                "inc_n": inc_n,
+                "contender_pool_size": len(contenders),
+                "confirm_eps_used": confirm_eps_used,
                 "winner_source": iter_winner_src,
                 "eval_id_w15": id_eval,
                 "eval_ood_w20": ood_eval,
@@ -1061,8 +1244,9 @@ def run_training(args: argparse.Namespace) -> dict:
                 )
             print(
                 f"it={it:3d} steps={total_env_steps:6d} scr={row['screen_best']:7.1f} elite={row['elite_return']:7.1f} "
+                f"lcb={row['inc_lcb']:7.1f}(n={inc_n:2d}) cpool={len(contenders)} cf={confirm_eps_used} "
                 f"id15={id_s} ood20={ood_s} src={iter_winner_src:11s} nodes={row['eff_nodes']:.1f} "
-                f"dyn={row['l_dyn']:.3f} kl={row['raw_kl']:4.1f} m={row['m_rms']:.2f}{arch_s} dt={row['elapsed_s']:.1f}s",
+                f"dyn={row['l_dyn']:.3f} kl={row['raw_kl']:4.1f}{arch_s} dt={row['elapsed_s']:.1f}s",
                 flush=True,
             )
 
@@ -1071,15 +1255,15 @@ def run_training(args: argparse.Namespace) -> dict:
                     _save_ckpt(it, args.save_ckpt)
                 if args.summary_out:
                     _save_summary(args.summary_out)
+
+        summary = _build_summary()
+        if args.summary_out:
+            _save_summary(args.summary_out)
+        if args.save_ckpt:
+            final_it = history[-1]["iter"] if history else (start_iter - 1)
+            _save_ckpt(final_it, args.save_ckpt)
     finally:
         env_train.close()
-
-    summary = _build_summary()
-    if args.summary_out:
-        _save_summary(args.summary_out)
-    if args.save_ckpt:
-        final_it = history[-1]["iter"] if history else (start_iter - 1)
-        _save_ckpt(final_it, args.save_ckpt)
     return summary
 
 
@@ -1128,10 +1312,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--alpha-cvar", type=float, default=1.0)
     p.add_argument("--lambda-pars", type=float, default=0.005)
 
-    p.add_argument("--screen-eps", type=int, default=4)
+    p.add_argument("--screen-eps", type=int, default=3)
+    p.add_argument("--confirm-eps", type=int, default=2)
     p.add_argument("--explore-eps", type=int, default=2)
     p.add_argument("--explore-noise", type=float, default=0.15)
-    p.add_argument("--confirm-margin", type=float, default=40.0)
+    p.add_argument("--eval-window", type=int, default=16)
+    p.add_argument("--n-min-crown", type=int, default=4)
+    p.add_argument("--max-contenders", type=int, default=6)
+    p.add_argument("--race-n0", type=float, default=2.0)
+    p.add_argument("--race-z", type=float, default=1.0)
     p.add_argument("--max-elites", type=int, default=6)
     p.add_argument("--buffer-episodes", type=int, default=800)
 
