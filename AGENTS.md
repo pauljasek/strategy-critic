@@ -1,5 +1,9 @@
 # Agent Operating Guidelines
 
+## Core Design Principles
+- **Simple, elegant, powerful, scalable, and generalizable:** Prioritize clean, unified, principled architectures over brittle patches, ad-hoc heuristics, or environment-specific hacks.
+- **Avoid hyperparameter tuning spirals and loss-term bloat:** Minimize extra loss components, magic weights, and fragile schedules. Only add a loss term or tuning knob when empirically proven necessary for performance—and prefer self-normalizing, scale-invariant, or structural fixes that generalize across tasks without per-env retuning.
+
 ## Core Efficiency Principles
 - **Favor local CPU over tokens:** Offload data processing, log parsing, evaluation aggregation, and diagnostics to local Python/shell scripts rather than reasoning over raw outputs in context.
 - **Favor files over session context:** Persist plans, requirements, task status, benchmark tables, and ablation results to repository files (e.g., `docs/TRACKER.md`, JSON summaries) instead of carrying state across long chat turns. Reference file paths rather than re-summarizing contents in chat.
