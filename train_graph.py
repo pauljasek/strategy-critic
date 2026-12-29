@@ -16,6 +16,7 @@ import argparse
 from dataclasses import dataclass, field
 import json
 import math
+import os
 import random
 import time
 
@@ -569,70 +570,6 @@ def run_training(args: argparse.Namespace) -> dict:
         rng_seed=args.seed,
     )
 
-    # ------------------------------------------------------------------
-    # Step 0: Cold-Start Init
-    # ------------------------------------------------------------------
-    env_cs = env_factory()
-    try:
-        for i in range(args.cold_start_episodes):
-            ep = rollout_random_episode(env_cs, seed=args.seed * 1000 + i, iteration=0, mode="mixed")
-            buf.add_episode(ep)
-    finally:
-        env_cs.close()
-
-    init_rews, init_rtgs = buf.collect_targets_for_popart(gamma=cfg.gamma)
-    s_rew_0 = wm.rew_popart.init_from_targets(init_rews, sync_peers=[wm_ema.rew_popart])
-    s_ret_0 = critic.ret_popart.init_from_targets(init_rtgs, sync_peers=[target_critic.ret_popart])
-
-    # Step 0: Cold-Start WM warmup (l_coord = 0, l_anchor = 0, wm_lr = args.wm_lr) + hard-sync wm_ema once
-    wm.train()
-    for _ in range(args.wm_warmup_steps):
-        batch = buf.sample_sequences(args.wm_batch_size, args.wm_seq_len, device=device, gamma=cfg.gamma)
-        opt_wm.zero_grad()
-        loss_w, _ = compute_world_motor_loss(
-            wm, wm_ema, batch,
-            coord_anchor_w=0.0,
-            anchor_w=0.0,
-            val_aux_w=0.0,
-            segment_lengths=seg_lengths,
-        )
-        loss_w.backward()
-        torch.nn.utils.clip_grad_norm_(wm.parameters(), 10.0)
-        opt_wm.step()
-        soft_update_ema(wm, wm_ema, tau=0.99)
-    # Hard-sync wm_ema once after Step 0 warmup (no StrategyGraphs exist yet) & drop online wm_lr to 3e-4
-    wm_ema.load_state_dict(wm.state_dict())
-    for pg in opt_wm.param_groups:
-        pg["lr"] = args.wm_online_lr
-
-    # Cold-start warmup of Q_ref & 3-head V_ref (tau=0.7, V_ref_min backup) + hard-sync target_critic
-    critic.train()
-    wm_ema.eval()
-    for _ in range(max(20, args.critic_steps * 2)):
-        seq_c = buf.sample_sequences(args.critic_batch_size, 8, device=device, gamma=cfg.gamma)
-        with torch.no_grad():
-            z_c, _, _, _, _, _, _ = wm_ema.encode_sequence(
-                seq_c.obs, seq_c.act, seq_c.is_first, compute_dynamics=False
-            )
-        valid_c = (1.0 - seq_c.is_first[:, 1:]) > 0.5
-        if valid_c.any():
-            l_ref, _, _ = compute_ref_iql_loss(
-                critic,
-                target_critic,
-                z_c[:, :-1][valid_c],
-                seq_c.act[:, :-1][valid_c],
-                seq_c.rew[:, :-1][valid_c],
-                seq_c.cont[:, :-1][valid_c],
-                z_c[:, 1:][valid_c],
-                gamma=cfg.gamma,
-            )
-            opt_critic.zero_grad()
-            l_ref.backward()
-            torch.nn.utils.clip_grad_norm_([p for p in critic.parameters() if p.requires_grad], 10.0)
-            opt_critic.step()
-            soft_update_ema(critic, target_critic, tau=0.97)
-    target_critic.load_state_dict(critic.state_dict())
-
     elites: list[EliteEntry] = []
     awr_queue: list[AWRPair] = []
     recent_crn_eval: list[tuple[StrategyGraph, float]] = []
@@ -641,18 +578,224 @@ def run_training(args: argparse.Namespace) -> dict:
     next_policy_id = 1
     ema_oos_r = 0.0
     history: list[dict] = []
+    start_iter = 1
 
-    print(
-        f"[init] env={cfg.env_name} mode={args.mode} blame={args.blame_mode} "
-        f"n_quant={args.n_quant} segs={seg_lengths} beh={args.use_beh_supervision} "
-        f"d_e={wm.d_e} d_z={wm.d_z} s_rew={s_rew_0:.3f} s_ret={s_ret_0:.3f} cold_eps={len(buf)}",
-        flush=True,
-    )
+    if getattr(args, "resume_ckpt", ""):
+        ckpt = torch.load(args.resume_ckpt, map_location=device, weights_only=False)
+        wm.load_state_dict(ckpt["wm"])
+        wm_ema.load_state_dict(ckpt["wm_ema"])
+        critic.load_state_dict(ckpt["critic"])
+        target_critic.load_state_dict(ckpt["target_critic"])
+        if architect is not None and ckpt.get("architect") is not None:
+            architect.load_state_dict(ckpt["architect"])
+        if ckpt.get("opt_wm") is not None:
+            opt_wm.load_state_dict(ckpt["opt_wm"])
+        if ckpt.get("opt_critic") is not None:
+            opt_critic.load_state_dict(ckpt["opt_critic"])
+        if opt_arch is not None and ckpt.get("opt_arch") is not None:
+            opt_arch.load_state_dict(ckpt["opt_arch"])
+
+        buf_state = ckpt.get("buf")
+        if buf_state is not None:
+            buf.recent = list(buf_state["recent"])
+            buf.archive = list(buf_state["archive"])
+            buf.total_added = int(buf_state["total_added"])
+            buf._rng.setstate(buf_state["rng_state"])
+        if ckpt.get("crn_rng_state") is not None:
+            crn_panel._rng.setstate(ckpt["crn_rng_state"])
+
+        elites = [
+            EliteEntry(
+                policy_id=int(e["policy_id"]),
+                graph=StrategyGraph.from_state_dict(e["graph"], device="cpu"),
+                mean_return=float(e["mean_return"]),
+                cvar_02=float(e.get("cvar_02", e["mean_return"])),
+                iteration=int(e.get("iteration", 0)),
+                episodes=list(e.get("episodes", [])),
+            )
+            for e in ckpt.get("elites", [])
+        ]
+        awr_queue = [
+            AWRPair(
+                parent_graph=StrategyGraph.from_state_dict(p["parent_graph"], device="cpu"),
+                parent_ep=p["parent_ep"],
+                winner_ep=p["winner_ep"],
+                advantage=float(p["advantage"]),
+            )
+            for p in ckpt.get("awr_queue", [])
+        ]
+        recent_crn_eval = [
+            (StrategyGraph.from_state_dict(gd, device="cpu"), float(ret))
+            for gd, ret in ckpt.get("recent_crn_eval", [])
+        ]
+        unexecuted_pool = [
+            StrategyGraph.from_state_dict(gd, device="cpu")
+            for gd in ckpt.get("unexecuted_pool", [])
+        ]
+        oos_window = [(float(a), float(b)) for a, b in ckpt.get("oos_window", [])]
+        ema_oos_r = float(ckpt.get("ema_oos_r", 0.0))
+        next_policy_id = int(ckpt.get("next_policy_id", 1))
+        history = list(ckpt.get("history", []))
+        start_iter = int(ckpt.get("iter", 0)) + 1
+
+        if ckpt.get("py_rng_state") is not None:
+            random.setstate(ckpt["py_rng_state"])
+        if ckpt.get("np_rng_state") is not None:
+            np.random.set_state(ckpt["np_rng_state"])
+        if ckpt.get("torch_rng_state") is not None:
+            torch.set_rng_state(ckpt["torch_rng_state"].cpu())
+        if torch.cuda.is_available() and ckpt.get("cuda_rng_state") is not None:
+            torch.cuda.set_rng_state_all([s.cpu() for s in ckpt["cuda_rng_state"]])
+
+        print(
+            f"[resume] ckpt={args.resume_ckpt} from_iter={start_iter - 1} target_iters={args.iterations} "
+            f"elites={len(elites)} buf_eps={len(buf)} ema_oos_r={ema_oos_r:+.3f}",
+            flush=True,
+        )
+    else:
+        # ------------------------------------------------------------------
+        # Step 0: Cold-Start Init
+        # ------------------------------------------------------------------
+        env_cs = env_factory()
+        try:
+            for i in range(args.cold_start_episodes):
+                ep = rollout_random_episode(env_cs, seed=args.seed * 1000 + i, iteration=0, mode="mixed")
+                buf.add_episode(ep)
+        finally:
+            env_cs.close()
+
+        init_rews, init_rtgs = buf.collect_targets_for_popart(gamma=cfg.gamma)
+        s_rew_0 = wm.rew_popart.init_from_targets(init_rews, sync_peers=[wm_ema.rew_popart])
+        s_ret_0 = critic.ret_popart.init_from_targets(init_rtgs, sync_peers=[target_critic.ret_popart])
+
+        # Step 0: Cold-Start WM warmup (l_coord = 0, l_anchor = 0, wm_lr = args.wm_lr) + hard-sync wm_ema once
+        wm.train()
+        for _ in range(args.wm_warmup_steps):
+            batch = buf.sample_sequences(args.wm_batch_size, args.wm_seq_len, device=device, gamma=cfg.gamma)
+            opt_wm.zero_grad()
+            loss_w, _ = compute_world_motor_loss(
+                wm, wm_ema, batch,
+                coord_anchor_w=0.0,
+                anchor_w=0.0,
+                val_aux_w=0.0,
+                segment_lengths=seg_lengths,
+            )
+            loss_w.backward()
+            torch.nn.utils.clip_grad_norm_(wm.parameters(), 10.0)
+            opt_wm.step()
+            soft_update_ema(wm, wm_ema, tau=0.99)
+        # Hard-sync wm_ema once after Step 0 warmup (no StrategyGraphs exist yet) & drop online wm_lr to 3e-4
+        wm_ema.load_state_dict(wm.state_dict())
+        for pg in opt_wm.param_groups:
+            pg["lr"] = args.wm_online_lr
+
+        # Cold-start warmup of Q_ref & 3-head V_ref (tau=0.7, V_ref_min backup) + hard-sync target_critic
+        critic.train()
+        wm_ema.eval()
+        for _ in range(max(20, args.critic_steps * 2)):
+            seq_c = buf.sample_sequences(args.critic_batch_size, 8, device=device, gamma=cfg.gamma)
+            with torch.no_grad():
+                z_c, _, _, _, _, _, _ = wm_ema.encode_sequence(
+                    seq_c.obs, seq_c.act, seq_c.is_first, compute_dynamics=False
+                )
+            valid_c = (1.0 - seq_c.is_first[:, 1:]) > 0.5
+            if valid_c.any():
+                l_ref, _, _ = compute_ref_iql_loss(
+                    critic,
+                    target_critic,
+                    z_c[:, :-1][valid_c],
+                    seq_c.act[:, :-1][valid_c],
+                    seq_c.rew[:, :-1][valid_c],
+                    seq_c.cont[:, :-1][valid_c],
+                    z_c[:, 1:][valid_c],
+                    gamma=cfg.gamma,
+                )
+                opt_critic.zero_grad()
+                l_ref.backward()
+                torch.nn.utils.clip_grad_norm_([p for p in critic.parameters() if p.requires_grad], 10.0)
+                opt_critic.step()
+                soft_update_ema(critic, target_critic, tau=0.97)
+        target_critic.load_state_dict(critic.state_dict())
+
+        print(
+            f"[init] env={cfg.env_name} mode={args.mode} blame={args.blame_mode} "
+            f"n_quant={args.n_quant} segs={seg_lengths} beh={args.use_beh_supervision} "
+            f"d_e={wm.d_e} d_z={wm.d_z} s_rew={s_rew_0:.3f} s_ret={s_ret_0:.3f} cold_eps={len(buf)}",
+            flush=True,
+        )
+
+    def _save_full_checkpoint(cur_iter: int, path: str) -> None:
+        parent = os.path.dirname(os.path.abspath(path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        payload = {
+            "version": 2,
+            "iter": int(cur_iter),
+            "args": vars(args),
+            "wm": wm.state_dict(),
+            "wm_ema": wm_ema.state_dict(),
+            "critic": critic.state_dict(),
+            "target_critic": target_critic.state_dict(),
+            "architect": architect.state_dict() if architect is not None else None,
+            "opt_wm": opt_wm.state_dict(),
+            "opt_critic": opt_critic.state_dict(),
+            "opt_arch": opt_arch.state_dict() if opt_arch is not None else None,
+            "buf": {
+                "recent": buf.recent,
+                "archive": buf.archive,
+                "total_added": buf.total_added,
+                "rng_state": buf._rng.getstate(),
+            },
+            "crn_rng_state": crn_panel._rng.getstate(),
+            "elites": [
+                {
+                    "policy_id": e.policy_id,
+                    "graph": e.graph.state_dict(),
+                    "mean_return": e.mean_return,
+                    "cvar_02": e.cvar_02,
+                    "iteration": e.iteration,
+                    "episodes": e.episodes,
+                }
+                for e in elites
+            ],
+            "awr_queue": [
+                {
+                    "parent_graph": p.parent_graph.state_dict(),
+                    "parent_ep": p.parent_ep,
+                    "winner_ep": p.winner_ep,
+                    "advantage": p.advantage,
+                }
+                for p in awr_queue
+            ],
+            "recent_crn_eval": [(g.state_dict(), float(r)) for g, r in recent_crn_eval],
+            "unexecuted_pool": [g.state_dict() for g in unexecuted_pool],
+            "oos_window": list(oos_window),
+            "ema_oos_r": float(ema_oos_r),
+            "next_policy_id": int(next_policy_id),
+            "history": list(history),
+            "py_rng_state": random.getstate(),
+            "np_rng_state": np.random.get_state(),
+            "torch_rng_state": torch.get_rng_state(),
+            "cuda_rng_state": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+        }
+        tmp_path = path + ".tmp"
+        torch.save(payload, tmp_path)
+        os.replace(tmp_path, path)
+
+    def _build_summary() -> dict:
+        return {
+            "config": vars(args),
+            "total_elapsed_s": round(time.time() - t_start, 2),
+            "best_elite_crn": round(elites[0].mean_return, 2) if elites else None,
+            "best_elite_cvar02": round(elites[0].cvar_02, 2) if elites else None,
+            "final_row": history[-1] if history else None,
+            "history": history,
+        }
 
     # ------------------------------------------------------------------
     # Main Outer Training Loop
     # ------------------------------------------------------------------
-    for it in range(1, args.iterations + 1):
+    for it in range(start_iter, args.iterations + 1):
         it_t0 = time.time()
 
         # ==============================================================
@@ -1304,33 +1447,30 @@ def run_training(args: argparse.Namespace) -> dict:
             flush=True,
         )
 
-    summary = {
-        "config": vars(args),
-        "total_elapsed_s": round(time.time() - t_start, 2),
-        "best_elite_crn": round(elites[0].mean_return, 2) if elites else None,
-        "best_elite_cvar02": round(elites[0].cvar_02, 2) if elites else None,
-        "final_row": history[-1] if history else None,
-        "history": history,
-    }
+        if args.ckpt_every > 0 and (it % args.ckpt_every == 0):
+            if args.save_ckpt:
+                _save_full_checkpoint(it, args.save_ckpt)
+            if args.summary_out:
+                parent_s = os.path.dirname(os.path.abspath(args.summary_out))
+                if parent_s:
+                    os.makedirs(parent_s, exist_ok=True)
+                tmp_s = args.summary_out + ".tmp"
+                with open(tmp_s, "w") as f:
+                    json.dump(_build_summary(), f, indent=2)
+                os.replace(tmp_s, args.summary_out)
+
+    summary = _build_summary()
     if args.summary_out:
-        with open(args.summary_out, "w") as f:
+        parent_s = os.path.dirname(os.path.abspath(args.summary_out))
+        if parent_s:
+            os.makedirs(parent_s, exist_ok=True)
+        tmp_s = args.summary_out + ".tmp"
+        with open(tmp_s, "w") as f:
             json.dump(summary, f, indent=2)
+        os.replace(tmp_s, args.summary_out)
     if args.save_ckpt:
-        torch.save(
-            {
-                "args": vars(args),
-                "wm": wm.state_dict(),
-                "wm_ema": wm_ema.state_dict(),
-                "critic": critic.state_dict(),
-                "target_critic": target_critic.state_dict(),
-                "architect": architect.state_dict() if architect is not None else None,
-                "elites": [
-                    {"policy_id": e.policy_id, "graph": e.graph.state_dict(), "mean_return": e.mean_return}
-                    for e in elites
-                ],
-            },
-            args.save_ckpt,
-        )
+        final_it = history[-1]["iter"] if history else (start_iter - 1)
+        _save_full_checkpoint(final_it, args.save_ckpt)
     return summary
 
 
@@ -1393,6 +1533,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--summary-out", type=str, default="")
     p.add_argument("--save-ckpt", type=str, default="")
+    p.add_argument("--ckpt-every", type=int, default=0)
+    p.add_argument("--resume-ckpt", type=str, default="")
     return p
 
 

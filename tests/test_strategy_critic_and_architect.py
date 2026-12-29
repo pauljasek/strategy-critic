@@ -333,3 +333,64 @@ def test_train_graph_end_to_end_smoke_a1_control_and_architect():
             assert len(final_row["st_grad_norms"]) == 4
             assert final_row["ctx_sens"] >= 0.0
 
+
+def test_train_graph_checkpoint_and_exact_resume(tmp_path):
+    from train_graph import build_parser, run_training
+
+    parser = build_parser()
+    base_flags = [
+        "--env", "LunarLanderContinuous-v3",
+        "--mode", "architect_polish",
+        "--max-episode-steps", "30",
+        "--d-h", "32",
+        "--n-w", "8",
+        "--k-w", "8",
+        "--d-z", "32",
+        "--d-u", "8",
+        "--m-max", "6",
+        "--d-c", "32",
+        "--d-a", "32",
+        "--arch-rounds", "1",
+        "--cold-start-episodes", "4",
+        "--wm-warmup-steps", "3",
+        "--wm-steps", "2",
+        "--wm-batch-size", "4",
+        "--wm-seq-len", "16",
+        "--critic-steps", "2",
+        "--critic-batch-size", "4",
+        "--arch-steps", "2",
+        "--n-opt", "2",
+        "--portfolio-size", "4",
+        "--n-contenders", "2",
+        "--n-stage1", "1",
+        "--n-stage2", "1",
+        "--explore-episodes", "1",
+        "--switch-episodes", "1",
+        "--ood-eval-every", "0",
+        "--seed", "42",
+        "--device", "cpu",
+    ]
+
+    ref = run_training(parser.parse_args(base_flags + ["--iterations", "2"]))
+
+    ckpt_file = str(tmp_path / "run_ckpt.pt")
+    sum_file = str(tmp_path / "run_summary.json")
+    s1 = run_training(
+        parser.parse_args(
+            base_flags + ["--iterations", "1", "--ckpt-every", "1", "--save-ckpt", ckpt_file, "--summary-out", sum_file]
+        )
+    )
+    assert len(s1["history"]) == 1
+    s2 = run_training(
+        parser.parse_args(
+            base_flags
+            + ["--iterations", "2", "--resume-ckpt", ckpt_file, "--save-ckpt", ckpt_file, "--summary-out", sum_file]
+        )
+    )
+    assert len(s2["history"]) == 2
+    for key in ("iter_best_crn", "elite_best_crn", "ema_oos_r", "nll_gain", "pi_state_sens", "eff_nodes", "buf_eps"):
+        assert s2["history"][1][key] == ref["history"][1][key], (
+            f"Resume mismatch on {key}: {s2['history'][1][key]} vs {ref['history'][1][key]}"
+        )
+
+
