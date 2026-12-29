@@ -64,8 +64,11 @@ class MLPObsEncoder(nn.Module):
         self.simnorm_v = int(simnorm_v)
         self.net = _mlp(self.d_obs, [int(hidden), int(hidden)], self.d_e)
 
+    def forward_logits(self, obs: torch.Tensor) -> torch.Tensor:
+        return self.net(symlog(obs))
+
     def forward(self, obs: torch.Tensor) -> torch.Tensor:
-        return simnorm(self.net(symlog(obs)), self.simnorm_v)
+        return simnorm(self.forward_logits(obs), self.simnorm_v)
 
 
 def unimix_probs(logits: torch.Tensor, unimix: float = 0.01) -> torch.Tensor:
@@ -103,11 +106,12 @@ def balanced_kl(
     return dyn_weight * kl_dyn + (1.0 - dyn_weight) * kl_rep
 
 
-def barlow_twins_loss(z1: torch.Tensor, z2: torch.Tensor, *, lambda_off: float = 0.0051) -> torch.Tensor:
-    """R2-Dreamer internal Barlow Twins loss L_BT(e_t, Proj(z_t)), normalized by feature dim D."""
+def barlow_twins_loss(z1: torch.Tensor, z2: torch.Tensor, *, lambda_off: float | None = None) -> torch.Tensor:
+    """R2-Dreamer internal Barlow Twins loss on pre-SimNorm logits vs Proj(h_t), O(1) scaled."""
     N, D = z1.shape
     if N < 4:
         return torch.zeros((), device=z1.device, dtype=z1.dtype)
+    lam_o = (1.0 / float(max(1, D - 1))) if lambda_off is None else float(lambda_off)
     z1_n = (z1 - z1.mean(dim=0, keepdim=True)) / (z1.std(dim=0, unbiased=False, keepdim=True) + 1e-4)
     z2_n = (z2 - z2.mean(dim=0, keepdim=True)) / (z2.std(dim=0, unbiased=False, keepdim=True) + 1e-4)
     c = (z1_n.T @ z2_n) / float(N)  # [D, D]
@@ -115,7 +119,7 @@ def barlow_twins_loss(z1: torch.Tensor, z2: torch.Tensor, *, lambda_off: float =
     on_diag = (diag - 1.0).pow(2).sum()
     off_mask = 1.0 - torch.eye(D, device=z1.device, dtype=z1.dtype)
     off_diag = (c.pow(2) * off_mask).sum()
-    return (on_diag + float(lambda_off) * off_diag) / float(D)
+    return on_diag + lam_o * off_diag
 
 
 class WorldModel(nn.Module):
@@ -178,8 +182,8 @@ class WorldModel(nn.Module):
         # 1. Endpoint Inverse Dynamics (EP-IDM k=1 and k=4)
         self.idm1_head = _mlp(2 * self.d_e, [self.d_h], self.d_act)
         self.idm4_head = _mlp(2 * self.d_e, [self.d_h], 4 * self.d_act)
-        # 2. Internal Barlow Twins projector: Proj(z_t) -> R^{d_e}
-        self.bt_proj = _mlp(self.d_z, [self.d_h], self.d_e)
+        # 2. Internal Barlow Twins projector: Proj(h_t) -> R^{d_e} (uses GRU state h_t, NOT z=[e,m], avoiding identity shortcut)
+        self.bt_proj = _mlp(self.d_h, [self.d_h], self.d_e)
         # 3. Auxiliary SymlogTwoHot value head on z_t (zero-init logits)
         self.rew_twohot = SymlogTwoHot(num_bins=int(rew_bins), vmin=-10.0, vmax=10.0)
         self.val_aux_head = _mlp(self.d_z, [128], self.rew_twohot.num_bins)
@@ -208,6 +212,12 @@ class WorldModel(nn.Module):
 
     def trainable_parameters(self) -> list[nn.Parameter]:
         return [p for p in self.parameters() if p.requires_grad]
+
+    def encode_obs_logits(self, obs: torch.Tensor) -> torch.Tensor:
+        """Return pre-SimNorm encoder logits for Barlow Twins decorrelation (falls back cleanly for custom encoders)."""
+        if hasattr(self.obs_encoder, "forward_logits"):
+            return self.obs_encoder.forward_logits(obs)
+        return torch.log(self.obs_encoder(obs).clamp(min=1e-4))
 
     def encode_obs(self, obs: torch.Tensor, *, use_ema: bool = True) -> torch.Tensor:
         """Encode observations -> SimNorm latent e_t in simplex^G (decoder-free)."""
@@ -334,15 +344,15 @@ def compute_world_model_loss(
     l_m_reg = 0.005 * m.pow(2).sum(dim=-1).mean()
     zero = torch.zeros((), device=z.device, dtype=z.dtype)
 
-    # 1. R2-Dreamer Internal Barlow Twins L_BT(e_t, Proj(z_t))
+    # 1. R2-Dreamer Internal Barlow Twins L_BT(e_logits, Proj(h_t)) — no identity shortcut, no SimNorm simplex clash
     if lambda_bt > 0.0:
-        e_flat = e.reshape(-1, wm.d_e)
-        k_flat = wm.bt_proj(z.reshape(-1, wm.d_z))
-        l_bt = barlow_twins_loss(e_flat, k_flat, lambda_off=0.0051)
+        e_logits = wm.encode_obs_logits(batch.obs).reshape(-1, wm.d_e)
+        k_flat = wm.bt_proj(h.reshape(-1, wm.d_h))
+        l_bt = barlow_twins_loss(e_logits, k_flat)
     else:
         l_bt = zero
 
-    # 2. Auxiliary Two-Hot Value Head on z_t (defaults to batch.rtg if v_targets is None)
+    # 2. Auxiliary Two-Hot Value Head on z_t (defaults to unbiased Monte Carlo batch.rtg)
     if lambda_val_aux > 0.0:
         val_tgt = v_targets if v_targets is not None else batch.rtg
         val_mask = batch.is_valid_act > 0.5
@@ -405,7 +415,7 @@ def compute_world_model_loss(
     else:
         l_idm = zero
 
-    # 4. Multi-step open-loop latent consistency (H_train=4) + STRICT k=1 reward & continue heads
+    # 4. Multi-step open-loop latent consistency (H_train=4) + STRICT k=1 posterior-conditioned rew/cont
     e_cur = e[:, :-1]
     h_cur = h[:, :-1]
     alive = (1.0 - batch.is_first[:, 1:]) > 0.5
@@ -432,30 +442,28 @@ def compute_world_model_loss(
             break
 
         act_k = batch.act[:, k - 1 : T - 1]
-        e_tgt_k = e_ema[:, k:T]
+        e_live_k = e[:, k:T]      # live online e_{t+k} -> sends terminal/dynamics grads to obs_encoder(obs[L])!
+        e_tgt_k = e_ema[:, k:T]   # stop-grad EMA JEPA target
 
         m_cur = torch.tanh(wm.m_proj(h_cur))
         d_cur = wm.dyn_mlp(torch.cat([e_cur, m_cur, act_k], dim=-1))
         p_log = wm.prior(d_cur).view(B, L_k, wm.n_w, wm.k_w)
-        q_log = wm.post(torch.cat([d_cur, e_tgt_k], dim=-1)).view(B, L_k, wm.n_w, wm.k_w)
+        q_log = wm.post(torch.cat([d_cur, e_live_k], dim=-1)).view(B, L_k, wm.n_w, wm.k_w)
 
         w_post = sample_cat_st(q_log, unimix=0.01)
-        w_prior = sample_cat_st(p_log, unimix=0.01)
-
         e_hat_post = wm.pred_e(e_cur, d_cur, w_post)
-        e_hat_prior = wm.pred_e(e_cur, d_cur, w_prior)
 
-        # O(1)-scaled group-wise simplex KL dynamics loss
-        dyn_post = simplex_kl(e_tgt_k, e_hat_post)[alive].mean()
-        dyn_prior = simplex_kl(e_tgt_k, e_hat_prior)[alive].mean()
-        l_dyn_k = 0.5 * (dyn_post + dyn_prior)
+        # Strictly dyn_post (no dyn_prior posterior collapse): w_post absorbs stochastic wind while KL trains prior
+        l_dyn_k = simplex_kl(e_tgt_k, e_hat_post)[alive].mean()
         l_kl_k = balanced_kl(q_log[alive], p_log[alive], free_bits=1.0, dyn_weight=0.8)
 
-        # Train rew_head & cont_head STRICTLY on exact k=1 transitions (zero k=2..4 touchdown timing blur!)
+        # Train rew_head & cont_head STRICTLY at k=1 on [e_hat_post, d_cur] (realized outcome + grad into obs[L]!)
         if k == 1:
             rew_1 = batch.rew[:, :-1]
             cont_1 = batch.cont[:, :-1]
-            rh_in = torch.cat([e_hat_prior, d_cur], dim=-1)
+            if wm.training:
+                wm.rew_twohot.update_range(rew_1[alive])
+            rh_in = torch.cat([e_hat_post, d_cur], dim=-1)
             c_tgt_1 = cont_1[alive]
             w_term = _terminal_balance_weights(c_tgt_1, max_neg_w=10.0)
             r_logits = wm.rew_head(rh_in)
@@ -468,6 +476,9 @@ def compute_world_model_loss(
         kl_acc = kl_acc + wk * l_kl_k
         w_sum += wk
 
+        # Advance open-loop state via prior (matches imagine_step) and track prior diagnostics
+        w_prior = sample_cat_st(p_log, unimix=0.01)
+        e_hat_prior = wm.pred_e(e_cur, d_cur, w_prior)
         with torch.no_grad():
             mse_pr = float((e_hat_prior - e_tgt_k).pow(2)[alive].mean().item())
             e_mse_open_last = mse_pr
@@ -547,8 +558,8 @@ def evaluate_wm_diagnostics(
         act = ep.act[: L + 1].to(device).unsqueeze(0)
         fir = ep.is_first[: L + 1].to(device).unsqueeze(0)
         _, h_seq, e_seq, m_seq = wm.encode_sequence(obs, act, fir, use_ema=True)
-        obs_chunks.append(ep.obs[:L].cpu())
-        e_chunks.append(e_seq[0, :L].cpu())
+        obs_chunks.append(ep.obs[: L + 1].cpu())
+        e_chunks.append(e_seq[0, : L + 1].cpu())
 
         e_t, h_t, m_t = e_seq[0, :-1], h_seq[0, :-1], m_seq[0, :-1]
         e_n_true = e_seq[0, 1:]
@@ -591,15 +602,17 @@ def evaluate_wm_diagnostics(
         Y = torch.cat(obs_chunks, dim=0).numpy()
         E = torch.cat(e_chunks, dim=0).numpy()
         if len(Y) >= 20:
-            X = np.concatenate([E, np.ones((len(E), 1), dtype=np.float32)], axis=1)
+            perm = np.random.default_rng(0).permutation(len(Y))
+            Y_s, E_s = Y[perm], E[perm]
+            X = np.concatenate([E_s, np.ones((len(E_s), 1), dtype=np.float32)], axis=1)
             n_tr = max(10, int(0.8 * len(X)))
             if n_tr < len(X):
-                W_ls, *_ = np.linalg.lstsq(X[:n_tr], Y[:n_tr], rcond=None)
+                W_ls, *_ = np.linalg.lstsq(X[:n_tr], Y_s[:n_tr], rcond=None)
                 Y_hat = X[n_tr:] @ W_ls
-                ss_res = ((Y[n_tr:] - Y_hat) ** 2).sum(axis=0)
-                ss_tot = ((Y[n_tr:] - Y[n_tr:].mean(axis=0)) ** 2).sum(axis=0) + 1e-8
+                ss_res = ((Y_s[n_tr:] - Y_hat) ** 2).sum(axis=0)
+                ss_tot = ((Y_s[n_tr:] - Y_s[n_tr:].mean(axis=0)) ** 2).sum(axis=0) + 1e-8
                 r2_dims = 1.0 - ss_res / ss_tot
-                valid_dims = ((Y[n_tr:].std(axis=0)) > 1e-4)
+                valid_dims = (Y_s[n_tr:].std(axis=0)) > 1e-4
                 if valid_dims.any():
                     e_r2_mean = float(r2_dims[valid_dims].mean())
                     e_r2_min = float(r2_dims[valid_dims].min())

@@ -209,6 +209,8 @@ class StrategyArchitect(nn.Module):
         #  A_rms (1), B_rms (1), occ (1), blame_norm (1)]
         node_dim = self.d_in + self.d_a + 2 * self.edge_rank + 2 * self.d_s + 5
         self.node_in = nn.Linear(node_dim, self.d_model)
+        self.A_in = nn.Linear(self.d_A_flat, self.d_model) if self.mlp_rank > 0 else None
+        self.B_in = nn.Linear(self.d_B_flat, self.d_model) if self.mlp_rank > 0 else None
         self.round_emb = nn.Linear(1, self.d_model)
 
         # Trajectory frame input (fixed dim independent of M!): [z_t (d_z), a_t (d_a), r_norm (1), adv_norm (1)]
@@ -290,7 +292,7 @@ class StrategyArchitect(nn.Module):
         U_sub = g.U[b_idx, idx]           # [B, K, d_a]
         Eo_sub = g.E_out[b_idx, idx]      # [B, K, r_e]
         Ei_sub = g.E_in[b_idx, idx]       # [B, K, r_e]
-        b_sub = (g.b[b_idx, idx] / 8.0).unsqueeze(-1)
+        b_sub = (g.b[b_idx, idx] / 16.0).unsqueeze(-1)
         if self.d_s > 0:
             Sg_sub = g.S_g[b_idx, idx] / 4.0
             Su_sub = g.S_u[b_idx, idx] / 4.0
@@ -298,9 +300,12 @@ class StrategyArchitect(nn.Module):
             Sg_sub = torch.zeros(B, K, 0, device=g.device, dtype=g.dtype)
             Su_sub = torch.zeros(B, K, 0, device=g.device, dtype=g.dtype)
         if self.mlp_rank > 0:
-            A_rms = g.A[b_idx, idx].pow(2).mean(dim=(-2, -1), keepdim=False).add(1e-8).sqrt().unsqueeze(-1)
-            B_rms = g.B_w[b_idx, idx].pow(2).mean(dim=(-2, -1), keepdim=False).add(1e-8).sqrt().unsqueeze(-1)
+            A_sub = g.A[b_idx, idx]
+            B_sub = g.B_w[b_idx, idx]
+            A_rms = A_sub.pow(2).mean(dim=(-2, -1), keepdim=False).add(1e-8).sqrt().unsqueeze(-1)
+            B_rms = B_sub.pow(2).mean(dim=(-2, -1), keepdim=False).add(1e-8).sqrt().unsqueeze(-1)
         else:
+            A_sub = B_sub = None
             A_rms = torch.zeros(B, K, 1, device=g.device, dtype=g.dtype)
             B_rms = torch.zeros(B, K, 1, device=g.device, dtype=g.dtype)
         occ_sub = occ[b_idx, idx].unsqueeze(-1)
@@ -310,7 +315,10 @@ class StrategyArchitect(nn.Module):
             [K_sub, U_sub, Eo_sub, Ei_sub, b_sub, Sg_sub, Su_sub, A_rms, B_rms, occ_sub, bl_sub],
             dim=-1,
         )
-        return self.node_in(feats)
+        tok = self.node_in(feats)
+        if self.A_in is not None and self.B_in is not None and A_sub is not None and B_sub is not None:
+            tok = tok + self.A_in(A_sub.reshape(B, K, self.d_A_flat) / 2.0) + self.B_in(B_sub.reshape(B, K, self.d_B_flat) / 2.0)
+        return tok
 
     def _cross_attn(
         self,
@@ -653,16 +661,17 @@ def compute_architect_j_imag_loss(
     *,
     peer_G: StrategyGraph | None = None,
     cons_batch: tuple[torch.Tensor, ...] | None = None,
-    lambda_cons: float = 0.5,
+    lambda_cons: float = 0.20,
     beta_cons: float = 0.5,
+    cons_adv_thresh: float = 0.20,
     n_drafts: int = 3,
     n_rounds: int = 2,
-    horizon: int = 10,
+    horizon: int = 5,
     h_trace: int = 8,
     s_particles: int = 1,
     gamma: float = 0.99,
     lam: float = 0.95,
-    beta_unc: float = 0.0,
+    beta_unc: float = 0.25,
     lambda_load: float = 0.01,
     alpha_ent: float = 1e-3,
     lambda_div: float = 0.02,
@@ -744,10 +753,11 @@ def compute_architect_j_imag_loss(
                 cz, ca, cr, cc, cf, cv = cons_batch[:6]
                 c_ep = cons_batch[6] if len(cons_batch) > 6 else None
                 c_med = float(cons_batch[7]) if len(cons_batch) > 7 else -float("inf")
+                c_rtg = cons_batch[8] if len(cons_batch) > 8 else None
                 lc_vec, _ = compute_consolidation_loss(
                     critic, target_critic, g_r, cz, ca, cr, cc, cf, cv,
-                    ep_ret_seq=c_ep, median_ret=c_med,
-                    gamma=gamma, lam=lam, beta_cons=beta_cons, tau_r=tau_r,
+                    ep_ret_seq=c_ep, rtg_seq=c_rtg, median_ret=c_med,
+                    adv_thresh=cons_adv_thresh, gamma=gamma, lam=lam, beta_cons=beta_cons, tau_r=tau_r,
                 )
                 l_cons_r = lc_vec.mean()
 

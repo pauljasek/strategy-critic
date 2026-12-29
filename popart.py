@@ -109,6 +109,37 @@ class SymlogTwoHot(nn.Module):
         bins = torch.linspace(self.vmin, self.vmax, self.num_bins, dtype=torch.float32)
         self.register_buffer("bins", bins)
         self.register_buffer("bin_values", symexp(bins))
+        # Scale-free observed symlog target range for masking unreachable extreme bins during FoG
+        self.register_buffer("obs_symlog_min", torch.tensor(self.vmin, dtype=torch.float32))
+        self.register_buffer("obs_symlog_max", torch.tensor(self.vmax, dtype=torch.float32))
+        self.register_buffer("has_range", torch.tensor(0, dtype=torch.int64))
+
+    @torch.no_grad()
+    def update_range(
+        self,
+        x_real: torch.Tensor,
+        *,
+        sync_peers: Sequence["SymlogTwoHot"] | None = None,
+    ) -> None:
+        """Expand tracked observed symlog range from real targets (monotonic, scale-free)."""
+        flat = x_real.detach().float().reshape(-1)
+        if flat.numel() == 0:
+            return
+        y = symlog(flat).clamp(self.vmin, self.vmax)
+        y_lo = float(y.min().item())
+        y_hi = float(y.max().item())
+        if int(self.has_range.item()) == 0:
+            self.obs_symlog_min.fill_(y_lo)
+            self.obs_symlog_max.fill_(y_hi)
+            self.has_range.fill_(1)
+        else:
+            self.obs_symlog_min.fill_(min(float(self.obs_symlog_min.item()), y_lo))
+            self.obs_symlog_max.fill_(max(float(self.obs_symlog_max.item()), y_hi))
+        if sync_peers is not None:
+            for peer in sync_peers:
+                peer.obs_symlog_min.copy_(self.obs_symlog_min)
+                peer.obs_symlog_max.copy_(self.obs_symlog_max)
+                peer.has_range.copy_(self.has_range)
 
     def encode(self, x_real: torch.Tensor) -> torch.Tensor:
         """Encode real scalar targets `[...]` -> two-hot probabilities `[..., num_bins]`."""
@@ -123,8 +154,18 @@ class SymlogTwoHot(nn.Module):
         out.scatter_(-1, k_hi.unsqueeze(-1), w_hi.unsqueeze(-1))
         return out.to(x_real.dtype)
 
-    def decode(self, logits: torch.Tensor) -> torch.Tensor:
-        """Decode logits `[..., num_bins]` -> exact real-space expectation `probs @ symexp(bins)`."""
+    def decode(self, logits: torch.Tensor, *, pad_symlog: float = 1.5) -> torch.Tensor:
+        """Decode logits `[..., num_bins]` -> exact real-space expectation `probs @ symexp(bins)`.
+
+        When `has_range == 1`, masks bins outside `[obs_symlog_min - pad, obs_symlog_max + pad]`
+        to prevent FoG actors from hijacking unreachable extreme bins (e.g., +/-22,025).
+        """
+        if int(self.has_range.item()) == 1 and pad_symlog >= 0.0:
+            lo = self.obs_symlog_min - float(pad_symlog)
+            hi = self.obs_symlog_max + float(pad_symlog)
+            active = (self.bins >= lo) & (self.bins <= hi)
+            if int(active.sum().item()) >= 2:
+                logits = logits.masked_fill(~active, -1e9)
         probs = torch.softmax(logits, dim=-1)
         return (probs * self.bin_values.to(logits.dtype)).sum(dim=-1)
 

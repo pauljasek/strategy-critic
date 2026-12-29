@@ -327,24 +327,36 @@ def sample_imagination_starts(
     tau_r: float = 0.2,
     device: torch.device | str = "cpu",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Sample M_start real start states `(e, h, z, p, s)` from buffer (shared across batch B)."""
+    """Sample M_start valid non-terminal start states `(e, h, z, p, s)` from buffer (shared across batch B)."""
     B = seed_graphs.batch_size
     seq = buf.sample_sequences(m_start, 6, device=device, tail_frac=tail_frac)
     z_seq, h_seq, e_seq, _ = wm.encode_sequence(seq.obs, seq.act, seq.is_first, use_ema=True)
 
-    t_idx = 4
-    e_s = e_seq[:, t_idx].unsqueeze(0).expand(B, -1, -1).contiguous()
-    h_s = h_seq[:, t_idx].unsqueeze(0).expand(B, -1, -1).contiguous()
-    z_s = z_seq[:, t_idx].unsqueeze(0).expand(B, -1, -1).contiguous()
+    # Shift any lane where t=4 is a dead terminal frame (is_valid_act == 0) to t=3 (or t=5 if valid)
+    t_idx = torch.full((m_start,), 4, device=device, dtype=torch.long)
+    dead4 = seq.is_valid_act[:, 4] < 0.5
+    if dead4.any():
+        ok3 = seq.is_valid_act[:, 3] > 0.5
+        ok5 = seq.is_valid_act[:, 5] > 0.5
+        t_idx = torch.where(dead4 & ok3, torch.full_like(t_idx, 3), t_idx)
+        t_idx = torch.where(dead4 & (~ok3) & ok5, torch.full_like(t_idx, 5), t_idx)
 
-    # Warm up (p_{t-1}, s_{t-1}) for each candidate graph over steps 0..t_idx-1
-    z_warm = z_seq[:, :t_idx].unsqueeze(0).expand(B, -1, -1, -1).reshape(B * m_start, t_idx, wm.d_z)
-    f_warm = seq.is_first[:, :t_idx].unsqueeze(0).expand(B, -1, -1).reshape(B * m_start, t_idx)
+    m_ar = torch.arange(m_start, device=device)
+    e_s = e_seq[m_ar, t_idx].unsqueeze(0).expand(B, -1, -1).contiguous()
+    h_s = h_seq[m_ar, t_idx].unsqueeze(0).expand(B, -1, -1).contiguous()
+    z_s = z_seq[m_ar, t_idx].unsqueeze(0).expand(B, -1, -1).contiguous()
+
+    # Warm up (p, s) over all 6 steps and gather exact (p_{t_idx-1}, s_{t_idx-1}) per lane
+    z_warm = z_seq[:, :5].unsqueeze(0).expand(B, -1, -1, -1).reshape(B * m_start, 5, wm.d_z)
+    f_warm = seq.is_first[:, :5].unsqueeze(0).expand(B, -1, -1).reshape(B * m_start, 5)
     g_rep = seed_graphs.repeat_interleave(m_start)
     _, p_warm, s_warm = g_rep.route_sequence(z_warm, is_first=f_warm, tau_r=tau_r)
-    p_prev = p_warm[:, -1].view(B, m_start, seed_graphs.m_max)
-    s_prev = s_warm[:, -1].view(B, m_start, seed_graphs.d_s)
-    keep_s = (1.0 - seq.is_first[:, t_idx]).view(1, m_start, 1)
+    p_warm = p_warm.view(B, m_start, 5, seed_graphs.m_max)
+    s_warm = s_warm.view(B, m_start, 5, seed_graphs.d_s)
+    prev_t = (t_idx - 1).clamp(min=0)
+    p_prev = p_warm[:, m_ar, prev_t]  # [B, m_start, M]
+    s_prev = s_warm[:, m_ar, prev_t]  # [B, m_start, d_s]
+    keep_s = (1.0 - seq.is_first[m_ar, t_idx]).view(1, m_start, 1)
     p_s = (p_prev * keep_s).contiguous()
     s_s = (s_prev * keep_s).contiguous() if seed_graphs.d_s > 0 else s_prev.contiguous()
     return e_s, h_s, z_s, p_s, s_s
@@ -364,7 +376,7 @@ def build_rollout_frames_and_blame(
     tau_r: float = 0.2,
     device: torch.device | str = "cpu",
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
-    """Build Perceiver input frames `[B, T, d_z + d_a + 2]` + real-episode Node/Edge Blame."""
+    """Compute Node/Edge Blame over FULL episodes and build tail-preserving Perceiver frames (16 start + 48 tail)."""
     B = len(episodes)
     M = graphs.m_max
     T = max(1, min(max_len, max(ep.ep_len for ep in episodes)))
@@ -376,32 +388,44 @@ def build_rollout_frames_and_blame(
     ret_s = critic.ret_scale.clamp(min=1.0)
 
     for i, ep in enumerate(episodes):
-        L = min(T, ep.ep_len)
-        obs = ep.obs[: L + 1].to(device).unsqueeze(0)
-        act = ep.act[: L + 1].to(device).unsqueeze(0)
-        fir = ep.is_first[: L + 1].to(device).unsqueeze(0)
-        rew = ep.rew[:L].to(device).unsqueeze(0)
-        cont = ep.cont[:L].to(device).unsqueeze(0)
+        L_full = ep.ep_len
+        if L_full <= 0:
+            continue
+        obs = ep.obs[: L_full + 1].to(device).unsqueeze(0)
+        act = ep.act[: L_full + 1].to(device).unsqueeze(0)
+        fir = ep.is_first[: L_full + 1].to(device).unsqueeze(0)
+        rew = ep.rew[:L_full].to(device).unsqueeze(0)
+        cont = ep.cont[:L_full].to(device).unsqueeze(0)
 
         z_all, _, _, _ = wm.encode_sequence(obs, act, fir, use_ema=True)
-        z_cur = z_all[:, :L]
-        _, p_seq, _ = graphs.slice_single(i).route_sequence(z_cur, is_first=fir[:, :L], tau_r=tau_r)
-        v_tgt = target_critic.v_mean(z_all)  # [1, L+1]
-        g_lam = compute_lambda_returns(rew, cont, v_tgt[:, 1:], gamma=gamma, lam=lam)  # [1, L]
-        v_cur = critic.v_mean(z_cur)  # [1, L]
-        adv = g_lam[0] - v_cur[0]  # [L]
+        z_cur = z_all[:, :L_full]
+        _, p_seq, _ = graphs.slice_single(i).route_sequence(z_cur, is_first=fir[:, :L_full], tau_r=tau_r)
+        v_tgt = target_critic.v_mean(z_all)  # [1, L_full+1]
+        g_lam = compute_lambda_returns(rew, cont, v_tgt[:, 1:], gamma=gamma, lam=lam)  # [1, L_full]
+        v_cur = critic.v_mean(z_cur)
+        adv = g_lam[0] - v_cur[0]  # [L_full]
 
-        adv_norm = (adv / ret_s).clamp(-5.0, 5.0).unsqueeze(-1)
-        r_norm = (rew[0] / ret_s).clamp(-5.0, 5.0).unsqueeze(-1)
-        frames[i, :L] = torch.cat([z_cur[0], ep.act[:L].to(device), r_norm, adv_norm], dim=-1)
-        mask[i, :L] = 1.0
-
-        p_ep = p_seq[0]  # [L, M]
+        # Full-episode NodeBlame & EdgeBlame (never chops off late crashes/landings!)
+        p_ep = p_seq[0]  # [L_full, M]
         p_prev = torch.cat([torch.zeros(1, M, device=device), p_ep[:-1]], dim=0)
         occ[i] = p_ep.mean(dim=0)
         node_blame[i] = (p_ep * adv.unsqueeze(-1)).sum(dim=0) / (p_ep.sum(dim=0) + 1e-6)
         em = torch.einsum("ti,tj->ij", p_prev, p_ep)
         edge_blame[i] = torch.einsum("ti,tj,t->ij", p_prev, p_ep, adv) / (em + 1e-6)
+
+        # Preserve touchdown/crash tail in Perceiver frames: if L_full > T, take head (T//4) + tail (T - T//4)
+        adv_norm = (adv / ret_s).clamp(-5.0, 5.0).unsqueeze(-1)
+        r_norm = (rew[0] / ret_s).clamp(-5.0, 5.0).unsqueeze(-1)
+        full_frames = torch.cat([z_cur[0], ep.act[:L_full].to(device), r_norm, adv_norm], dim=-1)
+        if L_full <= T:
+            frames[i, :L_full] = full_frames
+            mask[i, :L_full] = 1.0
+        else:
+            n_head = max(1, T // 4)
+            n_tail = T - n_head
+            frames[i, :n_head] = full_frames[:n_head]
+            frames[i, n_head:T] = full_frames[L_full - n_tail :]
+            mask[i, :T] = 1.0
 
     return frames, mask, {"occ": occ, "node_blame": node_blame, "edge_blame": edge_blame}
 
@@ -413,6 +437,7 @@ def pack_winner_episodes(
     max_len: int = 64,
     device: torch.device | str = "cpu",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pack tail-preserving windows (up to `max_len`) from full winner episodes with warmed-up belief z_t."""
     B = len(episodes)
     T = max(1, min(max_len, max(ep.ep_len for ep in episodes)))
     z_out = torch.zeros(B, T, wm.d_z, device=device)
@@ -421,17 +446,21 @@ def pack_winner_episodes(
     v_out = torch.zeros(B, T, device=device)
     with torch.no_grad():
         for i, ep in enumerate(episodes):
-            L = min(T, ep.ep_len)
-            z, _, _, _ = wm.encode_sequence(
-                ep.obs[:L].to(device).unsqueeze(0),
-                ep.act[:L].to(device).unsqueeze(0),
-                ep.is_first[:L].to(device).unsqueeze(0),
+            L_full = ep.ep_len
+            if L_full <= 0:
+                continue
+            z_full, _, _, _ = wm.encode_sequence(
+                ep.obs[:L_full].to(device).unsqueeze(0),
+                ep.act[:L_full].to(device).unsqueeze(0),
+                ep.is_first[:L_full].to(device).unsqueeze(0),
                 use_ema=True,
             )
-            z_out[i, :L] = z[0]
-            a_out[i, :L] = ep.act[:L].to(device)
-            f_out[i, :L] = ep.is_first[:L].to(device)
-            v_out[i, :L] = 1.0
+            take = min(T, L_full)
+            start = L_full - take  # tail window preserves final approach & touchdown!
+            z_out[i, :take] = z_full[0, start:L_full]
+            a_out[i, :take] = ep.act[start:L_full].to(device)
+            f_out[i, :take] = ep.is_first[start:L_full].to(device)
+            v_out[i, :take] = 1.0
     return z_out, a_out, f_out, v_out
 
 
@@ -734,7 +763,7 @@ def run_training(args: argparse.Namespace) -> dict:
 
             n_graph_params = (live_actor.graph() if live_actor is not None else _new_random_graph(m_max)).num_parameters()
             print(
-                f"[v3.0.1 init] env={cfg.env_name} mode={args.mode} M={m_max} top_k={top_k} r_e={edge_rank} "
+                f"[v3.0.2 init] env={cfg.env_name} mode={args.mode} M={m_max} top_k={top_k} r_e={edge_rank} "
                 f"r_mlp={node_mlp_rank} d_s={d_s} graph_params={n_graph_params} d_e={wm.d_e} d_m={wm.d_m} "
                 f"H_wm={args.wm_train_horizon} H_imag={args.imag_horizon} beta_unc={args.beta_unc} "
                 f"lam_idm={args.lambda_idm} lam_bt={args.lambda_bt} lam_vaux={args.lambda_val_aux} "
@@ -830,7 +859,7 @@ def run_training(args: argparse.Namespace) -> dict:
             )
 
         def _sample_cons():
-            # SPEAR/TSIL recalibrated sampling: 50% top-quartile + 50% recent with recent median P_50
+            # SPEAR/TSIL recalibrated sampling: 50% top-quartile (all episodes incl. archive) + 50% recent + full-ep rtg
             b_cs = buf.sample_sequences(
                 args.cons_batch_size, args.cons_seq_len, device=device,
                 recent_only=(args.cons_top_q_prob > 0.0),
@@ -840,7 +869,7 @@ def run_training(args: argparse.Namespace) -> dict:
             with torch.no_grad():
                 z_cs, _, _, _ = wm.encode_sequence(b_cs.obs, b_cs.act, b_cs.is_first, use_ema=True)
             med_ret = buf.recent_median_return() if args.cons_top_q_prob > 0.0 else -float("inf")
-            return z_cs, b_cs.act, b_cs.rew, b_cs.cont, b_cs.is_first, b_cs.is_valid_act, b_cs.ep_ret, med_ret
+            return z_cs, b_cs.act, b_cs.rew, b_cs.cont, b_cs.is_first, b_cs.is_valid_act, b_cs.ep_ret, med_ret, b_cs.rtg
 
         def _sample_explore_noise() -> float:
             if args.explore_noise > 0.0:
@@ -868,30 +897,19 @@ def run_training(args: argparse.Namespace) -> dict:
         for it in range(start_iter, args.iterations + 1):
             it_t0 = time.time()
 
-            # 1. Update Decoder-Free SimNorm Multi-Step WorldModel (EP-IDM + Barlow Twins + val_aux + k=1 rew/cont)
+            # 1. Update Decoder-Free SimNorm Multi-Step WorldModel (EP-IDM + pre-SimNorm L_BT + MC val_aux + k=1 post rew/cont)
             wm.train()
-            target_critic.eval()
             wm_m: dict[str, float] = {}
             for _ in range(args.wm_steps):
                 b_w = buf.sample_sequences(
                     args.wm_batch_size, args.wm_seq_len, device=device, tail_frac=args.wm_tail_frac, gamma=cfg.gamma
                 )
-                v_aux_tgt = None
-                if args.lambda_val_aux > 0.0:
-                    with torch.no_grad():
-                        z_w_ema, _, _, _ = wm.encode_sequence(b_w.obs, b_w.act, b_w.is_first, use_ema=True)
-                        v_t_ema = target_critic.v_mean(z_w_ema)
-                        g_w = compute_lambda_returns(
-                            b_w.rew[:, :-1], b_w.cont[:, :-1], v_t_ema[:, 1:],
-                            is_first_next=b_w.is_first[:, 1:], gamma=cfg.gamma, lam=args.td_lambda,
-                        )
-                        v_aux_tgt = torch.cat([g_w, v_t_ema[:, -1:]], dim=1)
                 opt_wm.zero_grad()
                 lw, wm_m = compute_world_model_loss(
                     wm, b_w, train_horizon=args.wm_train_horizon,
                     gamma_wm=args.wm_gamma, l_coord_weight=args.l_coord_weight,
                     lambda_idm=args.lambda_idm, lambda_bt=args.lambda_bt,
-                    lambda_val_aux=args.lambda_val_aux, v_targets=v_aux_tgt,
+                    lambda_val_aux=args.lambda_val_aux, v_targets=None,
                 )
                 lw.backward()
                 torch.nn.utils.clip_grad_norm_(wm.trainable_parameters(), 10.0)
@@ -990,6 +1008,7 @@ def run_training(args: argparse.Namespace) -> dict:
                         e_sa, h_sa, z_sa, p_sa, s_sa,
                         peer_G=peer_b, cons_batch=cons_b,
                         lambda_cons=args.lambda_cons, beta_cons=args.beta_cons,
+                        cons_adv_thresh=args.cons_adv_thresh,
                         n_drafts=args.arch_n_draft, n_rounds=args.arch_rounds,
                         horizon=args.imag_horizon, h_trace=min(8, args.imag_horizon),
                         s_particles=args.s_particles, gamma=cfg.gamma, lam=args.td_lambda,
@@ -1159,6 +1178,7 @@ def run_training(args: argparse.Namespace) -> dict:
                     horizon=args.imag_horizon, s_particles=args.s_particles,
                     beta_unc=args.beta_unc, lambda_load=args.lambda_load,
                     lambda_cons=args.lambda_cons, beta_cons=args.beta_cons,
+                    cons_adv_thresh=args.cons_adv_thresh,
                 )
                 g_live = live_actor.graph()
 
@@ -1415,7 +1435,7 @@ def run_training(args: argparse.Namespace) -> dict:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Strategy Critic v3.0.1 High-Capacity Trainer")
+    p = argparse.ArgumentParser(description="Strategy Critic v3.0.2 High-Capacity Trainer")
     p.add_argument("--env", type=str, default="LunarLanderContinuous-v3")
     p.add_argument("--mode", type=str, default="adam_only", choices=["adam_only", "architect_polish", "architect_only"])
     p.add_argument("--enable-gust", action="store_true")
@@ -1439,7 +1459,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--wm-train-horizon", type=int, default=4)
     p.add_argument("--wm-gamma", type=float, default=0.8)
     p.add_argument("--l-coord-weight", type=float, default=0.1)
-    p.add_argument("--lambda-idm", type=float, default=1.0)
+    p.add_argument("--lambda-idm", type=float, default=3.0)
     p.add_argument("--lambda-bt", type=float, default=1.0)
     p.add_argument("--lambda-val-aux", type=float, default=0.5)
     p.add_argument("--wm-ema-tau", type=float, default=0.99)
@@ -1453,12 +1473,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--v-slowreg", type=float, default=1.0)
     p.add_argument("--imag-horizon", type=int, default=5)
     p.add_argument("--s-particles", type=int, default=1)
-    p.add_argument("--beta-unc", type=float, default=0.5)
+    p.add_argument("--beta-unc", type=float, default=0.25)
     p.add_argument("--lambda-load", type=float, default=0.01)
 
     # Recalibrated Advantage-Weighted Real Consolidation (SPEAR/TSIL, 1-flag ablatable via --lambda-cons 0.0)
-    p.add_argument("--lambda-cons", type=float, default=0.5)
+    p.add_argument("--lambda-cons", type=float, default=0.20)
     p.add_argument("--beta-cons", type=float, default=0.5)
+    p.add_argument("--cons-adv-thresh", type=float, default=0.20)
     p.add_argument("--cons-batch-size", type=int, default=16)
     p.add_argument("--cons-seq-len", type=int, default=32)
     p.add_argument("--cons-recent-prob", type=float, default=0.5)
@@ -1494,7 +1515,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--critic-tau", type=float, default=0.98)
 
     p.add_argument("--pool-size", type=int, default=6)
-    p.add_argument("--n-opt", type=int, default=12)
+    p.add_argument("--n-opt", type=int, default=16)
     p.add_argument("--m-start", type=int, default=32)
 
     # Decoupled deployment + Seed-Free Archive
@@ -1523,7 +1544,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--wm-lr", type=float, default=1e-3)
     p.add_argument("--critic-lr", type=float, default=1e-3)
     p.add_argument("--arch-lr", type=float, default=3e-4)
-    p.add_argument("--live-lr", type=float, default=1e-3)
+    p.add_argument("--live-lr", type=float, default=2.5e-3)
 
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")

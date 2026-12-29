@@ -97,8 +97,8 @@ class StrategyGraph:
         return (self.K, self.U, self.E_out, self.E_in, self.b, self.A, self.B_w, self.S_g, self.S_u)
 
     def edge_matrix(self) -> torch.Tensor:
-        """Materialize low-rank transition matrix [B, M, M] = (E_out @ E_in^T) / sqrt(r_e)."""
-        scale = 1.0 / math.sqrt(max(1, self.edge_rank))
+        """Materialize low-rank transition matrix [B, M, M] = (E_out @ E_in^T) / r_e."""
+        scale = 1.0 / float(max(1, self.edge_rank))
         return torch.einsum("bir,bjr->bij", self.E_out, self.E_in) * scale
 
     def to(self, device: torch.device | str) -> "StrategyGraph":
@@ -311,11 +311,11 @@ class StrategyGraph:
         k_norm = self.K / self.K.norm(dim=-1, keepdim=True).clamp(min=1e-6)
         cos_sim = torch.einsum("bd,bjd->bj", x_norm, k_norm) / float(tau_r)
 
-        # Low-rank factorized transition bias: O(M * r_e)
+        # Low-rank factorized transition bias: O(M * r_e), scaled to match cos_sim range
         e_out_c = self.E_out.clamp(-2.5, 2.5)
         e_in_c = self.E_in.clamp(-2.5, 2.5)
         msg = torch.einsum("bi,bir->br", p_prev, e_out_c)
-        edge_bias = torch.einsum("br,bjr->bj", msg, e_in_c) / math.sqrt(max(1, self.edge_rank))
+        edge_bias = torch.einsum("br,bjr->bj", msg, e_in_c) / float(max(1, self.edge_rank))
 
         logits = cos_sim + edge_bias + self.b.clamp(-16.0, 0.0)
         p_dense = F.softmax(logits, dim=-1)

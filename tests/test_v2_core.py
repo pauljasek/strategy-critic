@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
-from envs_stoch import StratifiedEpisodeBuffer, build_episode_record, make_stoch_env, rollout_random_episode
+from envs_stoch import SequenceBatch, StratifiedEpisodeBuffer, build_episode_record, make_stoch_env, rollout_random_episode
 from popart import SymlogTwoHot
 from strategy_architect import (
     StrategyArchitect,
@@ -29,8 +29,10 @@ from strategy_graph import StrategyGraph, apply_graph_delta_diff
 from train_graph import (
     EliteEntry,
     build_parser,
+    build_rollout_frames_and_blame,
     policy_ucb_lcb,
     run_training,
+    sample_imagination_starts,
     ucb_lcb_select_challenger,
     ucb_lcb_update_elites_and_prune,
 )
@@ -466,4 +468,179 @@ def test_v3_0_1_grounding_and_spear_consolidation():
         horizon=5, beta_unc=0.5,
     )
     assert 0.0 <= m_im["topk_flip_rate"] <= 1.0
+
+
+def test_v3_0_2_math_and_gradient_fixes():
+    import numpy as np
+
+    torch.manual_seed(77)
+
+    # 1. SymlogTwoHot observed range masking blocks bin-100 (+22,025) FoG exploitation while preserving bimodal expectation
+    th = SymlogTwoHot(num_bins=101, vmin=-10.0, vmax=10.0)
+    th.update_range(torch.tensor([-100.0, 0.0, 250.0]))
+    adv_logits = torch.zeros(101)
+    adv_logits[100] = 50.0  # Extreme OOD bin-100 (+22,025) logit
+    v_masked = float(th.decode(adv_logits).item())
+    assert v_masked < 1500.0, f"Bin-100 FoG exploit not blocked! decoded={v_masked}"
+    p_mix = 0.8 * th.encode(torch.tensor(-100.0)) + 0.2 * th.encode(torch.tensor(0.0))
+    v_mix = float(th.decode(torch.log(p_mix.clamp(min=1e-12))).item())
+    assert abs(v_mix - (-80.0)) < 1.0, f"Range masking broke bimodal decoding: {v_mix}"
+
+    # 2. Terminal obs[L] receives direct non-zero reward/continuation/post gradient in compute_world_model_loss
+    wm = WorldModel(d_obs=8, d_act=2, d_e=16, simnorm_v=4, d_m=8, d_h=32, n_w=4, k_w=4, rew_bins=51)
+    assert isinstance(wm.bt_proj[0], nn.Linear) and wm.bt_proj[0].in_features == wm.d_h
+    B, T = 2, 6
+    obs_req = torch.randn(B, T, 8, requires_grad=True)
+    act = torch.zeros(B, T, 2)
+    rew = torch.zeros(B, T)
+    rew[:, T - 2] = -100.0  # Terminal reward on transition T-2 -> T-1
+    cont = torch.ones(B, T)
+    cont[:, T - 2] = 0.0
+    is_first = torch.zeros(B, T)
+    is_first[:, 0] = 1.0
+    is_valid_act = torch.ones(B, T)
+    is_valid_act[:, T - 1] = 0.0  # Terminal frame obs[T-1] has no valid action
+    rtg = torch.zeros(B, T)
+    syn_batch = SequenceBatch(
+        obs=obs_req, act=act, rew=rew, cont=cont, is_first=is_first, is_valid_act=is_valid_act, rtg=rtg
+    )
+    wm.zero_grad()
+    loss_term, _ = compute_world_model_loss(
+        wm, syn_batch, train_horizon=2, l_coord_weight=0.0, lambda_idm=0.0, lambda_bt=0.0, lambda_val_aux=0.0
+    )
+    loss_term.backward()
+    assert obs_req.grad is not None
+    term_grad_norm = float(obs_req.grad[:, T - 1].abs().sum().item())
+    assert term_grad_norm > 1e-6, f"Terminal frame obs[L] received zero gradient! norm={term_grad_norm}"
+
+    # 3. Per-head slowreg preserves 5-head ensemble diversity (does NOT collapse distinct heads into shared mean)
+    critic = ValueEnsembleCritic(d_z=24, d_hid=32, n_ens=4, num_bins=51)
+    with torch.no_grad():
+        for k, head in enumerate(critic.v_heads):
+            target_val = -80.0 if k < 2 else +80.0
+            head.out.bias.copy_(torch.log(critic.twohot.encode(torch.tensor(target_val)).clamp(min=1e-6)))
+    tgt = critic.make_target_copy()
+    opt_c = torch.optim.Adam(critic.parameters(), lr=1e-3)
+    z_dum = torch.randn(4, 10, 24)
+    r_dum = torch.zeros(4, 10)
+    c_dum = torch.ones(4, 10)
+    f_dum = torch.zeros(4, 10)
+    f_dum[:, 0] = 1.0
+    for _ in range(5):
+        lv, _, m_v = compute_value_critic_loss(
+            critic, tgt, z_dum, r_dum, c_dum, f_dum, gamma=0.99, lam=0.95, slowreg_weight=1.0
+        )
+        opt_c.zero_grad()
+        lv.backward()
+        opt_c.step()
+    assert m_v["v_ens_std"] > 20.0, f"Per-head slowreg collapsed ensemble diversity! v_ens_std={m_v['v_ens_std']}"
+
+    # 4. Exact SHAC/PWM G_0^lambda objective: zero future-step double-counting when r_0=10 and r_{1..4}=0, V=0
+    class _ConstStepWM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.d_e, self.d_h, self.d_z = 16, 32, 24
+            self.step_idx = 0
+
+        def imagine_step(self, e_t, h_t, a_t):
+            r = torch.full((e_t.shape[0],), 10.0 if self.step_idx == 0 else 0.0, device=e_t.device)
+            self.step_idx += 1
+            c = torch.ones(e_t.shape[0], device=e_t.device)
+            return e_t, h_t, torch.zeros(e_t.shape[0], self.d_z, device=e_t.device), r, c
+
+    zero_critic = ValueEnsembleCritic(d_z=24, d_hid=16, n_ens=2, num_bins=51)  # zero-init => V == 0
+    g_one = StrategyGraph.random_init(1, 8, d_z=24, d_a=2, top_k=4, edge_rank=4, node_mlp_rank=4, d_s=4)
+    j_val, _, _ = compute_imagination_objective(
+        _ConstStepWM(), zero_critic, g_one,
+        torch.zeros(1, 2, 16), torch.zeros(1, 2, 32), torch.zeros(1, 2, 24),
+        torch.zeros(1, 2, 8), torch.zeros(1, 2, 4),
+        horizon=5, gamma=0.99, lam=0.95, beta_unc=0.0, lambda_load=0.0,
+    )
+    assert abs(float(j_val.item()) - 10.0) < 1e-3, f"Expected G_0^lambda == 10.0 (no 1/H dilution), got {float(j_val.item())}"
+
+    # 5. L_cons uses full-episode rtg_seq to propagate +268 touchdown credit even when 32-step g_real < v_cur
+    neg_critic = ValueEnsembleCritic(d_z=24, d_hid=16, n_ens=2, num_bins=51)
+    with torch.no_grad():
+        for head in neg_critic.v_heads:
+            head.out.bias.copy_(torch.log(neg_critic.twohot.encode(torch.tensor(-50.0)).clamp(min=1e-6)))
+    neg_tgt = neg_critic.make_target_copy()
+    z_c = torch.randn(2, 12, 24)
+    a_c = torch.zeros(2, 12, 2)
+    r_c = torch.full((2, 12), -2.0)  # makes truncated g_real < v_cur (-50)
+    c_c = torch.ones(2, 12)
+    f_c = torch.zeros(2, 12)
+    f_c[:, 0] = 1.0
+    v_c = torch.ones(2, 12)
+    v_c[:, -1] = 0.0
+    rtg_hi = torch.full((2, 12), 268.0)
+    l_no_rtg, m_no = compute_consolidation_loss(
+        neg_critic, neg_tgt, g_one, z_c, a_c, r_c, c_c, f_c, v_c, warmup=0, positive_adv_only=True
+    )
+    l_with_rtg, m_hi = compute_consolidation_loss(
+        neg_critic, neg_tgt, g_one, z_c, a_c, r_c, c_c, f_c, v_c, rtg_seq=rtg_hi, warmup=0, positive_adv_only=True
+    )
+    # Mild positive advantage below adv_thresh=0.20 must be filtered out (prevents anchoring to mediocre hovers/crashes)
+    neg_critic.ret_scale.fill_(10.0)
+    rtg_mild = torch.full((2, 12), -49.5)  # adv=+0.5 vs ret_scale=10 => adv_norm=0.05 < 0.20
+    l_mild, m_mild = compute_consolidation_loss(
+        neg_critic, neg_tgt, g_one, z_c, a_c, r_c, c_c, f_c, v_c, rtg_seq=rtg_mild, warmup=0, positive_adv_only=True, adv_thresh=0.20
+    )
+    assert m_no["cons_pos_adv_frac"] == 0.0 and float(l_no_rtg.item()) == 0.0
+    assert m_mild["cons_pos_adv_frac"] == 0.0 and float(l_mild.item()) == 0.0
+    assert m_hi["cons_pos_adv_frac"] == 1.0 and float(l_with_rtg.item()) > 0.0
+
+    # 6. StrategyArchitect sees actual (A, B_w) weights (not just A_rms/B_rms scalars)
+    arch = StrategyArchitect(
+        d_z=24, d_a=2, m_max=16, edge_rank=4, node_mlp_rank=4, d_s=4,
+        d_model=32, n_heads=4, n_layers=1, k_ctx=8, k_edit=3,
+    )
+    g_a = StrategyGraph.random_init(1, 16, d_z=24, d_a=2, top_k=4, edge_rank=4, node_mlp_rank=4, d_s=4)
+    g_a = StrategyGraph(
+        K=g_a.K, U=g_a.U, E_out=g_a.E_out, E_in=g_a.E_in, b=g_a.b,
+        A=torch.randn_like(g_a.A) * 0.5, B_w=torch.randn_like(g_a.B_w) * 0.5,
+        S_g=g_a.S_g, S_u=g_a.S_u, top_k=4,
+    )
+    # Negate A and B_w: identical RMS norms, flipped feature signs!
+    g_b = StrategyGraph(
+        K=g_a.K.clone(), U=g_a.U.clone(), E_out=g_a.E_out.clone(), E_in=g_a.E_in.clone(), b=g_a.b.clone(),
+        A=-g_a.A.clone(), B_w=-g_a.B_w.clone(),
+        S_g=g_a.S_g.clone(), S_u=g_a.S_u.clone(), top_k=4,
+    )
+    rf = torch.randn(1, 8, 24 + 2 + 2)
+    rm = torch.ones(1, 8)
+    occ = torch.full((1, 16), 1.0 / 16.0)
+    nb = torch.randn(1, 16)
+    eb = torch.randn(1, 16, 16)
+    out_a, _, _, _, _ = arch.forward_stochastic(g_a, rf, rm, occ=occ, node_blame=nb, edge_blame=eb, deterministic=True)
+    out_b, _, _, _, _ = arch.forward_stochastic(g_b, rf, rm, occ=occ, node_blame=nb, edge_blame=eb, deterministic=True)
+    diff_u = float((out_a.U - out_b.U).abs().max().item())
+    assert diff_u > 1e-4, f"StrategyArchitect is blind to (A, B_w) signs with identical RMS! diff_u={diff_u}"
+
+    # 7. Full-episode blame & tail-preserving Perceiver frames on long (100-step > max_len=64) episodes
+    L_long = 100
+    obs_l = [np.zeros(8, dtype=np.float32) for _ in range(L_long + 1)]
+    act_l = [np.zeros(2, dtype=np.float32) for _ in range(L_long)]
+    rew_l = [0.0] * (L_long - 1) + [100.0]
+    cont_l = [1.0] * (L_long - 1) + [0.0]
+    ep_long = build_episode_record(obs_l, act_l, rew_l, cont_l, policy_id=1, iteration=1, terminated=True)
+    frames, fmask, blame = build_rollout_frames_and_blame(
+        wm, zero_critic, zero_critic, g_a, [ep_long], max_len=64, gamma=0.99, lam=0.95
+    )
+    assert frames.shape == (1, 64, 24 + 2 + 2)
+    # Last Perceiver frame must contain the terminal +100 reward (normalized by ret_scale -> clamped at +5.0)
+    assert float(frames[0, -1, 24 + 2].item()) > 1.0, "Terminal +100 reward was truncated from Perceiver frames!"
+    # NodeBlame must reflect positive return from step 99 (not 0.0 from steps 0..63!)
+    assert float(blame["node_blame"].max().item()) > 10.0, "Full-episode NodeBlame missed late +100 touchdown!"
+
+    # 8. sample_imagination_starts handles buffers with short episodes & terminal frames cleanly
+    buf_short = StratifiedEpisodeBuffer(max_episodes=8, seed=1)
+    for _ in range(4):
+        obs_s = [np.zeros(8, dtype=np.float32) for _ in range(5)]
+        act_s = [np.zeros(2, dtype=np.float32) for _ in range(4)]
+        rew_s = [0.0, 0.0, 0.0, -100.0]
+        cont_s = [1.0, 1.0, 1.0, 0.0]
+        buf_short.add_episode(build_episode_record(obs_s, act_s, rew_s, cont_s, terminated=True))
+    e_s, h_s, z_s, p_s, s_s = sample_imagination_starts(buf_short, wm, g_a, m_start=8, tail_frac=1.0)
+    assert e_s.shape == (1, 8, 16) and torch.isfinite(z_s).all() and torch.isfinite(p_s).all()
+
 
