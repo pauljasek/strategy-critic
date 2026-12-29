@@ -34,7 +34,13 @@ from envs_stoch import (
     rollout_random_episode,
     scale_action_to_env,
 )
-from strategy_architect import StrategyArchitect, compute_awr_loss
+from strategy_architect import (
+    StrategyArchitect,
+    build_imagined_trace,
+    compute_architect_j_imag_loss,
+    compute_awr_loss,
+    generate_architect_candidates,
+)
 from strategy_critic import (
     PopArtTQCCritic,
     compute_critic_loss,
@@ -351,12 +357,17 @@ def run_training(args: argparse.Namespace) -> dict:
     ).to(device)
     target_critic = critic.make_target_copy()
 
-    use_arch = args.mode == "architect_polish"
+    is_arch_only = args.mode == "architect_only"
+    is_arch_polish = args.mode == "architect_polish"
+    use_arch = is_arch_only or is_arch_polish
     architect: StrategyArchitect | None = None
     opt_arch: torch.optim.Optimizer | None = None
     if use_arch:
         architect = StrategyArchitect(wm.d_z, cfg.d_act, m_max, d_model=args.d_a).to(device)
-        opt_arch = torch.optim.Adam(architect.parameters(), lr=args.arch_lr)
+        opt_arch = torch.optim.Adam(
+            architect.parameters(),
+            lr=args.arch_j_lr if is_arch_only else args.arch_lr,
+        )
 
     opt_wm = torch.optim.Adam(wm.parameters(), lr=args.wm_lr)
     opt_critic = torch.optim.Adam([p for p in critic.parameters() if p.requires_grad], lr=args.critic_lr)
@@ -365,7 +376,9 @@ def run_training(args: argparse.Namespace) -> dict:
     elites: list[EliteEntry] = []
     awr_queue: list[AWRPair] = []
     policy_graphs: dict[int, StrategyGraph] = {}
-    winner_counts: dict[str, int] = {"incumbent": 0, "adam": 0, "arch_raw": 0, "arch_polish": 0}
+    winner_counts: dict[str, int] = {
+        "incumbent": 0, "adam": 0, "arch_raw": 0, "arch_polish": 0, "arch_elite": 0, "arch_rand": 0
+    }
     next_policy_id = 1
     total_env_steps = 0
     history: list[dict] = []
@@ -585,9 +598,102 @@ def run_training(args: argparse.Namespace) -> dict:
                     y_real, critic.all_popart_layers(target_critic), sync_peers=[target_critic.ret_popart]
                 )
 
-            # 3. Pure AWR update on A_phi (if enabled and verified improvements exist)
+            def _pad_and_stack_traces(
+                flist: list[torch.Tensor], mlist: list[torch.Tensor]
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                t_max = max(f.shape[1] for f in flist)
+                d_f = flist[0].shape[-1]
+                f_out = torch.zeros(len(flist), t_max, d_f, device=device, dtype=flist[0].dtype)
+                m_out = torch.zeros(len(flist), t_max, device=device, dtype=mlist[0].dtype)
+                for idx_t, (ft, mt) in enumerate(zip(flist, mlist)):
+                    L_t = ft.shape[1]
+                    f_out[idx_t, :L_t] = ft[0]
+                    m_out[idx_t, :L_t] = mt[0]
+                return f_out, m_out
+
+            # 3. Update A_phi (either J_imag hyper-actor in architect_only, or pure AWR in architect_polish)
             awr_loss_val = 0.0
-            if use_arch and architect is not None and opt_arch is not None and awr_queue:
+            arch_j_m: dict[str, float] = {}
+            gen_m: dict[str, float] = {}
+
+            if is_arch_only and architect is not None and opt_arch is not None:
+                architect.train()
+                critic.eval()
+                wm.eval()
+                for _ in range(args.arch_j_steps):
+                    b_p = args.arch_b_parent
+                    p_graphs: list[StrategyGraph] = []
+                    p_is_elite: list[bool] = []
+                    p_eps: list[EpisodeRecord | None] = []
+                    for bi in range(b_p):
+                        use_el = bool(elites) and (bi == 0 or random.random() < 0.72)
+                        if use_el:
+                            el = random.choice(elites)
+                            p_graphs.append(el.graph.to(device))
+                            p_is_elite.append(True)
+                            p_eps.append(random.choice(el.episodes) if el.episodes else None)
+                        else:
+                            na = random.randint(2, m_max)
+                            p_graphs.append(StrategyGraph.random_init(1, m_max, wm.d_z, cfg.d_act, n_active=na, device=device))
+                            p_is_elite.append(False)
+                            p_eps.append(None)
+
+                    g_par_b = StrategyGraph.cat(p_graphs)
+                    peer_b = (
+                        StrategyGraph.cat([random.choice(elites).graph for _ in range(b_p)]).to(device)
+                        if len(elites) >= 2
+                        else None
+                    )
+                    # Fresh resampled M_start start states & prior particles on every A_phi gradient step
+                    e_s_a, h_s_a, z_s_a, p_s_a = sample_imagination_starts(
+                        buf, wm, critic, g_par_b, m_start=args.m_start, device=device
+                    )
+                    flist, mlist = [], []
+                    for bi in range(b_p):
+                        if p_is_elite[bi] and p_eps[bi] is not None:
+                            fb, mb = build_rollout_frames(
+                                wm, critic, g_par_b.slice_single(bi), [p_eps[bi]], device=device
+                            )
+                        else:
+                            fb, mb = build_imagined_trace(
+                                wm, critic, g_par_b.slice_single(bi),
+                                e_s_a[bi : bi + 1], h_s_a[bi : bi + 1], z_s_a[bi : bi + 1], p_s_a[bi : bi + 1],
+                                h_trace=args.imag_horizon,
+                            )
+                        flist.append(fb)
+                        mlist.append(mb)
+                    fr_b, fm_b = _pad_and_stack_traces(flist, mlist)
+
+                    opt_arch.zero_grad()
+                    l_arch, arch_j_m = compute_architect_j_imag_loss(
+                        architect, wm, critic, g_par_b, fr_b, fm_b, e_s_a, h_s_a, z_s_a, p_s_a,
+                        peer_G=peer_b, n_drafts=args.arch_n_draft, n_rounds=args.arch_rounds,
+                        horizon=args.imag_horizon, h_trace=args.imag_horizon,
+                        s_particles=args.s_particles, gamma=cfg.gamma,
+                        alpha_cvar=args.alpha_cvar, beta_unc=args.beta_unc,
+                        lambda_pars=args.lambda_pars, alpha_ent=args.alpha_ent,
+                        lambda_div=args.lambda_div, lambda_ov=args.lambda_ov,
+                    )
+                    if args.arch_awr_weight > 0.0 and awr_queue:
+                        s_ret_now = max(float(critic.ret_popart.scale.item()), 1e-2)
+                        k_b = min(4, len(awr_queue))
+                        pairs = random.sample(awr_queue, k_b)
+                        gp_w = StrategyGraph.cat([p.parent_graph for p in pairs]).to(device)
+                        fr_w, fm_w = build_rollout_frames(wm, critic, gp_w, [p.parent_ep for p in pairs], device=device)
+                        wz, wa, wf, wv = pack_winner_episodes(wm, [p.winner_ep for p in pairs], device=device)
+                        advs = torch.tensor([p.advantage / s_ret_now for p in pairs], device=device, dtype=torch.float32)
+                        weights = torch.exp((advs / 0.5).clamp(-2.0, 3.0))
+                        l_awr, m_awr = compute_awr_loss(
+                            architect, gp_w, fr_w, fm_w, wz, wa, wf, wv, weights, lambda_pars=args.lambda_pars
+                        )
+                        l_arch = l_arch + args.arch_awr_weight * l_awr
+                        awr_loss_val = m_awr["l_awr"]
+
+                    l_arch.backward()
+                    torch.nn.utils.clip_grad_norm_(architect.parameters(), 1.0)
+                    opt_arch.step()
+
+            elif is_arch_polish and architect is not None and opt_arch is not None and awr_queue:
                 architect.train()
                 critic.eval()
                 s_ret_now = max(float(critic.ret_popart.scale.item()), 1e-2)
@@ -616,98 +722,163 @@ def run_training(args: argparse.Namespace) -> dict:
                     opt_arch.step()
                     awr_loss_val = m_awr["l_awr"]
 
-            # 4. Candidate Generation (12-slot pool; mixed 6 clean Adam + 6 A_phi in architect_polish!)
+            # 4. Candidate Generation
             critic.eval()
             n_pool = args.pool_size
-            n_adam = n_pool if not use_arch else (n_pool // 2)
-            n_arch = n_pool - n_adam
-            n_act_grid = np.linspace(2, m_max, num=max(2, n_pool)).round().astype(int).tolist()
+            cand_graphs: list[StrategyGraph] = []
+            cand_scores: list[float] = []
+            cand_sources: list[str] = []
+            cand_parents: list[EliteEntry | None] = []
 
-            adam_seeds: list[StrategyGraph] = []
-            adam_parents: list[EliteEntry | None] = []
-            for idx_a in range(n_adam):
-                if elites and idx_a < min(len(elites), max(1, n_adam // 2)):
-                    el = elites[idx_a % len(elites)]
-                    adam_seeds.append(el.graph.to(device))
-                    adam_parents.append(el)
-                else:
-                    na = int(n_act_grid[idx_a % len(n_act_grid)])
-                    adam_seeds.append(StrategyGraph.random_init(1, m_max, wm.d_z, cfg.d_act, n_active=na, device=device))
-                    adam_parents.append(None)
-
-            adam_seed_batch = StrategyGraph.cat(adam_seeds)
-            e_s, h_s, z_s, p_s = sample_imagination_starts(
-                buf, wm, critic, adam_seed_batch, m_start=args.m_start, device=device
-            )
-            adam_out, adam_scores = optimize_graphs_adam(
-                wm, critic, adam_seed_batch, e_s, h_s, z_s, p_s,
-                n_steps=args.n_opt, lr=args.adam_opt_lr, gamma=cfg.gamma,
-                horizon=args.imag_horizon, s_particles=args.s_particles,
-                alpha_cvar=args.alpha_cvar, lambda_pars=args.lambda_pars,
-            )
-
-            cand_graphs: list[StrategyGraph] = [adam_out.slice_single(i).to("cpu") for i in range(n_adam)]
-            cand_scores: list[float] = [float(adam_scores[i].item()) for i in range(n_adam)]
-            cand_sources: list[str] = ["adam"] * n_adam
-            cand_parents: list[EliteEntry | None] = list(adam_parents)
-
-            if use_arch and architect is not None and n_arch > 0:
-                architect.eval()
-                arch_seeds: list[StrategyGraph] = []
-                arch_eps: list[EpisodeRecord] = []
-                arch_pars: list[EliteEntry | None] = []
-                for idx_r in range(n_arch):
-                    if elites and idx_r < min(len(elites), max(1, n_arch - 1)):
-                        el = elites[idx_r % len(elites)]
-                        arch_seeds.append(el.graph.to(device))
-                        arch_eps.append(random.choice(el.episodes) if el.episodes else buf.sample_episodes(1)[0])
-                        arch_pars.append(el)
+            if is_arch_only and architect is not None:
+                # Zero post-generation Adam! Pure forward-only 1..R round stochastic drafts
+                n_gen_p = max(1, n_pool // max(1, args.arch_n_draft))
+                gen_p_graphs: list[StrategyGraph] = []
+                gen_p_sources: list[str] = []
+                gen_p_elites: list[EliteEntry | None] = []
+                gen_p_eps: list[EpisodeRecord | None] = []
+                for pi in range(n_gen_p):
+                    if elites and pi < max(1, n_gen_p - 1):
+                        el = elites[pi % len(elites)]
+                        gen_p_graphs.append(el.graph.to(device))
+                        gen_p_sources.append("arch_elite")
+                        gen_p_elites.append(el)
+                        gen_p_eps.append(random.choice(el.episodes) if el.episodes else None)
                     else:
-                        na = int(n_act_grid[(n_adam + idx_r) % len(n_act_grid)])
-                        arch_seeds.append(StrategyGraph.random_init(1, m_max, wm.d_z, cfg.d_act, n_active=na, device=device))
-                        arch_eps.append(buf.sample_episodes(1)[0])
-                        arch_pars.append(None)
-                arch_seed_b = StrategyGraph.cat(arch_seeds)
-                peer_b = (
-                    StrategyGraph.cat([random.choice(elites).graph for _ in range(n_arch)]).to(device)
+                        na = random.randint(2, m_max)
+                        gen_p_graphs.append(StrategyGraph.random_init(1, m_max, wm.d_z, cfg.d_act, n_active=na, device=device))
+                        gen_p_sources.append("arch_rand")
+                        gen_p_elites.append(None)
+                        gen_p_eps.append(None)
+
+                g_gen_b = StrategyGraph.cat(gen_p_graphs)
+                peer_gen = (
+                    StrategyGraph.cat([random.choice(elites).graph for _ in range(n_gen_p)]).to(device)
                     if len(elites) >= 2
                     else None
                 )
-                with torch.no_grad():
-                    fr_g, fm_g = build_rollout_frames(wm, critic, arch_seed_b, arch_eps, device=device)
-                    arch_drafts = architect(arch_seed_b, fr_g, fm_g, peer_G=peer_b)
-
-                # Half raw A_phi drafts + half full n_opt Adam-polished A_phi drafts
-                n_raw = n_arch // 2
-                n_pol = n_arch - n_raw
-                e_a, h_a, z_a, p_a = sample_imagination_starts(
-                    buf, wm, critic, arch_drafts, m_start=args.m_start, device=device
+                e_g, h_g, z_g, p_g = sample_imagination_starts(
+                    buf, wm, critic, g_gen_b, m_start=args.m_start, device=device
                 )
-                if n_raw > 0:
-                    raw_sub = StrategyGraph.cat([arch_drafts.slice_single(i) for i in range(n_raw)])
-                    raw_out, raw_sc = optimize_graphs_adam(
-                        wm, critic, raw_sub, e_a[:n_raw], h_a[:n_raw], z_a[:n_raw], p_a[:n_raw],
-                        n_steps=0, gamma=cfg.gamma, horizon=args.imag_horizon,
-                        s_particles=args.s_particles, alpha_cvar=args.alpha_cvar, lambda_pars=args.lambda_pars,
+                flist_g, mlist_g = [], []
+                for pi in range(n_gen_p):
+                    if gen_p_eps[pi] is not None:
+                        fb, mb = build_rollout_frames(
+                            wm, critic, g_gen_b.slice_single(pi), [gen_p_eps[pi]], device=device
+                        )
+                    else:
+                        fb, mb = build_imagined_trace(
+                            wm, critic, g_gen_b.slice_single(pi),
+                            e_g[pi : pi + 1], h_g[pi : pi + 1], z_g[pi : pi + 1], p_g[pi : pi + 1],
+                            h_trace=args.imag_horizon,
+                        )
+                    flist_g.append(fb)
+                    mlist_g.append(mb)
+                fr_gen, fm_gen = _pad_and_stack_traces(flist_g, mlist_g)
+
+                gen_out, gen_scores, gen_m = generate_architect_candidates(
+                    architect, wm, critic, g_gen_b, fr_gen, fm_gen, e_g, h_g, z_g, p_g,
+                    peer_G=peer_gen, n_drafts=args.arch_n_draft, n_rounds=args.arch_rounds,
+                    horizon=args.imag_horizon, h_trace=args.imag_horizon,
+                    s_particles=args.s_particles, gamma=cfg.gamma,
+                    alpha_cvar=args.alpha_cvar, beta_unc=args.beta_unc, lambda_pars=args.lambda_pars,
+                )
+                for pi in range(n_gen_p):
+                    for di in range(args.arch_n_draft):
+                        flat_i = pi * args.arch_n_draft + di
+                        cand_graphs.append(gen_out.slice_single(flat_i).to("cpu"))
+                        cand_scores.append(float(gen_scores[flat_i].item()))
+                        cand_sources.append(gen_p_sources[pi])
+                        cand_parents.append(gen_p_elites[pi])
+            else:
+                n_adam = n_pool if not is_arch_polish else (n_pool // 2)
+                n_arch = n_pool - n_adam
+                n_act_grid = np.linspace(2, m_max, num=max(2, n_pool)).round().astype(int).tolist()
+
+                adam_seeds: list[StrategyGraph] = []
+                adam_parents: list[EliteEntry | None] = []
+                for idx_a in range(n_adam):
+                    if elites and idx_a < min(len(elites), max(1, n_adam // 2)):
+                        el = elites[idx_a % len(elites)]
+                        adam_seeds.append(el.graph.to(device))
+                        adam_parents.append(el)
+                    else:
+                        na = int(n_act_grid[idx_a % len(n_act_grid)])
+                        adam_seeds.append(StrategyGraph.random_init(1, m_max, wm.d_z, cfg.d_act, n_active=na, device=device))
+                        adam_parents.append(None)
+
+                adam_seed_batch = StrategyGraph.cat(adam_seeds)
+                e_s, h_s, z_s, p_s = sample_imagination_starts(
+                    buf, wm, critic, adam_seed_batch, m_start=args.m_start, device=device
+                )
+                adam_out, adam_scores = optimize_graphs_adam(
+                    wm, critic, adam_seed_batch, e_s, h_s, z_s, p_s,
+                    n_steps=args.n_opt, lr=args.adam_opt_lr, gamma=cfg.gamma,
+                    horizon=args.imag_horizon, s_particles=args.s_particles,
+                    alpha_cvar=args.alpha_cvar, lambda_pars=args.lambda_pars,
+                )
+
+                cand_graphs = [adam_out.slice_single(i).to("cpu") for i in range(n_adam)]
+                cand_scores = [float(adam_scores[i].item()) for i in range(n_adam)]
+                cand_sources = ["adam"] * n_adam
+                cand_parents = list(adam_parents)
+
+                if is_arch_polish and architect is not None and n_arch > 0:
+                    architect.eval()
+                    arch_seeds: list[StrategyGraph] = []
+                    arch_eps: list[EpisodeRecord] = []
+                    arch_pars: list[EliteEntry | None] = []
+                    for idx_r in range(n_arch):
+                        if elites and idx_r < min(len(elites), max(1, n_arch - 1)):
+                            el = elites[idx_r % len(elites)]
+                            arch_seeds.append(el.graph.to(device))
+                            arch_eps.append(random.choice(el.episodes) if el.episodes else buf.sample_episodes(1)[0])
+                            arch_pars.append(el)
+                        else:
+                            na = int(n_act_grid[(n_adam + idx_r) % len(n_act_grid)])
+                            arch_seeds.append(StrategyGraph.random_init(1, m_max, wm.d_z, cfg.d_act, n_active=na, device=device))
+                            arch_eps.append(buf.sample_episodes(1)[0])
+                            arch_pars.append(None)
+                    arch_seed_b = StrategyGraph.cat(arch_seeds)
+                    peer_b = (
+                        StrategyGraph.cat([random.choice(elites).graph for _ in range(n_arch)]).to(device)
+                        if len(elites) >= 2
+                        else None
                     )
-                    for i in range(n_raw):
-                        cand_graphs.append(raw_out.slice_single(i).to("cpu"))
-                        cand_scores.append(float(raw_sc[i].item()))
-                        cand_sources.append("arch_raw")
-                        cand_parents.append(arch_pars[i])
-                if n_pol > 0:
-                    pol_sub = StrategyGraph.cat([arch_drafts.slice_single(n_raw + i) for i in range(n_pol)])
-                    pol_out, pol_sc = optimize_graphs_adam(
-                        wm, critic, pol_sub, e_a[n_raw:], h_a[n_raw:], z_a[n_raw:], p_a[n_raw:],
-                        n_steps=args.n_opt, lr=args.adam_opt_lr, gamma=cfg.gamma,
-                        horizon=args.imag_horizon, s_particles=args.s_particles,
-                        alpha_cvar=args.alpha_cvar, lambda_pars=args.lambda_pars,
+                    with torch.no_grad():
+                        fr_g, fm_g = build_rollout_frames(wm, critic, arch_seed_b, arch_eps, device=device)
+                        arch_drafts = architect(arch_seed_b, fr_g, fm_g, peer_G=peer_b, deterministic=True)
+
+                    n_raw = n_arch // 2
+                    n_pol = n_arch - n_raw
+                    e_a, h_a, z_a, p_a = sample_imagination_starts(
+                        buf, wm, critic, arch_drafts, m_start=args.m_start, device=device
                     )
-                    for i in range(n_pol):
-                        cand_graphs.append(pol_out.slice_single(i).to("cpu"))
-                        cand_scores.append(float(pol_sc[i].item()))
-                        cand_sources.append("arch_polish")
-                        cand_parents.append(arch_pars[n_raw + i])
+                    if n_raw > 0:
+                        raw_sub = StrategyGraph.cat([arch_drafts.slice_single(i) for i in range(n_raw)])
+                        raw_out, raw_sc = optimize_graphs_adam(
+                            wm, critic, raw_sub, e_a[:n_raw], h_a[:n_raw], z_a[:n_raw], p_a[:n_raw],
+                            n_steps=0, gamma=cfg.gamma, horizon=args.imag_horizon,
+                            s_particles=args.s_particles, alpha_cvar=args.alpha_cvar, lambda_pars=args.lambda_pars,
+                        )
+                        for i in range(n_raw):
+                            cand_graphs.append(raw_out.slice_single(i).to("cpu"))
+                            cand_scores.append(float(raw_sc[i].item()))
+                            cand_sources.append("arch_raw")
+                            cand_parents.append(arch_pars[i])
+                    if n_pol > 0:
+                        pol_sub = StrategyGraph.cat([arch_drafts.slice_single(n_raw + i) for i in range(n_pol)])
+                        pol_out, pol_sc = optimize_graphs_adam(
+                            wm, critic, pol_sub, e_a[n_raw:], h_a[n_raw:], z_a[n_raw:], p_a[n_raw:],
+                            n_steps=args.n_opt, lr=args.adam_opt_lr, gamma=cfg.gamma,
+                            horizon=args.imag_horizon, s_particles=args.s_particles,
+                            alpha_cvar=args.alpha_cvar, lambda_pars=args.lambda_pars,
+                        )
+                        for i in range(n_pol):
+                            cand_graphs.append(pol_out.slice_single(i).to("cpu"))
+                            cand_scores.append(float(pol_sc[i].item()))
+                            cand_sources.append("arch_polish")
+                            cand_parents.append(arch_pars[n_raw + i])
 
             # 5. Lean 8 eps/iter Single-Stream Rollout Budget
             sel_idx = select_diverse_top_k(wm, buf, cand_graphs, cand_scores, k=args.screen_eps, device=device)
@@ -872,14 +1043,26 @@ def run_training(args: argparse.Namespace) -> dict:
                 "l_awr": round(awr_loss_val, 4),
                 "ret_scale": round(cr_m.get("ret_scale", 1.0), 2),
                 "buf_eps": len(buf),
+                "arch_j_imag": round(arch_j_m["arch_j_imag"], 4) if is_arch_only and "arch_j_imag" in arch_j_m else None,
+                "r_improve": round(arch_j_m["r_improve"], 4) if is_arch_only and "r_improve" in arch_j_m else None,
+                "draft_act_rms": round(arch_j_m["draft_act_rms"], 4) if is_arch_only and "draft_act_rms" in arch_j_m else None,
+                "arch_log_std": round(arch_j_m["arch_log_std"], 3) if is_arch_only and "arch_log_std" in arch_j_m else None,
+                "arch_ov": round(arch_j_m["arch_ov"], 5) if is_arch_only and "arch_ov" in arch_j_m else None,
+                "best_round": round(gen_m["best_round"], 2) if is_arch_only and "best_round" in gen_m else None,
             }
             history.append(row)
             id_s = "    -  " if id_eval is None else f"{id_eval:7.1f}"
             ood_s = "    -  " if ood_eval is None else f"{ood_eval:7.1f}"
+            arch_s = ""
+            if is_arch_only and row["arch_j_imag"] is not None:
+                arch_s = (
+                    f" j={row['arch_j_imag']:+.3f} rimp={row['r_improve']:+.3f} "
+                    f"rms={row['draft_act_rms']:.3f} lstd={row['arch_log_std']:+.2f} br={row['best_round']:.2f}"
+                )
             print(
                 f"it={it:3d} steps={total_env_steps:6d} scr={row['screen_best']:7.1f} elite={row['elite_return']:7.1f} "
                 f"id15={id_s} ood20={ood_s} src={iter_winner_src:11s} nodes={row['eff_nodes']:.1f} "
-                f"dyn={row['l_dyn']:.3f} kl={row['raw_kl']:4.1f} m={row['m_rms']:.2f} dt={row['elapsed_s']:.1f}s",
+                f"dyn={row['l_dyn']:.3f} kl={row['raw_kl']:4.1f} m={row['m_rms']:.2f}{arch_s} dt={row['elapsed_s']:.1f}s",
                 flush=True,
             )
 
@@ -903,7 +1086,7 @@ def run_training(args: argparse.Namespace) -> dict:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Strategy Critic v2 Minimal Core Trainer")
     p.add_argument("--env", type=str, default="LunarLanderContinuous-v3")
-    p.add_argument("--mode", type=str, default="adam_only", choices=["adam_only", "architect_polish"])
+    p.add_argument("--mode", type=str, default="adam_only", choices=["adam_only", "architect_polish", "architect_only"])
     p.add_argument("--enable-gust", action="store_true")
     p.add_argument("--max-episode-steps", type=int, default=None)
 
@@ -927,6 +1110,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--critic-steps", type=int, default=25)
     p.add_argument("--critic-batch-size", type=int, default=64)
     p.add_argument("--arch-steps", type=int, default=8)
+    p.add_argument("--arch-j-steps", type=int, default=6)
+    p.add_argument("--arch-b-parent", type=int, default=2)
+    p.add_argument("--arch-n-draft", type=int, default=4)
+    p.add_argument("--arch-rounds", type=int, default=2)
+    p.add_argument("--arch-j-lr", type=float, default=1e-4)
+    p.add_argument("--alpha-ent", type=float, default=1e-3)
+    p.add_argument("--lambda-div", type=float, default=0.02)
+    p.add_argument("--lambda-ov", type=float, default=1e-3)
+    p.add_argument("--beta-unc", type=float, default=0.0)
+    p.add_argument("--arch-awr-weight", type=float, default=0.0)
     p.add_argument("--pool-size", type=int, default=12)
     p.add_argument("--n-opt", type=int, default=12)
     p.add_argument("--m-start", type=int, default=8)

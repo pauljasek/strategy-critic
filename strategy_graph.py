@@ -237,3 +237,59 @@ class StrategyGraph:
             E=d["E"].to(device),
             b=d["b"].to(device),
         )
+
+
+def st_clamp(x: torch.Tensor, lo: float, hi: float) -> torch.Tensor:
+    """Straight-through clamp: exact forward bounds [lo, hi] with unit gradient everywhere."""
+    return x + (x.clamp(lo, hi) - x).detach()
+
+
+def apply_graph_delta_diff(
+    G_parent: StrategyGraph,
+    dK_raw: torch.Tensor,
+    dU_raw: torch.Tensor,
+    dE_raw: torch.Tensor,
+    db_raw: torch.Tensor,
+    gate: torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    scales: tuple[float, float, float, float] = (0.5, 2.0, 1.5, 4.0),
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Differentiable tangent-space + straight-through bounded residual update on StrategyGraph.
+
+    Preserves exact forward bounds with stored graphs (||K||=1, U in [-4,4], E in [-2.5,2.5],
+    b in [-8,0] with b.max()==0) and finite gradients everywhere, returning (K, U, E, b, ov_loss).
+    """
+    sk, su, se, sb = scales
+    dK, dU, dE, db = sk * dK_raw, su * dU_raw, se * dE_raw, sb * db_raw
+
+    if isinstance(gate, tuple):
+        g_K, g_U, g_E, g_b = gate
+    else:
+        g_K = g_U = g_E = g_b = gate
+
+    g_K_u = g_K.unsqueeze(-1) if g_K.ndim == 2 else g_K
+    g_U_u = g_U.unsqueeze(-1) if g_U.ndim == 2 else g_U
+    g_E_mat = (0.5 * (g_E.unsqueeze(-1) + g_E.unsqueeze(-2))) if g_E.ndim == 2 else g_E
+
+    # Tangent-plane update on K: ||K_p + gate * dK_tan||^2 = 1 + ||gate * dK_tan||^2 >= 1
+    dot = (dK * G_parent.K).sum(dim=-1, keepdim=True)
+    dK_tan = dK - dot * G_parent.K
+    K_new = F.normalize(G_parent.K + g_K_u * dK_tan, dim=-1, eps=1e-6)
+
+    # Pre-clamp raw tensors (used for soft overshoot penalty)
+    U_raw = G_parent.U + g_U_u * dU
+    E_raw = G_parent.E + g_E_mat * dE
+    b_pre = G_parent.b + g_b * db
+    b_shifted = b_pre - b_pre.max(dim=-1, keepdim=True).values
+
+    # Exact forward bounds with straight-through gradients
+    U_new = st_clamp(U_raw, -4.0, 4.0)
+    E_new = st_clamp(E_raw, -2.5, 2.5)
+    b_new = st_clamp(b_shifted, -8.0, 0.0)
+
+    ov_loss = (
+        F.relu(U_raw.abs() - 4.0).pow(2).mean()
+        + F.relu(E_raw.abs() - 2.5).pow(2).mean()
+        + F.relu(-8.0 - b_shifted).pow(2).mean()
+    )
+    return K_new, U_new, E_new, b_new, ov_loss
+

@@ -87,15 +87,20 @@ class PopArtTQCCritic(nn.Module):
         _, q_real = self.forward_quantiles(z, a)
         return q_real.mean(dim=(-2, -1))
 
-    def q_agg(self, z: torch.Tensor, a: torch.Tensor, alpha_cvar: float = 1.0) -> torch.Tensor:
-        """Mean (alpha_cvar >= 1.0) or bottom-alpha CVaR over pooled ensemble quantiles."""
-        _, q_real = self.forward_quantiles(z, a)
+    def q_agg(self, z: torch.Tensor, a: torch.Tensor, alpha_cvar: float = 1.0, beta_unc: float = 0.0) -> torch.Tensor:
+        """Mean (alpha_cvar >= 1.0) or bottom-alpha CVaR over pooled quantiles, minus optional beta_unc * std(Q_ens)."""
+        _, q_real = self.forward_quantiles(z, a)  # [B, N_ens, K_q]
         flat = q_real.reshape(q_real.shape[0], -1)  # [B, N_ens * K_q]
         if alpha_cvar >= 0.999:
-            return flat.mean(dim=-1)
-        k_keep = max(1, int(round(float(alpha_cvar) * flat.shape[-1])))
-        sorted_q, _ = torch.sort(flat, dim=-1)
-        return sorted_q[:, :k_keep].mean(dim=-1)
+            val = flat.mean(dim=-1)
+        else:
+            k_keep = max(1, int(round(float(alpha_cvar) * flat.shape[-1])))
+            sorted_q, _ = torch.sort(flat, dim=-1)
+            val = sorted_q[:, :k_keep].mean(dim=-1)
+        if beta_unc > 0.0 and self.n_ens > 1:
+            ens_means = q_real.mean(dim=-1)  # [B, N_ens]
+            val = val - float(beta_unc) * ens_means.std(dim=-1, unbiased=False)
+        return val
 
     def v_value(self, z: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         v_norm = self.v_head(z).squeeze(-1)
@@ -214,6 +219,7 @@ def compute_imagination_objective(
     horizon: int = 4,
     s_particles: int = 4,
     alpha_cvar: float = 1.0,
+    beta_unc: float = 0.0,
     lambda_pars: float = 0.005,
     tau_r: float = 0.2,
 ) -> tuple[torch.Tensor, dict[str, float]]:
@@ -240,7 +246,7 @@ def compute_imagination_objective(
 
     # h = 0: exact real start state (zero world-model error)
     a_cur, p_cur = g_rep.route_step(z_cur, p_prev, tau_r=tau_r)
-    g_h_list = [critic.q_agg(z_cur, a_cur, alpha_cvar=alpha_cvar)]
+    g_h_list = [critic.q_agg(z_cur, a_cur, alpha_cvar=alpha_cvar, beta_unc=beta_unc)]
     p_accum = p_cur
 
     cum_r = torch.zeros(N, device=z_cur.device, dtype=z_cur.dtype)
@@ -252,7 +258,7 @@ def compute_imagination_objective(
         cum_disc = cum_disc * (gamma * c_hat)
         a_cur, p_cur = g_rep.route_step(z_cur, p_cur, tau_r=tau_r)
         p_accum = p_accum + p_cur
-        g_h = cum_r + cum_disc * critic.q_agg(z_cur, a_cur, alpha_cvar=alpha_cvar)
+        g_h = cum_r + cum_disc * critic.q_agg(z_cur, a_cur, alpha_cvar=alpha_cvar, beta_unc=beta_unc)
         g_h_list.append(g_h)
 
     g_avg = torch.stack(g_h_list, dim=0).mean(dim=0).view(B, M_s * S).mean(dim=-1)

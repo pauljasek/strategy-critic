@@ -192,3 +192,198 @@ def test_v2_train_smoke_and_exact_resume(tmp_path):
     assert len(s2["history"]) == 2
     for key in ("env_steps", "screen_best", "elite_return", "eval_id_w15", "eval_ood_w20", "l_dyn"):
         assert s2["history"][1][key] == ref["history"][1][key], f"Mismatch on {key}"
+
+
+def test_v2_architect_only_boundary_and_tangent_gradients():
+    from strategy_graph import apply_graph_delta_diff
+
+    torch.manual_seed(11)
+    g_p = StrategyGraph.random_init(2, 6, d_z=16, d_a=2, n_active=4)
+    # Saturated inputs + adversarial dK_raw == -K_parent
+    dK = (-g_p.K).detach().clone().requires_grad_(True)
+    dU = torch.full_like(g_p.U, 10.0, requires_grad=True)
+    dE = torch.full_like(g_p.E, -10.0, requires_grad=True)
+    db = torch.full_like(g_p.b, -10.0, requires_grad=True)
+    gate = torch.full((2, 6), 0.5, requires_grad=True)
+
+    K_n, U_n, E_n, b_n, ov = apply_graph_delta_diff(g_p, dK, dU, dE, db, gate)
+    # Exact forward bounds
+    assert float(U_n.min().item()) >= -4.0 - 1e-6 and float(U_n.max().item()) <= 4.0 + 1e-6
+    assert float(E_n.min().item()) >= -2.5 - 1e-6 and float(E_n.max().item()) <= 2.5 + 1e-6
+    assert float(b_n.min().item()) >= -8.0 - 1e-6 and float(b_n.max().item()) <= 1e-6
+    assert torch.allclose(b_n.max(dim=-1).values, torch.zeros(2), atol=1e-6)
+    # Tangent plane norm safety: ||K_parent + gate * dK_tan|| >= 1.0 even when dK == -K_parent
+    dK_scaled = 0.5 * dK
+    dK_tan = dK_scaled - (dK_scaled * g_p.K).sum(dim=-1, keepdim=True) * g_p.K
+    pre_norm = (g_p.K + gate.unsqueeze(-1) * dK_tan).norm(dim=-1)
+    assert float(pre_norm.min().item()) >= 1.0 - 1e-5
+    assert float(ov.item()) > 0.0
+
+    # Nonzero finite gradients on saturated U, E, b through st_clamp
+    loss = U_n.sum() + E_n.sum() + b_n.sum() + K_n.sum() + ov
+    loss.backward()
+    for t in (dU, dE, db):
+        assert t.grad is not None and torch.isfinite(t.grad).all() and float(t.grad.abs().sum().item()) > 0.0
+    assert dK.grad is not None and torch.isfinite(dK.grad).all()
+
+
+def test_v2_architect_only_frozen_substrate_and_detached_rounds():
+    from strategy_architect import compute_architect_j_imag_loss
+
+    torch.manual_seed(12)
+    wm = WorldModel(d_obs=8, d_act=2, d_m=8, d_h=32, n_w=8, k_w=8)
+    critic = PopArtTQCCritic(d_z=16, d_a=2, d_hid=32, n_ens=3, n_quant=8, drop_top_k=1)
+    arch = StrategyArchitect(d_z=16, d_a=2, m_max=6, d_model=32, n_heads=4, n_layers=1)
+
+    g_par = StrategyGraph.random_init(2, 6, d_z=16, d_a=2, n_active=4)
+    rf = torch.randn(2, 12, 16 + 2 + 2 + 6)
+    rm = torch.ones(2, 12)
+    e_s = torch.randn(2, 4, 8)
+    h_s = torch.randn(2, 4, 32)
+    z_s = torch.randn(2, 4, 16)
+    p_s = torch.full((2, 4, 6), 1.0 / 6.0)
+
+    loss, m = compute_architect_j_imag_loss(
+        arch, wm, critic, g_par, rf, rm, e_s, h_s, z_s, p_s,
+        n_drafts=3, n_rounds=2, horizon=4, h_trace=4, s_particles=2,
+        return_round_graphs=True,
+    )
+    assert torch.isfinite(loss)
+    r_graphs = m["_round_graphs"]
+    assert len(r_graphs) == 2
+    r_graphs[0].U.retain_grad()
+    loss.backward()
+
+    # Nonzero finite grads on A_phi; None grads on frozen WorldModel & PopArtTQCCritic
+    arch_grad_norm = sum(float(p.grad.norm().item()) for p in arch.parameters() if p.grad is not None)
+    assert arch_grad_norm > 0.0
+    assert all(p.grad is None for p in wm.parameters())
+    assert all(p.grad is None for p in critic.parameters())
+
+    # Verify G^(0) receives zero gradient from r=1 (detached between rounds)
+    arch.zero_grad()
+    loss_r1_only = r_graphs[1].U.sum()
+    assert r_graphs[0].U.grad is not None
+    # Check directly with a fresh pass backpropagating ONLY round 1
+    loss2, m2 = compute_architect_j_imag_loss(
+        arch, wm, critic, g_par, rf, rm, e_s, h_s, z_s, p_s,
+        n_drafts=2, n_rounds=2, horizon=2, h_trace=2, s_particles=1,
+        return_round_graphs=True,
+    )
+    g0, g1 = m2["_round_graphs"]
+    g0.U.retain_grad()
+    g1.U.sum().backward()
+    assert g0.U.grad is None or float(g0.U.grad.abs().max().item()) == 0.0
+
+
+def test_v2_architect_only_stochastic_diversity_and_bounded_logprob():
+    from strategy_architect import compute_rbf_action_diversity_loss, tanh_normal_sample_and_logprob
+
+    torch.manual_seed(13)
+    arch = StrategyArchitect(d_z=16, d_a=2, m_max=6, d_model=32, n_heads=4, n_layers=1)
+    g_p = StrategyGraph.random_init(1, 6, d_z=16, d_a=2, n_active=4).repeat_interleave(4)
+    rf = torch.randn(1, 10, 16 + 2 + 2 + 6).repeat_interleave(4, dim=0)
+    rm = torch.ones(4, 10)
+    g_out, lp, ov, ls = arch.forward_stochastic(g_p, rf, rm, r_frac=0.0, deterministic=False)
+    assert torch.isfinite(lp).all() and torch.isfinite(ov) and torch.isfinite(ls)
+
+    z0 = torch.randn(4, 8, 16)
+    p0 = torch.full((4, 8, 6), 1.0 / 6.0)
+    a0, _ = g_out.repeat_interleave(8).route_step(z0.reshape(32, 16), p0.reshape(32, 6))
+    l_div, rms = compute_rbf_action_diversity_loss(a0.view(4, -1), n_parents=1, n_drafts=4)
+    assert rms > 0.01, f"Stochastic drafts collapsed: rms={rms}"
+
+    # Perturbing actions further apart decreases L_div
+    a_spread = a0.view(4, -1) * 3.0
+    l_div_spread, _ = compute_rbf_action_diversity_loss(a_spread, n_parents=1, n_drafts=4)
+    assert float(l_div_spread.item()) < float(l_div.item())
+
+    # Bounded finite log_prob even for extreme |raw| = +/-8.0
+    mu_ext = torch.tensor([[8.0, -8.0, 0.0]])
+    ls_ext = torch.tensor([[-2.0, -2.0, 0.5]])
+    _, lp_ext = tanh_normal_sample_and_logprob(mu_ext, ls_ext, deterministic=True)
+    assert torch.isfinite(lp_ext).all()
+
+
+def test_v2_architect_only_zero_adam_elite_safety_and_checkpoint_parity(tmp_path, monkeypatch):
+    import train_graph
+
+    # Guard: optimize_graphs_adam must NEVER be called in architect_only mode!
+    def _forbid_adam(*args, **kwargs):
+        raise AssertionError("optimize_graphs_adam must not be called in architect_only mode!")
+
+    monkeypatch.setattr(train_graph, "optimize_graphs_adam", _forbid_adam)
+
+    parser = build_parser()
+    base = [
+        "--env", "LunarLanderContinuous-v3",
+        "--mode", "architect_only",
+        "--max-episode-steps", "30",
+        "--m-max", "6",
+        "--d-m", "8",
+        "--d-h", "32",
+        "--n-w", "8",
+        "--k-w", "8",
+        "--d-c", "32",
+        "--d-a", "32",
+        "--n-ens", "3",
+        "--n-quant", "8",
+        "--cold-start-episodes", "4",
+        "--wm-warmup-steps", "3",
+        "--critic-warmup-steps", "3",
+        "--wm-steps", "2",
+        "--wm-batch-size", "4",
+        "--wm-seq-len", "16",
+        "--critic-steps", "2",
+        "--critic-batch-size", "8",
+        "--arch-j-steps", "2",
+        "--arch-b-parent", "2",
+        "--arch-n-draft", "2",
+        "--arch-rounds", "2",
+        "--pool-size", "4",
+        "--m-start", "4",
+        "--s-particles", "2",
+        "--screen-eps", "2",
+        "--explore-eps", "1",
+        "--eval-every", "2",
+        "--eval-seeds", "1",
+        "--seed", "19",
+        "--device", "cpu",
+    ]
+    ref = run_training(parser.parse_args(base + ["--iterations", "2"]))
+    assert len(ref["history"]) == 2
+    assert ref["history"][-1]["arch_j_imag"] is not None
+    assert ref["history"][-1]["draft_act_rms"] > 0.0
+
+    # Checkpoint parity across iter 1 -> resume to iter 2 + emitted requires_grad==False & elite bit-identity
+    orig_gen = train_graph.generate_architect_candidates
+
+    def _checked_gen(*args, **kwargs):
+        out_g, scores, gm = orig_gen(*args, **kwargs)
+        assert not out_g.K.requires_grad and not out_g.U.requires_grad
+        assert not out_g.E.requires_grad and not out_g.b.requires_grad
+        return out_g, scores, gm
+
+    monkeypatch.setattr(train_graph, "generate_architect_candidates", _checked_gen)
+
+    ckpt = str(tmp_path / "arch_only.pt")
+    s1 = run_training(parser.parse_args(base + ["--iterations", "1", "--ckpt-every", "1", "--save-ckpt", ckpt]))
+    assert len(s1["history"]) == 1
+    ck1 = torch.load(ckpt, map_location="cpu", weights_only=False)
+    e0_before = {k: v.clone() for k, v in ck1["elites"][0]["graph"].items()}
+
+    s2 = run_training(parser.parse_args(base + ["--iterations", "2", "--resume-ckpt", ckpt, "--save-ckpt", ckpt]))
+    assert len(s2["history"]) == 2
+    for key in ("env_steps", "screen_best", "elite_return", "arch_j_imag", "r_improve", "draft_act_rms", "arch_log_std"):
+        assert s2["history"][1][key] == ref["history"][1][key], f"architect_only resume mismatch on {key}"
+
+    # Force a losing screen round from ckpt1 and assert elites[0] tensors remain bit-identical
+    ck1["elites"][0]["mean_return"] = 1e6
+    ckpt_safe = str(tmp_path / "arch_only_safe.pt")
+    torch.save(ck1, ckpt_safe)
+    s_safe = run_training(parser.parse_args(base + ["--iterations", "2", "--resume-ckpt", ckpt_safe, "--save-ckpt", ckpt_safe]))
+    assert s_safe["history"][-1]["winner_source"] == "incumbent"
+    ck_after = torch.load(ckpt_safe, map_location="cpu", weights_only=False)
+    for k, v0 in e0_before.items():
+        assert torch.equal(ck_after["elites"][0]["graph"][k], v0), f"elites[0].{k} was mutated!"
+
