@@ -1219,6 +1219,33 @@ def run_training(args: argparse.Namespace) -> dict:
 
         best_el = elites[0]
         exec_diag = compute_graph_execution_diagnostics(wm_ema, best_el.graph, best_el.episodes, device=device)
+
+        # Read-only Compilation Ratchet telemetry: teacher_mse(L=16) - segmean_mse(L=16) on recent episodes
+        recent_eps = [ep for ep in buf.get_recent_episodes()[-8:] if ep.ep_len >= 16][-4:]
+        segmean_delta_l16 = float("nan")
+        if recent_eps:
+            t_mses_16, m_mses_16 = [], []
+            with torch.no_grad():
+                for ep_r in recent_eps:
+                    T_r = ep_r.ep_len
+                    z_r, _, _, _, _, _, _ = wm_ema.encode_sequence(
+                        ep_r.obs[:T_r].unsqueeze(0).to(device),
+                        ep_r.act[:T_r].unsqueeze(0).to(device),
+                        ep_r.is_first[:T_r].unsqueeze(0).to(device),
+                        compute_dynamics=False,
+                    )
+                    a_r = ep_r.act[:T_r].to(device)
+                    n_win = T_r // 16
+                    if n_win > 0:
+                        z_w = z_r[0, : n_win * 16].view(n_win, 16, wm_ema.d_z)
+                        a_w = a_r[: n_win * 16].view(n_win, 16, wm_ema.d_act)
+                        mu_w, _ = wm_ema.infer_intent(z_w, a_w, torch.ones(n_win, 16, device=device))
+                        am_w, _ = wm_ema.execute_dist(z_w, mu_w.unsqueeze(1).expand(-1, 16, -1))
+                        t_mses_16.append(float((am_w - a_w).pow(2).mean().item()))
+                        m_mses_16.append(float((a_w - a_w.mean(dim=1, keepdim=True)).pow(2).mean().item()))
+            if t_mses_16:
+                segmean_delta_l16 = float(np.mean(t_mses_16) - np.mean(m_mses_16))
+
         ood_mean = float("nan")
         if args.ood_eval_every > 0 and (it % args.ood_eval_every == 0 or it == args.iterations):
             if cfg.env_name.startswith("LunarLander"):
@@ -1255,6 +1282,8 @@ def run_training(args: argparse.Namespace) -> dict:
             "l_coord": round(wm_metrics_last.get("l_coord", 0.0), 4),
             "nll_gain": round(wm_metrics_last.get("intent_nll_gain", 0.0), 3),
             "intent_sens": round(wm_metrics_last.get("intent_action_sens", 0.0), 3),
+            "pi_state_sens": round(wm_metrics_last.get("pi_state_sens", 0.0), 4),
+            "segmean_delta_L16": None if not math.isfinite(segmean_delta_l16) else round(segmean_delta_l16, 4),
             "ctx_sens": round(ctx_sens, 3),
             "eff_nodes": round(exec_diag["eff_active_nodes"], 2),
             "steps_per_sw": round(exec_diag["steps_per_switch"], 1),
@@ -1266,11 +1295,12 @@ def run_training(args: argparse.Namespace) -> dict:
             "ret_scale": round(cr_metrics_last.get("ret_scale", 1.0), 2),
         }
         history.append(row)
+        sm16_str = "  nan " if row["segmean_delta_L16"] is None else f"{row['segmean_delta_L16']:+.3f}"
         print(
             f"it={it:3d} crn={row['iter_best_crn']:7.1f} cvar={row['iter_best_cvar02']:7.1f} "
             f"elite={row['elite_best_crn']:7.1f} oos_r={ema_oos_r:+.2f} aQ={alpha_q_blend:.2f} "
-            f"kl={row['raw_kl_wm']:4.1f} idm1={row['l_idm1']:.2f} nll_g={row['nll_gain']:+.2f} "
-            f"nodes={row['eff_nodes']:.1f} s/sw={row['steps_per_sw']:.1f} dt={row['elapsed_s']:.1f}s",
+            f"kl={row['raw_kl_wm']:4.1f} nll_g={row['nll_gain']:+.2f} st_s={row['pi_state_sens']:.3f} "
+            f"sm16={sm16_str} nodes={row['eff_nodes']:.1f} dt={row['elapsed_s']:.1f}s",
             flush=True,
         )
 

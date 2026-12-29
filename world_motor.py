@@ -821,6 +821,14 @@ def compute_world_motor_loss(
         a2, _ = wm.execute_dist(z_probe, u2)
         intent_sens = float((a1 - a2).norm(dim=-1).mean().item())
 
+        if z_probe.shape[0] > 1:
+            z_shuf = torch.roll(z_probe, shifts=1, dims=0)
+            a_s1, _ = wm.execute_dist(z_probe, mu_u)
+            a_s2, _ = wm.execute_dist(z_shuf, mu_u)
+            pi_state_sens = float((a_s1 - a_s2).norm(dim=-1).mean().item())
+        else:
+            pi_state_sens = 0.0
+
         e_c = e_flat - e_flat.mean(dim=0, keepdim=True)
         e_std_mean = float(e_c.std(dim=0, unbiased=False).mean().item())
         cov = (e_c.T @ e_c) / max(1, e_flat.shape[0] - 1)
@@ -852,6 +860,7 @@ def compute_world_motor_loss(
         "nll_u_zero": nll_u_zero,
         "intent_nll_gain": nll_u_zero - nll_u_inv,
         "intent_action_sens": intent_sens,
+        "pi_state_sens": pi_state_sens,
         "e_std_mean": e_std_mean,
         "e_cov_offdiag": e_cov_off,
         "kappa_mean": float(kappa.mean().item()),
