@@ -645,5 +645,81 @@ def test_v2_sample_critic_batch_strict_elite_and_is_first_reset():
     assert torch.allclose(an[1:2], a_fresh[:, -1], atol=1e-6), "is_first reset must zero p_t cleanly inside sample_critic_batch"
 
 
+def test_v2_linear_feedback_equivariance_bounds_and_ablation():
+    from strategy_graph import apply_graph_delta_diff
+
+    torch.manual_seed(41)
+    g = StrategyGraph.random_init(2, 6, d_z=16, d_a=2, n_active=4, use_linear_feedback=True)
+    assert g.W is not None and g.W.shape == (2, 6, 2, 16)
+    assert float(g.W.abs().max().item()) > 0.01
+
+    # Permutation equivariance with non-zero W
+    z = torch.randn(2, 5, 16)
+    perm = torch.tensor([3, 0, 5, 2, 1, 4])
+    a1, p1 = g.route_sequence(z)
+    a2, p2 = g.permute_slots(perm).route_sequence(z)
+    assert torch.allclose(a1, a2, atol=1e-5)
+    assert torch.allclose(p1[:, :, perm], p2, atol=1e-5)
+    assert float(a1.abs().max().item()) <= 1.0 + 1e-6
+
+    # Saturated dW_raw keeps W in [-3, 3] with nonzero finite gradients
+    dK = torch.zeros_like(g.K)
+    dU = torch.zeros_like(g.U)
+    dE = torch.zeros_like(g.E)
+    db = torch.zeros_like(g.b)
+    dW = torch.full_like(g.W, 10.0, requires_grad=True)
+    gate = torch.full((2, 6), 0.5)
+    _, _, _, _, W_new, ov = apply_graph_delta_diff(g, dK, dU, dE, db, gate, dW_raw=dW)
+    assert float(W_new.min().item()) >= -3.0 - 1e-6 and float(W_new.max().item()) <= 3.0 + 1e-6
+    assert float(ov.item()) > 0.0
+    (W_new.sum() + ov).backward()
+    assert dW.grad is not None and torch.isfinite(dW.grad).all() and float(dW.grad.abs().sum().item()) > 0.0
+
+    # Ablation toggle: use_linear_feedback=False keeps W == 0 identically across random_init, Adam, and Architect
+    g0 = StrategyGraph.random_init(2, 6, d_z=16, d_a=2, n_active=4, use_linear_feedback=False)
+    assert float(g0.W.abs().max().item()) == 0.0
+    arch0 = StrategyArchitect(d_z=16, d_a=2, m_max=6, d_model=32, n_heads=4, n_layers=1, use_linear_feedback=False)
+    rf = torch.randn(2, 8, 16 + 2 + 2 + 6)
+    rm = torch.ones(2, 8)
+    g0_out, _, _, _ = arch0.forward_stochastic(g0, rf, rm, deterministic=False)
+    assert float(g0_out.W.abs().max().item()) == 0.0
+
+
+def test_v2_wm_tail_sampling_obs_floor_and_balanced_cont():
+    from envs_stoch import StratifiedEpisodeBuffer, build_episode_record
+    import numpy as np
+
+    # Smooth obs_std floor prevents sparse binary channel from blowing up
+    wm = WorldModel(d_obs=8, d_act=2, d_m=8, d_h=32, n_w=8, k_w=8)
+    obs_cs = torch.randn(200, 8)
+    obs_cs[:, 6:] = 0.0  # sparse zero-variance contact sensors during cold start
+    wm.init_obs_stats(obs_cs, var_floor=0.1)
+    assert float(wm.obs_std[6].item()) >= (0.1 ** 0.5) - 1e-5
+    # Touchdown contact (obs=1.0 -> symlog=0.693) stays smoothly below +5.0 clip
+    touchdown = torch.zeros(1, 8)
+    touchdown[0, 6] = 1.0
+    e_td = wm.encode_obs(touchdown)
+    assert float(e_td[0, 6].item()) < 3.0
+
+    # Tail-anchored sequence sampling guarantees c=0 terminal transitions appear when tail_frac=1.0
+    buf = StratifiedEpisodeBuffer(max_episodes=20, seed=5)
+    for k in range(6):
+        L = 60
+        obs_l = [np.zeros(8, dtype=np.float32) for _ in range(L + 1)]
+        act_l = [np.zeros(2, dtype=np.float32) for _ in range(L)]
+        rew_l = [0.0] * (L - 1) + [-100.0]
+        cont_l = [1.0] * (L - 1) + [0.0]
+        buf.add_episode(build_episode_record(obs_l, act_l, rew_l, cont_l, terminated=True))
+
+    batch = buf.sample_sequences(batch_size=12, seq_len=24, tail_frac=1.0)
+    valid = (1.0 - batch.is_first[:, 1:]).bool()
+    has_term_per_row = ((batch.cont[:, :-1] < 0.5) & valid).any(dim=1)
+    assert bool(has_term_per_row.all().item()), "tail_frac=1.0 must include terminal transition in every row"
+
+    loss, m = compute_world_model_loss(wm, batch)
+    assert torch.isfinite(loss) and m["l_cont"] > 0.0
+
+
+
 
 

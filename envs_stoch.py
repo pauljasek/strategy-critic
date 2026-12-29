@@ -402,6 +402,7 @@ class StratifiedEpisodeBuffer:
         *,
         recent_only: bool = False,
         recent_prob: float = 0.5,
+        tail_frac: float = 0.0,
         gamma: float = 0.99,
     ) -> SequenceBatch:
         """Sample [B, T] contiguous sequences, packing episodes back-to-back across boundaries.
@@ -409,6 +410,8 @@ class StratifiedEpisodeBuffer:
         Preserves the exact Episode-Boundary Storage Invariant:
           - Every episode ends with its `o_terminal` row (`is_first=0, is_valid_act=0`)
           - The immediately following episode begins with `o_reset` (`is_first=1, is_valid_act=1`)
+        When `tail_frac > 0`, that fraction of sequences anchor their initial slice to include the
+        episode's final transition so sparse terminal dynamics/rewards/continuations stay well-covered.
         """
         assert len(self) > 0, "Cannot sample from an empty StratifiedEpisodeBuffer."
         sample_ep = self.recent[0] if self.recent else self.archive[0]
@@ -426,14 +429,21 @@ class StratifiedEpisodeBuffer:
         for b in range(batch_size):
             filled = 0
             first_chunk = True
+            anchor_tail = tail_frac > 0.0 and (self._rng.random() < tail_frac)
             while filled < seq_len:
                 ep = self._pick_episode(recent_only=recent_only, recent_prob=recent_prob)
                 n_rows = ep.obs.shape[0]
                 rtg_ep = ep.compute_rtg(gamma=gamma)
                 if first_chunk and n_rows > 1:
-                    # Uniform start within episode (allow reaching end/boundary naturally)
-                    max_start = max(0, n_rows - 2)
-                    start = self._rng.randint(0, max_start)
+                    if anchor_tail:
+                        # Guarantee final transition (n_rows - 2 -> n_rows - 1) lands inside [0..seq_len-1]
+                        lo = max(0, n_rows - seq_len)
+                        hi = max(lo, n_rows - 2)
+                        start = self._rng.randint(lo, hi)
+                    else:
+                        # Uniform start within episode (allow reaching end/boundary naturally)
+                        max_start = max(0, n_rows - 2)
+                        start = self._rng.randint(0, max_start)
                 else:
                     start = 0
                 take = min(seq_len - filled, n_rows - start)
@@ -445,10 +455,6 @@ class StratifiedEpisodeBuffer:
                 is_first_b[b, filled:end] = ep.is_first[start : start + take]
                 is_valid_act_b[b, filled:end] = ep.is_valid_act[start : start + take]
                 rtg_b[b, filled:end] = rtg_ep[start : start + take]
-                # Ensure the very first frame of a stitched non-zero start doesn't inherit stale state
-                # (for b's slot 0, RNN starts from zero anyway, so setting is_first=1 at slot 0 is clean
-                # only if start==0; if start>0, keep true is_first=0 so valid_step isn't distorted,
-                # noting slot 0 never appears in is_first[:, 1:]!)
                 filled = end
                 first_chunk = False
 

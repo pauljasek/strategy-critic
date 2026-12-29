@@ -517,10 +517,15 @@ def run_training(args: argparse.Namespace) -> dict:
     is_arch_only = args.mode == "architect_only"
     is_arch_polish = args.mode == "architect_polish"
     use_arch = is_arch_only or is_arch_polish
+    use_lin_fb = not getattr(args, "no_linear_feedback", False)
+    wm_tail_frac = float(getattr(args, "wm_tail_frac", 0.25))
+    obs_var_floor = float(getattr(args, "obs_var_floor", 0.1))
     architect: StrategyArchitect | None = None
     opt_arch: torch.optim.Optimizer | None = None
     if use_arch:
-        architect = StrategyArchitect(wm.d_z, cfg.d_act, m_max, d_model=args.d_a).to(device)
+        architect = StrategyArchitect(
+            wm.d_z, cfg.d_act, m_max, d_model=args.d_a, use_linear_feedback=use_lin_fb
+        ).to(device)
         opt_arch = torch.optim.Adam(
             architect.parameters(),
             lr=args.arch_j_lr if is_arch_only else args.arch_lr,
@@ -622,21 +627,25 @@ def run_training(args: argparse.Namespace) -> dict:
                 total_env_steps += ep.ep_len
 
             all_obs = torch.cat([ep.obs for ep in buf.all_episodes()], dim=0)
-            wm.init_obs_stats(all_obs)
+            wm.init_obs_stats(all_obs, var_floor=obs_var_floor)
             init_rews, init_rtgs = buf.collect_targets_for_popart(gamma=cfg.gamma)
             s_rew_0 = wm.rew_popart.init_from_targets(init_rews)
             s_ret_0 = critic.ret_popart.init_from_targets(init_rtgs, sync_peers=[target_critic.ret_popart])
 
             wm.train()
             for _ in range(args.wm_warmup_steps):
-                b_w = buf.sample_sequences(args.wm_batch_size, args.wm_seq_len, device=device, gamma=cfg.gamma)
+                b_w = buf.sample_sequences(
+                    args.wm_batch_size, args.wm_seq_len, device=device, tail_frac=wm_tail_frac, gamma=cfg.gamma
+                )
                 opt_wm.zero_grad()
                 lw, _ = compute_world_model_loss(wm, b_w)
                 lw.backward()
                 torch.nn.utils.clip_grad_norm_(wm.parameters(), 10.0)
                 opt_wm.step()
 
-            g_fb = StrategyGraph.random_init(1, m_max, wm.d_z, cfg.d_act, n_active=4, device=device)
+            g_fb = StrategyGraph.random_init(
+                1, m_max, wm.d_z, cfg.d_act, n_active=4, use_linear_feedback=use_lin_fb, device=device
+            )
             wm.eval()
             critic.train()
             for _ in range(args.critic_warmup_steps):
@@ -653,8 +662,9 @@ def run_training(args: argparse.Namespace) -> dict:
             target_critic.load_state_dict(critic.state_dict())
 
             print(
-                f"[v2 init] env={cfg.env_name} mode={args.mode} d_e={wm.d_e} d_m={wm.d_m} d_z={wm.d_z} "
-                f"M={m_max} s_rew={s_rew_0:.2f} s_ret={s_ret_0:.2f} cold_eps={len(buf)} steps={total_env_steps}",
+                f"[v2 init] env={cfg.env_name} mode={args.mode} lin_fb={int(use_lin_fb)} tail={wm_tail_frac:.2f} "
+                f"d_e={wm.d_e} d_m={wm.d_m} d_z={wm.d_z} M={m_max} s_rew={s_rew_0:.2f} s_ret={s_ret_0:.2f} "
+                f"cold_eps={len(buf)} steps={total_env_steps}",
                 flush=True,
             )
 
@@ -726,11 +736,13 @@ def run_training(args: argparse.Namespace) -> dict:
         for it in range(start_iter, args.iterations + 1):
             it_t0 = time.time()
 
-            # 1. Update WorldModel
+            # 1. Update WorldModel (75% uniform + 25% episode-end anchored windows)
             wm.train()
             wm_m: dict[str, float] = {}
             for _ in range(args.wm_steps):
-                b_w = buf.sample_sequences(args.wm_batch_size, args.wm_seq_len, device=device, gamma=cfg.gamma)
+                b_w = buf.sample_sequences(
+                    args.wm_batch_size, args.wm_seq_len, device=device, tail_frac=wm_tail_frac, gamma=cfg.gamma
+                )
                 opt_wm.zero_grad()
                 lw, wm_m = compute_world_model_loss(wm, b_w)
                 lw.backward()
@@ -740,7 +752,11 @@ def run_training(args: argparse.Namespace) -> dict:
             # 2. Update PopArt-TQC Q_psi(z, a) + Scalar V_zeta(z) backed up strictly by elites[0]
             wm.eval()
             critic.train()
-            g_target = elites[0].graph if elites else StrategyGraph.random_init(1, m_max, wm.d_z, cfg.d_act, n_active=4)
+            g_target = (
+                elites[0].graph
+                if elites
+                else StrategyGraph.random_init(1, m_max, wm.d_z, cfg.d_act, n_active=4, use_linear_feedback=use_lin_fb)
+            )
             cr_m: dict[str, float] = {}
             for _ in range(args.critic_steps):
                 zt, at, rt, ct, zn, an = sample_critic_batch(
@@ -794,7 +810,11 @@ def run_training(args: argparse.Namespace) -> dict:
                             p_eps.append(random.choice(el.episodes) if el.episodes else None)
                         else:
                             na = random.randint(2, m_max)
-                            p_graphs.append(StrategyGraph.random_init(1, m_max, wm.d_z, cfg.d_act, n_active=na, device=device))
+                            p_graphs.append(
+                                StrategyGraph.random_init(
+                                    1, m_max, wm.d_z, cfg.d_act, n_active=na, use_linear_feedback=use_lin_fb, device=device
+                                )
+                            )
                             p_is_elite.append(False)
                             p_eps.append(None)
 
@@ -906,7 +926,11 @@ def run_training(args: argparse.Namespace) -> dict:
                         gen_p_eps.append(random.choice(el.episodes) if el.episodes else None)
                     else:
                         na = random.randint(2, m_max)
-                        gen_p_graphs.append(StrategyGraph.random_init(1, m_max, wm.d_z, cfg.d_act, n_active=na, device=device))
+                        gen_p_graphs.append(
+                            StrategyGraph.random_init(
+                                1, m_max, wm.d_z, cfg.d_act, n_active=na, use_linear_feedback=use_lin_fb, device=device
+                            )
+                        )
                         gen_p_sources.append("arch_rand")
                         gen_p_elites.append(None)
                         gen_p_eps.append(None)
@@ -964,7 +988,11 @@ def run_training(args: argparse.Namespace) -> dict:
                         adam_parents.append(el)
                     else:
                         na = int(n_act_grid[idx_a % len(n_act_grid)])
-                        adam_seeds.append(StrategyGraph.random_init(1, m_max, wm.d_z, cfg.d_act, n_active=na, device=device))
+                        adam_seeds.append(
+                            StrategyGraph.random_init(
+                                1, m_max, wm.d_z, cfg.d_act, n_active=na, use_linear_feedback=use_lin_fb, device=device
+                            )
+                        )
                         adam_parents.append(None)
 
                 adam_seed_batch = StrategyGraph.cat(adam_seeds)
@@ -976,6 +1004,7 @@ def run_training(args: argparse.Namespace) -> dict:
                     n_steps=args.n_opt, lr=args.adam_opt_lr, gamma=cfg.gamma,
                     horizon=args.imag_horizon, s_particles=args.s_particles,
                     alpha_cvar=args.alpha_cvar, lambda_pars=args.lambda_pars,
+                    use_linear_feedback=use_lin_fb,
                 )
 
                 cand_graphs = [adam_out.slice_single(i).to("cpu") for i in range(n_adam)]
@@ -996,7 +1025,11 @@ def run_training(args: argparse.Namespace) -> dict:
                             arch_pars.append(el)
                         else:
                             na = int(n_act_grid[(n_adam + idx_r) % len(n_act_grid)])
-                            arch_seeds.append(StrategyGraph.random_init(1, m_max, wm.d_z, cfg.d_act, n_active=na, device=device))
+                            arch_seeds.append(
+                                StrategyGraph.random_init(
+                                    1, m_max, wm.d_z, cfg.d_act, n_active=na, use_linear_feedback=use_lin_fb, device=device
+                                )
+                            )
                             arch_eps.append(buf.sample_episodes(1)[0])
                             arch_pars.append(None)
                     arch_seed_b = StrategyGraph.cat(arch_seeds)
@@ -1020,6 +1053,7 @@ def run_training(args: argparse.Namespace) -> dict:
                             wm, critic, raw_sub, e_a[:n_raw], h_a[:n_raw], z_a[:n_raw], p_a[:n_raw],
                             n_steps=0, gamma=cfg.gamma, horizon=args.imag_horizon,
                             s_particles=args.s_particles, alpha_cvar=args.alpha_cvar, lambda_pars=args.lambda_pars,
+                            use_linear_feedback=use_lin_fb,
                         )
                         for i in range(n_raw):
                             cand_graphs.append(raw_out.slice_single(i).to("cpu"))
@@ -1033,6 +1067,7 @@ def run_training(args: argparse.Namespace) -> dict:
                             n_steps=args.n_opt, lr=args.adam_opt_lr, gamma=cfg.gamma,
                             horizon=args.imag_horizon, s_particles=args.s_particles,
                             alpha_cvar=args.alpha_cvar, lambda_pars=args.lambda_pars,
+                            use_linear_feedback=use_lin_fb,
                         )
                         for i in range(n_pol):
                             cand_graphs.append(pol_out.slice_single(i).to("cpu"))
@@ -1155,7 +1190,9 @@ def run_training(args: argparse.Namespace) -> dict:
                 if elites and k_ex == 0:
                     g_ex = elites[0].graph
                 else:
-                    g_ex = StrategyGraph.random_init(1, m_max, wm.d_z, cfg.d_act, n_active=random.randint(2, m_max))
+                    g_ex = StrategyGraph.random_init(
+                        1, m_max, wm.d_z, cfg.d_act, n_active=random.randint(2, m_max), use_linear_feedback=use_lin_fb
+                    )
                 ep_ex, _ = rollout_graph(
                     env_train, wm, g_ex, seed=None,
                     iteration=it, action_noise_std=args.explore_noise, device=device,
@@ -1268,6 +1305,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--d-a", type=int, default=96)
     p.add_argument("--n-ens", type=int, default=5)
     p.add_argument("--n-quant", type=int, default=16)
+    p.add_argument("--no-linear-feedback", action="store_true", help="Ablation: disable per-node linear feedback W")
+    p.add_argument("--wm-tail-frac", type=float, default=0.25, help="Fraction of WM windows anchored to episode ends")
+    p.add_argument("--obs-var-floor", type=float, default=0.1, help="Variance floor added to Step-0 obs_std")
 
     p.add_argument("--iterations", type=int, default=80)
     p.add_argument("--cold-start-episodes", type=int, default=16)

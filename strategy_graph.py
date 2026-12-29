@@ -15,19 +15,32 @@ import torch.nn.functional as F
 
 @dataclass
 class StrategyGraph:
-    """Batched M-slot direct-action Strategy Graph: (K, U, E, b).
+    """Batched M-slot direct-action Strategy Graph: (K, U, E, b, W).
+
+    Each node j is a local linear-feedback mode:
+        a_j(z_t) = tanh(U_j + (W_j @ z_t) / sqrt(d_z)) in [-1, 1]^{d_a}
+    When W == 0, reduces identically to piecewise-constant action atoms tanh(U_j).
 
     Shapes:
-        K: [B, M, d_z]  unit-norm trigger keys
-        U: [B, M, d_a]  action atoms (emitted through tanh(U) in [-1, 1]^{d_a})
-        E: [B, M, M]    transition logits in [-2.5, 2.5]
-        b: [B, M]       trigger biases in [-8.0, 8.0]
+        K: [B, M, d_z]       unit-norm trigger keys
+        U: [B, M, d_a]       action bias atoms in [-4.0, 4.0]
+        E: [B, M, M]         transition logits in [-2.5, 2.5]
+        b: [B, M]            trigger biases in [-8.0, 8.0]
+        W: [B, M, d_a, d_z]  local linear feedback gains in [-3.0, 3.0]
     """
 
     K: torch.Tensor
     U: torch.Tensor
     E: torch.Tensor
     b: torch.Tensor
+    W: torch.Tensor | None = None
+
+    def __post_init__(self) -> None:
+        if self.W is None:
+            self.W = torch.zeros(
+                self.K.shape[0], self.K.shape[1], self.U.shape[2], self.K.shape[2],
+                device=self.K.device, dtype=self.K.dtype,
+            )
 
     @property
     def batch_size(self) -> int:
@@ -53,73 +66,90 @@ class StrategyGraph:
     def dtype(self) -> torch.dtype:
         return self.K.dtype
 
-    def tensors(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        return self.K, self.U, self.E, self.b
+    def tensors(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        assert self.W is not None
+        return self.K, self.U, self.E, self.b, self.W
 
     def to(self, device: torch.device | str) -> "StrategyGraph":
+        assert self.W is not None
         return StrategyGraph(
             K=self.K.to(device),
             U=self.U.to(device),
             E=self.E.to(device),
             b=self.b.to(device),
+            W=self.W.to(device),
         )
 
     def detach(self) -> "StrategyGraph":
+        assert self.W is not None
         return StrategyGraph(
             K=self.K.detach(),
             U=self.U.detach(),
             E=self.E.detach(),
             b=self.b.detach(),
+            W=self.W.detach(),
         )
 
     def clone(self) -> "StrategyGraph":
+        assert self.W is not None
         return StrategyGraph(
             K=self.K.clone(),
             U=self.U.clone(),
             E=self.E.clone(),
             b=self.b.clone(),
+            W=self.W.clone(),
         )
 
     def canonicalize(self) -> "StrategyGraph":
-        """Enforce unit-norm keys and bounded (U, E, b) after every edit or gradient step."""
+        """Enforce unit-norm keys and bounded (U, E, b, W) after every edit or gradient step."""
+        assert self.W is not None
         K = self.K / self.K.norm(dim=-1, keepdim=True).clamp(min=1e-6)
         U = self.U.clamp(-4.0, 4.0)
         E = self.E.clamp(-2.5, 2.5)
         b = self.b.clamp(-8.0, 8.0)
-        return StrategyGraph(K=K, U=U, E=E, b=b)
+        W = self.W.clamp(-3.0, 3.0)
+        return StrategyGraph(K=K, U=U, E=E, b=b, W=W)
 
     def slice_single(self, idx: int) -> "StrategyGraph":
+        assert self.W is not None
         return StrategyGraph(
             K=self.K[idx : idx + 1],
             U=self.U[idx : idx + 1],
             E=self.E[idx : idx + 1],
             b=self.b[idx : idx + 1],
+            W=self.W[idx : idx + 1],
         )
 
     def expand_batch(self, batch_size: int) -> "StrategyGraph":
         assert self.batch_size == 1, "expand_batch expects a single graph (batch_size == 1)"
+        assert self.W is not None
         return StrategyGraph(
             K=self.K.expand(batch_size, -1, -1),
             U=self.U.expand(batch_size, -1, -1),
             E=self.E.expand(batch_size, -1, -1),
             b=self.b.expand(batch_size, -1),
+            W=self.W.expand(batch_size, -1, -1, -1),
         )
 
     def repeat_interleave(self, repeats: int) -> "StrategyGraph":
+        assert self.W is not None
         return StrategyGraph(
             K=self.K.repeat_interleave(repeats, dim=0),
             U=self.U.repeat_interleave(repeats, dim=0),
             E=self.E.repeat_interleave(repeats, dim=0),
             b=self.b.repeat_interleave(repeats, dim=0),
+            W=self.W.repeat_interleave(repeats, dim=0),
         )
 
     def permute_slots(self, perm: torch.Tensor) -> "StrategyGraph":
         """Apply a node permutation `perm [M]` to verify permutation equivariance."""
+        assert self.W is not None
         return StrategyGraph(
             K=self.K[:, perm, :],
             U=self.U[:, perm, :],
             E=self.E[:, perm, :][:, :, perm],
             b=self.b[:, perm],
+            W=self.W[:, perm, :, :],
         )
 
     @staticmethod
@@ -129,6 +159,7 @@ class StrategyGraph:
             U=torch.cat([g.U for g in graphs], dim=0),
             E=torch.cat([g.E for g in graphs], dim=0),
             b=torch.cat([g.b for g in graphs], dim=0),
+            W=torch.cat([g.W for g in graphs], dim=0),
         )
 
     @staticmethod
@@ -139,10 +170,11 @@ class StrategyGraph:
         d_a: int,
         *,
         n_active: int | None = None,
+        use_linear_feedback: bool = True,
         device: torch.device | str = "cpu",
         dtype: torch.dtype = torch.float32,
     ) -> "StrategyGraph":
-        """Initialize with `n_active` active slots (b=0, U~N(0,1)) and inactive slots suppressed (b=-8, U=0, E=0)."""
+        """Initialize with `n_active` active slots (b=0, U~N(0,0.9), W~N(0,0.15)) and inactive slots suppressed."""
         B, M = int(batch_size), int(m_max)
         n_act = M if n_active is None else max(1, min(M, int(n_active)))
         K = torch.randn(B, M, d_z, device=device, dtype=dtype)
@@ -152,7 +184,10 @@ class StrategyGraph:
         E[:, :n_act, :n_act] = torch.randn(B, n_act, n_act, device=device, dtype=dtype) * 0.15
         b = torch.full((B, M), -8.0, device=device, dtype=dtype)
         b[:, :n_act] = 0.0
-        return StrategyGraph(K=K, U=U, E=E, b=b).canonicalize()
+        W = torch.zeros(B, M, d_a, d_z, device=device, dtype=dtype)
+        if use_linear_feedback:
+            W[:, :n_act] = torch.randn(B, n_act, d_a, d_z, device=device, dtype=dtype) * 0.15
+        return StrategyGraph(K=K, U=U, E=E, b=b, W=W).canonicalize()
 
     def route_step(
         self,
@@ -160,7 +195,7 @@ class StrategyGraph:
         p_prev: torch.Tensor,
         tau_r: float = 0.2,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Single soft-FSM routing step.
+        """Single soft-FSM routing step with per-node local linear feedback.
 
         Args:
             z_t:    [B, d_z]
@@ -170,14 +205,16 @@ class StrategyGraph:
             a_t: [B, d_a] bounded action in [-1, 1]^{d_a}
             p_t: [B, M]   node occupancy simplex
         """
+        assert self.W is not None
         z_norm = z_t / z_t.norm(dim=-1, keepdim=True).clamp(min=1e-6)
         k_norm = self.K / self.K.norm(dim=-1, keepdim=True).clamp(min=1e-6)
         cos_sim = torch.einsum("bd,bjd->bj", z_norm, k_norm) / tau_r
         edge_bias = torch.einsum("bi,bij->bj", p_prev, self.E.clamp(-2.5, 2.5))
         logits = cos_sim + edge_bias + self.b.clamp(-8.0, 8.0)
         p_t = F.softmax(logits, dim=-1)
-        a_atoms = torch.tanh(self.U.clamp(-4.0, 4.0))
-        a_t = torch.einsum("bj,bjd->bd", p_t, a_atoms)
+        fb = torch.einsum("bjad,bd->bja", self.W.clamp(-3.0, 3.0), z_t) / math.sqrt(self.d_z)
+        a_atoms = torch.tanh(self.U.clamp(-4.0, 4.0) + fb)
+        a_t = torch.einsum("bj,bja->ba", p_t, a_atoms)
         return a_t, p_t
 
     def route_sequence(
@@ -222,11 +259,13 @@ class StrategyGraph:
         return torch.exp(StrategyGraph.usage_entropy(p_bar))
 
     def state_dict(self) -> dict[str, torch.Tensor]:
+        assert self.W is not None
         return {
             "K": self.K.detach().cpu(),
             "U": self.U.detach().cpu(),
             "E": self.E.detach().cpu(),
             "b": self.b.detach().cpu(),
+            "W": self.W.detach().cpu(),
         }
 
     @staticmethod
@@ -236,6 +275,7 @@ class StrategyGraph:
             U=d["U"].to(device),
             E=d["E"].to(device),
             b=d["b"].to(device),
+            W=d["W"].to(device) if "W" in d and d["W"] is not None else None,
         )
 
 
@@ -250,21 +290,25 @@ def apply_graph_delta_diff(
     dU_raw: torch.Tensor,
     dE_raw: torch.Tensor,
     db_raw: torch.Tensor,
-    gate: torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
-    scales: tuple[float, float, float, float] = (0.5, 2.0, 1.5, 4.0),
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    gate: torch.Tensor | tuple[torch.Tensor, ...],
+    scales: tuple[float, ...] = (0.5, 2.0, 1.5, 4.0),
+    dW_raw: torch.Tensor | None = None,
+    w_scale: float = 1.5,
+):
     """Differentiable tangent-space + straight-through bounded residual update on StrategyGraph.
 
     Preserves exact forward bounds with stored graphs (||K||=1, U in [-4,4], E in [-2.5,2.5],
-    b in [-8,0] with b.max()==0) and finite gradients everywhere, returning (K, U, E, b, ov_loss).
+    b in [-8,0] with b.max()==0, W in [-3,3]) and finite gradients everywhere.
+    Returns `(K, U, E, b, ov_loss)` when `dW_raw is None`, or `(K, U, E, b, W, ov_loss)` when `dW_raw` is provided.
     """
-    sk, su, se, sb = scales
+    sk, su, se, sb = scales[:4]
     dK, dU, dE, db = sk * dK_raw, su * dU_raw, se * dE_raw, sb * db_raw
 
     if isinstance(gate, tuple):
-        g_K, g_U, g_E, g_b = gate
+        g_K, g_U, g_E, g_b = gate[:4]
+        g_W = gate[4] if len(gate) >= 5 else g_U
     else:
-        g_K = g_U = g_E = g_b = gate
+        g_K = g_U = g_E = g_b = g_W = gate
 
     g_K_u = g_K.unsqueeze(-1) if g_K.ndim == 2 else g_K
     g_U_u = g_U.unsqueeze(-1) if g_U.ndim == 2 else g_U
@@ -291,5 +335,13 @@ def apply_graph_delta_diff(
         + F.relu(E_raw.abs() - 2.5).pow(2).mean()
         + F.relu(-8.0 - b_shifted).pow(2).mean()
     )
-    return K_new, U_new, E_new, b_new, ov_loss
+    if dW_raw is None:
+        return K_new, U_new, E_new, b_new, ov_loss
+
+    assert G_parent.W is not None
+    g_W_u = g_W.unsqueeze(-1).unsqueeze(-1) if g_W.ndim == 2 else g_W
+    W_raw = G_parent.W + g_W_u * (w_scale * dW_raw)
+    W_new = st_clamp(W_raw, -3.0, 3.0)
+    ov_loss = ov_loss + F.relu(W_raw.abs() - 3.0).pow(2).mean()
+    return K_new, U_new, E_new, b_new, W_new, ov_loss
 

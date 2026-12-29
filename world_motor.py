@@ -118,11 +118,11 @@ class WorldModel(nn.Module):
         self.cont_head = _mlp(self.d_e + self.d_h, [64], 1)
 
     @torch.no_grad()
-    def init_obs_stats(self, obs_all: torch.Tensor) -> None:
-        """Freeze Step-0 symlog observation mean and std from cold-start buffer."""
+    def init_obs_stats(self, obs_all: torch.Tensor, *, var_floor: float = 0.1) -> None:
+        """Freeze Step-0 symlog observation mean and smooth std sqrt(var + var_floor) from cold-start buffer."""
         s = symlog(obs_all.reshape(-1, self.d_obs).to(self.obs_mean.device, self.obs_mean.dtype))
         self.obs_mean.copy_(s.mean(dim=0))
-        self.obs_std.copy_(s.std(dim=0, unbiased=False).clamp(min=1e-2))
+        self.obs_std.copy_(torch.sqrt(s.var(dim=0, unbiased=False) + max(float(var_floor), 1e-4)))
 
     def encode_obs(self, obs: torch.Tensor) -> torch.Tensor:
         """Zero-drift instantaneous state e_t in [-5, 5]^{d_e} (swappable for pixels later)."""
@@ -233,10 +233,16 @@ def compute_world_model_loss(
         rh_in = torch.cat([e[:, 1:], d_ctx], dim=-1)
         r_pred_norm = wm.rew_out(wm.rew_trunk(rh_in)).squeeze(-1)
         l_rew = F.mse_loss(r_pred_norm[valid], rew_tgt / s_rew)
-        l_cont = F.binary_cross_entropy_with_logits(
-            wm.cont_head(rh_in).squeeze(-1)[valid],
-            batch.cont[:, :-1][valid],
-        )
+        c_logits = wm.cont_head(rh_in).squeeze(-1)[valid]
+        c_tgt = batch.cont[:, :-1][valid]
+        n_neg = (c_tgt < 0.5).sum()
+        if int(n_neg.item()) > 0:
+            n_pos = (c_tgt >= 0.5).sum().to(c_tgt.dtype)
+            neg_w = (n_pos / n_neg.to(c_tgt.dtype).clamp(min=1.0)).clamp(1.0, 10.0)
+            w_cont = torch.where(c_tgt < 0.5, neg_w, torch.ones_like(c_tgt))
+            l_cont = (F.binary_cross_entropy_with_logits(c_logits, c_tgt, reduction="none") * w_cont).sum() / w_cont.sum()
+        else:
+            l_cont = F.binary_cross_entropy_with_logits(c_logits, c_tgt)
 
         with torch.no_grad():
             raw_kl = float(cat_kl(q_log[valid], p_log[valid], unimix=0.01).mean().item())

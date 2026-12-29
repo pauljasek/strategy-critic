@@ -86,6 +86,7 @@ class StrategyArchitect(nn.Module):
         n_heads: int = 4,
         n_layers: int = 2,
         n_latents: int = 8,
+        use_linear_feedback: bool = True,
     ):
         super().__init__()
         self.d_z = int(d_z)
@@ -94,9 +95,12 @@ class StrategyArchitect(nn.Module):
         self.d_model = int(d_model)
         self.n_heads = int(n_heads)
         self.d_head = self.d_model // self.n_heads
+        self.use_linear_feedback = bool(use_linear_feedback)
+        self.d_w_flat = self.d_a * self.d_z
 
-        # Node token input: [K (d_z), U (d_a), b/8.0 (1), edge_in_mean (1), edge_out_mean (1)]
-        self.node_in = nn.Linear(self.d_z + self.d_a + 3, self.d_model)
+        # Node token input: [K (d_z), U (d_a), (W/3 if enabled), b/8.0 (1), edge_in_mean (1), edge_out_mean (1)]
+        node_dim = self.d_z + self.d_a + (self.d_w_flat if self.use_linear_feedback else 0) + 3
+        self.node_in = nn.Linear(node_dim, self.d_model)
         # Normalized refinement round conditioning r_frac in [0, 1]
         self.round_emb = nn.Linear(1, self.d_model)
         # Trajectory frame input: [z_t (d_z), a_t (d_a), r_norm (1), adv_norm (1), p_t (m_max)]
@@ -127,11 +131,15 @@ class StrategyArchitect(nn.Module):
         self.head_K = nn.Linear(self.d_model, 2 * self.d_z)
         self.head_U = nn.Linear(self.d_model, 2 * self.d_a)
         self.head_b = nn.Linear(self.d_model, 2)
+        self.head_W = nn.Linear(self.d_model, 2 * self.d_w_flat) if self.use_linear_feedback else None
         self.edge_q = nn.Linear(self.d_model, 16)
         self.edge_k = nn.Linear(self.d_model, 16)
         self.head_E_ls = nn.Linear(self.d_model, 1)
 
-        for head, d_half in ((self.head_K, self.d_z), (self.head_U, self.d_a), (self.head_b, 1)):
+        init_heads = [(self.head_K, self.d_z), (self.head_U, self.d_a), (self.head_b, 1)]
+        if self.head_W is not None:
+            init_heads.append((self.head_W, self.d_w_flat))
+        for head, d_half in init_heads:
             nn.init.normal_(head.weight[:d_half], mean=0.0, std=0.01)
             nn.init.zeros_(head.bias[:d_half])
             nn.init.normal_(head.weight[d_half:], mean=0.0, std=0.01)
@@ -142,7 +150,7 @@ class StrategyArchitect(nn.Module):
         nn.init.constant_(self.head_E_ls.bias, -1.5)
 
         # Per-node residual gate sigmoid(gate_logit - 2.0) (~0.12 at init)
-        self.gate_head = nn.Linear(self.d_model, 4)
+        self.gate_head = nn.Linear(self.d_model, 5 if self.use_linear_feedback else 4)
         nn.init.zeros_(self.gate_head.weight)
         nn.init.zeros_(self.gate_head.bias)
 
@@ -150,8 +158,12 @@ class StrategyArchitect(nn.Module):
         e_in = g.E.mean(dim=1, keepdim=False).unsqueeze(-1)   # [B, M, 1]
         e_out = g.E.mean(dim=2, keepdim=True)                 # [B, M, 1]
         b_scaled = (g.b / 8.0).unsqueeze(-1)                  # [B, M, 1]
-        feat = torch.cat([g.K, g.U, b_scaled, e_in, e_out], dim=-1)
-        return self.node_in(feat)
+        parts = [g.K, g.U]
+        if self.use_linear_feedback:
+            assert g.W is not None
+            parts.append(g.W.reshape(g.batch_size, g.m_max, self.d_w_flat) / 3.0)
+        parts.extend([b_scaled, e_in, e_out])
+        return self.node_in(torch.cat(parts, dim=-1))
 
     def _cross_attn(
         self,
@@ -211,7 +223,7 @@ class StrategyArchitect(nn.Module):
             x = blk(x, g_parent.E)
         x = self.out_ln(x)
 
-        gates = torch.sigmoid(self.gate_head(x) - 2.0).unbind(dim=-1)  # 4 x [B, M]
+        gates = torch.sigmoid(self.gate_head(x) - 2.0).unbind(dim=-1)  # 4 or 5 x [B, M]
 
         mu_K, ls_K = self.head_K(x).chunk(2, dim=-1)
         mu_U, ls_U = self.head_U(x).chunk(2, dim=-1)
@@ -226,27 +238,39 @@ class StrategyArchitect(nn.Module):
         dE, lp_E = tanh_normal_sample_and_logprob(mu_E, ls_E, deterministic=deterministic)
         db, lp_b = tanh_normal_sample_and_logprob(mu_b, ls_b, deterministic=deterministic)
 
-        K_new, U_new, E_new, b_new, ov_loss = apply_graph_delta_diff(g_parent, dK, dU, dE, db, gates)
-
         lp_sum = (
             lp_K.reshape(B, -1).sum(dim=-1)
             + lp_U.reshape(B, -1).sum(dim=-1)
             + lp_E.reshape(B, -1).sum(dim=-1)
             + lp_b.reshape(B, -1).sum(dim=-1)
         )
-        n_dims = float(
-            dK[0].numel() + dU[0].numel() + dE[0].numel() + db[0].numel()
-        )
+        n_dims = float(dK[0].numel() + dU[0].numel() + dE[0].numel() + db[0].numel())
+        ls_terms = [
+            ls_K.clamp(-4.0, 1.0).mean(),
+            ls_U.clamp(-4.0, 1.0).mean(),
+            ls_E.clamp(-4.0, 1.0).mean(),
+            ls_b.clamp(-4.0, 1.0).mean(),
+        ]
+
+        if self.head_W is not None:
+            mu_W, ls_W = self.head_W(x).chunk(2, dim=-1)
+            mu_W = mu_W.view(B, self.m_max, self.d_a, self.d_z)
+            ls_W = ls_W.view(B, self.m_max, self.d_a, self.d_z)
+            dW, lp_W = tanh_normal_sample_and_logprob(mu_W, ls_W, deterministic=deterministic)
+            K_new, U_new, E_new, b_new, W_new, ov_loss = apply_graph_delta_diff(
+                g_parent, dK, dU, dE, db, gates, dW_raw=dW
+            )
+            lp_sum = lp_sum + lp_W.reshape(B, -1).sum(dim=-1)
+            n_dims = n_dims + float(dW[0].numel())
+            ls_terms.append(ls_W.clamp(-4.0, 1.0).mean())
+        else:
+            K_new, U_new, E_new, b_new, ov_loss = apply_graph_delta_diff(g_parent, dK, dU, dE, db, gates)
+            W_new = None
+
         log_prob = lp_sum / max(1.0, n_dims)
+        ls_cat_mean = sum(ls_terms) / float(len(ls_terms))
 
-        ls_cat_mean = (
-            ls_K.clamp(-4.0, 1.0).mean()
-            + ls_U.clamp(-4.0, 1.0).mean()
-            + ls_E.clamp(-4.0, 1.0).mean()
-            + ls_b.clamp(-4.0, 1.0).mean()
-        ) * 0.25
-
-        return StrategyGraph(K=K_new, U=U_new, E=E_new, b=b_new), log_prob, ov_loss, ls_cat_mean
+        return StrategyGraph(K=K_new, U=U_new, E=E_new, b=b_new, W=W_new), log_prob, ov_loss, ls_cat_mean
 
     def forward(
         self,

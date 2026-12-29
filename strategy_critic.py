@@ -290,6 +290,7 @@ def optimize_graphs_adam(
     alpha_cvar: float = 1.0,
     lambda_pars: float = 0.005,
     tau_r: float = 0.2,
+    use_linear_feedback: bool = True,
 ) -> tuple[StrategyGraph, torch.Tensor]:
     """Optimize a batch of StrategyGraph candidates on J_imag(G^(0..H)) with canonicalized Adam."""
     if n_steps <= 0:
@@ -316,27 +317,36 @@ def optimize_graphs_adam(
         U = nn.Parameter(seed_graphs.U.detach().clone())
         E = nn.Parameter(seed_graphs.E.detach().clone())
         b = nn.Parameter(seed_graphs.b.detach().clone())
-        opt = torch.optim.Adam([K, U, E, b], lr=lr)
+        assert seed_graphs.W is not None
+        if use_linear_feedback:
+            W = nn.Parameter(seed_graphs.W.detach().clone())
+            params = [K, U, E, b, W]
+        else:
+            W = torch.zeros_like(seed_graphs.W.detach())
+            params = [K, U, E, b]
+        opt = torch.optim.Adam(params, lr=lr)
         last_scores = torch.zeros(seed_graphs.batch_size, device=seed_graphs.device)
         for _ in range(n_steps):
             opt.zero_grad()
-            cur = StrategyGraph(K=K, U=U, E=E, b=b)
+            cur = StrategyGraph(K=K, U=U, E=E, b=b, W=W)
             scores, _ = compute_imagination_objective(
                 wm, critic, cur, e_starts, h_starts, z_starts, p_starts,
                 gamma=gamma, horizon=horizon, s_particles=s_particles,
                 alpha_cvar=alpha_cvar, lambda_pars=lambda_pars, tau_r=tau_r,
             )
             (-scores.sum()).backward()
-            torch.nn.utils.clip_grad_norm_([K, U, E, b], 10.0)
+            torch.nn.utils.clip_grad_norm_(params, 10.0)
             opt.step()
             with torch.no_grad():
-                c = StrategyGraph(K=K.data, U=U.data, E=E.data, b=b.data).canonicalize()
+                c = StrategyGraph(K=K.data, U=U.data, E=E.data, b=b.data, W=W.data).canonicalize()
                 K.data.copy_(c.K)
                 U.data.copy_(c.U)
                 E.data.copy_(c.E)
                 b.data.copy_(c.b)
+                if use_linear_feedback:
+                    W.data.copy_(c.W)
             last_scores = scores.detach()
-        out = StrategyGraph(K=K.detach(), U=U.detach(), E=E.detach(), b=b.detach()).canonicalize()
+        out = StrategyGraph(K=K.detach(), U=U.detach(), E=E.detach(), b=b.detach(), W=W.detach()).canonicalize()
         return out, last_scores
     finally:
         for p, r in zip(wm.parameters(), wm_req):
