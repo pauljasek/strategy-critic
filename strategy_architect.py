@@ -212,6 +212,9 @@ class StrategyArchitect(nn.Module):
         self.A_in = nn.Linear(self.d_A_flat, self.d_model) if self.mlp_rank > 0 else None
         self.B_in = nn.Linear(self.d_B_flat, self.d_model) if self.mlp_rank > 0 else None
         self.round_emb = nn.Linear(1, self.d_model)
+        self.brief_emb = nn.Linear(1, self.d_model)
+        nn.init.normal_(self.brief_emb.weight, mean=0.0, std=0.02)
+        nn.init.zeros_(self.brief_emb.bias)
 
         # Trajectory frame input (fixed dim independent of M!): [z_t (d_z), a_t (d_a), r_norm (1), adv_norm (1)]
         self.frame_in = nn.Linear(self.d_z + self.d_a + 2, self.d_model)
@@ -353,6 +356,8 @@ class StrategyArchitect(nn.Module):
         node_blame: torch.Tensor | None = None,
         edge_blame: torch.Tensor | None = None,
         peer_G: StrategyGraph | None = None,
+        peer_occ: torch.Tensor | None = None,
+        brief: torch.Tensor | None = None,
         r_frac: float = 0.0,
         deterministic: bool = False,
         k_ctx_override: int | None = None,
@@ -384,7 +389,8 @@ class StrategyArchitect(nn.Module):
 
         x = self._embed_subset(g_parent, ctx_idx, occ, blame_norm)  # [B, K, D]
         r_t = torch.full((B, 1, 1), float(r_frac), device=dev, dtype=dt)
-        x = x + self.round_emb(r_t)
+        brief_t = torch.zeros(B, 1, device=dev, dtype=dt) if brief is None else brief.to(device=dev, dtype=dt).reshape(B, 1)
+        x = x + self.round_emb(r_t) + self.brief_emb(brief_t).unsqueeze(1)
 
         # 2. Perceiver trajectory compression O(N_lat * T)
         f_emb = self.frame_in(traj_frames)
@@ -393,13 +399,23 @@ class StrategyArchitect(nn.Module):
         lat = self.perc_ln(lat + self._cross_attn(lat, f_emb, self.perc_q, self.perc_kv, self.perc_out, key_bias=f_bias))
         x = self.ev_ln(x + self._cross_attn(x, lat, self.ev_q, self.ev_kv, self.ev_out))
 
-        # 3. Optional peer_G attention (over peer's top-K active slots by bias)
+        # 3. Optional peer_G attention (permutation-equivariant active-slot selection by peer_occ or U/B_w norms)
         if peer_G is not None:
             k_peer = min(peer_G.m_max, k_ctx)
-            _, peer_idx = torch.topk(peer_G.b, k=k_peer, dim=-1)
-            zero_occ = torch.full((B, peer_G.m_max), 1.0 / float(peer_G.m_max), device=dev, dtype=dt)
+            if peer_occ is not None:
+                peer_score = peer_occ.to(device=dev, dtype=dt)
+                peer_occ_in = peer_score
+            else:
+                u_norm = peer_G.U.norm(dim=-1)
+                if peer_G.mlp_rank > 0:
+                    bw_norm = peer_G.B_w.flatten(-2).norm(dim=-1)
+                else:
+                    bw_norm = torch.zeros_like(u_norm)
+                peer_score = u_norm + bw_norm
+                peer_occ_in = torch.full((B, peer_G.m_max), 1.0 / float(peer_G.m_max), device=dev, dtype=dt)
+            _, peer_idx = torch.topk(peer_score, k=k_peer, dim=-1)
             zero_bl = torch.zeros(B, peer_G.m_max, device=dev, dtype=dt)
-            p_emb = self._embed_subset(peer_G, peer_idx, zero_occ, zero_bl)
+            p_emb = self._embed_subset(peer_G, peer_idx, peer_occ_in, zero_bl)
             b_p_idx = torch.arange(B, device=dev).unsqueeze(1).expand(B, k_peer)
             p_bias = -8.0 * F.relu(-6.0 - peer_G.b[b_p_idx, peer_idx])
             x = self.peer_ln(x + self._cross_attn(x, p_emb, self.peer_q, self.peer_kv, self.peer_out, key_bias=p_bias))
@@ -543,13 +559,15 @@ class StrategyArchitect(nn.Module):
         node_blame: torch.Tensor | None = None,
         edge_blame: torch.Tensor | None = None,
         peer_G: StrategyGraph | None = None,
+        peer_occ: torch.Tensor | None = None,
+        brief: torch.Tensor | None = None,
         r_frac: float = 0.0,
         deterministic: bool = True,
     ) -> StrategyGraph:
         g_out, _, _, _, _ = self.forward_stochastic(
             g_parent, traj_frames, traj_mask,
             occ=occ, node_blame=node_blame, edge_blame=edge_blame,
-            peer_G=peer_G, r_frac=r_frac, deterministic=deterministic,
+            peer_G=peer_G, peer_occ=peer_occ, brief=brief, r_frac=r_frac, deterministic=deterministic,
         )
         return g_out
 
@@ -660,6 +678,7 @@ def compute_architect_j_imag_loss(
     s_starts: torch.Tensor,
     *,
     peer_G: StrategyGraph | None = None,
+    peer_occ: torch.Tensor | None = None,
     cons_batch: tuple[torch.Tensor, ...] | None = None,
     lambda_cons: float = 0.15,
     beta_cons: float = 0.5,
@@ -672,14 +691,17 @@ def compute_architect_j_imag_loss(
     gamma: float = 0.99,
     lam: float = 0.95,
     beta_unc: float = 0.25,
+    use_brief: bool = True,
     lambda_load: float = 0.01,
     alpha_ent: float = 1e-3,
     lambda_div: float = 0.02,
     lambda_ov: float = 1e-3,
     tau_r: float = 0.2,
+    actor_grad: str = "fog",
+    eta_ent: float = 3e-4,
     return_round_graphs: bool = False,
 ) -> tuple[torch.Tensor, dict]:
-    """Forward-only R-round J_imag + L_cons hyper-actor loss on A_phi (zero BPTT across rounds)."""
+    """Forward-only R-round brief-conditioned J_imag + L_cons hyper-actor loss on A_phi (zero BPTT across rounds)."""
     B_p = g_parents.batch_size
     N_d = int(n_drafts)
     R = max(1, int(n_rounds))
@@ -698,6 +720,7 @@ def compute_architect_j_imag_loss(
     try:
         g_cur = g_parents.repeat_interleave(N_d)
         peer_exp = peer_G.repeat_interleave(N_d) if peer_G is not None else None
+        peer_occ_exp = peer_occ.repeat_interleave(N_d, dim=0) if peer_occ is not None else None
         rf_exp = real_frames.repeat_interleave(N_d, dim=0)
         rm_exp = real_mask.repeat_interleave(N_d, dim=0)
         occ_cur = init_blame["occ"].repeat_interleave(N_d, dim=0)
@@ -709,6 +732,13 @@ def compute_architect_j_imag_loss(
         z_exp = z_starts.repeat_interleave(N_d, dim=0)
         p_exp = p_starts.repeat_interleave(N_d, dim=0)
         s_exp = s_starts.repeat_interleave(N_d, dim=0)
+
+        if use_brief:
+            brief_vec = torch.empty(B_tot, 1, device=z_exp.device, dtype=z_exp.dtype).uniform_(-1.0, 1.0)
+            beta_eff: float | torch.Tensor = 0.5 * brief_vec.squeeze(-1)
+        else:
+            brief_vec = None
+            beta_eff = float(beta_unc)
 
         M_s = z_starts.shape[1]
         z0_flat = z_exp.reshape(B_tot * M_s, wm.d_z)
@@ -737,7 +767,8 @@ def compute_architect_j_imag_loss(
             g_r, lp_r, ov_r, mean_ls_r, _ = architect.forward_stochastic(
                 g_in, fr_in, mk_in,
                 occ=occ_in, node_blame=nb_in, edge_blame=eb_in,
-                peer_G=peer_exp, r_frac=r_frac, deterministic=False,
+                peer_G=peer_exp, peer_occ=peer_occ_exp, brief=brief_vec,
+                r_frac=r_frac, deterministic=False,
             )
             if return_round_graphs:
                 round_graphs.append(g_r)
@@ -745,7 +776,8 @@ def compute_architect_j_imag_loss(
             j_r, _, _ = compute_imagination_objective(
                 wm, critic, g_r, e_exp, h_exp, z_exp, p_exp, s_exp,
                 gamma=gamma, lam=lam, horizon=horizon, s_particles=s_particles,
-                beta_unc=beta_unc, lambda_load=lambda_load, tau_r=tau_r,
+                beta_unc=beta_eff, lambda_load=lambda_load, tau_r=tau_r,
+                actor_grad=actor_grad, eta_ent=eta_ent,
             )
 
             l_cons_r = torch.zeros((), device=z_exp.device, dtype=z_exp.dtype)
@@ -820,6 +852,9 @@ def generate_architect_candidates(
     s_starts: torch.Tensor,
     *,
     peer_G: StrategyGraph | None = None,
+    peer_occ: torch.Tensor | None = None,
+    brief: torch.Tensor | None = None,
+    use_brief: bool = True,
     n_drafts: int = 3,
     n_rounds: int = 2,
     horizon: int = 10,
@@ -830,8 +865,8 @@ def generate_architect_candidates(
     beta_unc: float = 0.0,
     lambda_load: float = 0.01,
     tau_r: float = 0.2,
-) -> tuple[StrategyGraph, torch.Tensor, dict[str, float]]:
-    """Forward-only no_grad generation of B_parent * N_draft surgical candidates (zero post-gen Adam!)."""
+) -> tuple[StrategyGraph, torch.Tensor, dict]:
+    """Forward-only no_grad generation of B_parent * N_draft brief-conditioned surgical candidates (zero post-gen Adam!)."""
     was_train = architect.training
     architect.eval()
     B_p = g_parents.batch_size
@@ -841,6 +876,7 @@ def generate_architect_candidates(
 
     g_cur = g_parents.repeat_interleave(N_d)
     peer_exp = peer_G.repeat_interleave(N_d) if peer_G is not None else None
+    peer_occ_exp = peer_occ.repeat_interleave(N_d, dim=0) if peer_occ is not None else None
     rf_exp = real_frames.repeat_interleave(N_d, dim=0)
     rm_exp = real_mask.repeat_interleave(N_d, dim=0)
     occ_cur = init_blame["occ"].repeat_interleave(N_d, dim=0)
@@ -852,6 +888,16 @@ def generate_architect_candidates(
     z_exp = z_starts.repeat_interleave(N_d, dim=0)
     p_exp = p_starts.repeat_interleave(N_d, dim=0)
     s_exp = s_starts.repeat_interleave(N_d, dim=0)
+
+    if brief is not None:
+        brief_vec = brief.to(device=z_exp.device, dtype=z_exp.dtype).reshape(B_tot, 1)
+        beta_eff: float | torch.Tensor = 0.5 * brief_vec.squeeze(-1)
+    elif use_brief:
+        brief_vec = torch.empty(B_tot, 1, device=z_exp.device, dtype=z_exp.dtype).uniform_(-1.0, 1.0)
+        beta_eff = 0.5 * brief_vec.squeeze(-1)
+    else:
+        brief_vec = torch.zeros(B_tot, 1, device=z_exp.device, dtype=z_exp.dtype)
+        beta_eff = float(beta_unc)
 
     M_s = z_starts.shape[1]
     z0_flat = z_exp.reshape(B_tot * M_s, wm.d_z)
@@ -875,13 +921,14 @@ def generate_architect_candidates(
         g_r, _, _, _, _ = architect.forward_stochastic(
             g_cur, fr_in, mk_in,
             occ=occ_in, node_blame=nb_in, edge_blame=eb_in,
-            peer_G=peer_exp, r_frac=r_frac, deterministic=False,
+            peer_G=peer_exp, peer_occ=peer_occ_exp, brief=brief_vec,
+            r_frac=r_frac, deterministic=False,
         )
         g_r = g_r.detach().canonicalize()
         sc_r, _, _ = compute_imagination_objective(
             wm, critic, g_r, e_exp, h_exp, z_exp, p_exp, s_exp,
             gamma=gamma, lam=lam, horizon=horizon, s_particles=s_particles,
-            beta_unc=beta_unc, lambda_load=lambda_load, tau_r=tau_r,
+            beta_unc=beta_eff, lambda_load=lambda_load, tau_r=tau_r,
         )
         round_graphs.append(g_r)
         round_scores.append(sc_r)
@@ -904,6 +951,7 @@ def generate_architect_candidates(
         "gen_r_improve": r_imp,
         "best_round": float(best_r_idx.float().mean().item()),
         "gen_act_rms": gen_rms,
+        "briefs": brief_vec.squeeze(-1).detach().cpu(),
     }
 
 
@@ -922,6 +970,7 @@ def compute_awr_loss(
     node_blame: torch.Tensor | None = None,
     edge_blame: torch.Tensor | None = None,
     peer_G: StrategyGraph | None = None,
+    peer_occ: torch.Tensor | None = None,
     lambda_load: float = 0.01,
     tau_r: float = 0.2,
 ) -> tuple[torch.Tensor, dict[str, float]]:
@@ -929,7 +978,7 @@ def compute_awr_loss(
     g_out = architect(
         g_parent, traj_frames, traj_mask,
         occ=occ, node_blame=node_blame, edge_blame=edge_blame,
-        peer_G=peer_G, deterministic=True,
+        peer_G=peer_G, peer_occ=peer_occ, deterministic=True,
     )
     a_pred, p_seq, _, pd_seq = g_out.route_sequence(
         winner_z, is_first=winner_is_first, tau_r=tau_r, return_dense_p=True

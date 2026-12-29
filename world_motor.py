@@ -364,10 +364,20 @@ def compute_world_model_loss(
     l_m_reg = 0.05 * m.pow(2).sum(dim=-1).mean()
     zero = torch.zeros((), device=z.device, dtype=z.dtype)
 
+    # GRU cold-start warmup mask: exclude mid-episode t < 4 steps unless an episode reset occurred in the slice
+    has_reset = batch.is_first.cumsum(dim=1) > 0.5
+    t_idx_seq = torch.arange(T, device=z.device).unsqueeze(0)
+    belief_warm = (t_idx_seq >= 4) | has_reset  # [B, T]
+
     # 1. R2-Dreamer Internal Barlow Twins L_BT(e_logits, Proj(h_t)) + u_std in [1,2] band + u_off
     if lambda_bt > 0.0:
-        e_logits = wm.encode_obs_logits(batch.obs).reshape(-1, wm.d_e)
-        k_flat = wm.bt_proj(h.reshape(-1, wm.d_h))
+        e_logits_all = wm.encode_obs_logits(batch.obs)
+        if int(belief_warm.sum().item()) >= 4:
+            e_logits = e_logits_all[belief_warm]
+            k_flat = wm.bt_proj(h[belief_warm])
+        else:
+            e_logits = e_logits_all.reshape(-1, wm.d_e)
+            k_flat = wm.bt_proj(h.reshape(-1, wm.d_h))
         l_bt = barlow_twins_loss(e_logits, k_flat)
     else:
         l_bt = zero
@@ -438,7 +448,9 @@ def compute_world_model_loss(
     # 4. Multi-step latent consistency (k=1 post, k=2..H_tr prior) + terminal-weighted DreamerV3 KL + dual k=1 rew/cont
     e_cur = e[:, :-1]
     h_cur = h[:, :-1]
-    alive = (1.0 - batch.is_first[:, 1:]) > 0.5
+    alive_base = (1.0 - batch.is_first[:, 1:]) > 0.5
+    alive_warm = alive_base & belief_warm[:, :-1]
+    alive = alive_warm if alive_warm.any() else alive_base
 
     dyn_acc = zero
     kl_acc = zero
