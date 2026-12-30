@@ -1,16 +1,11 @@
-"""High-Capacity Modular StrategyGraph (v3).
+"""High-Capacity Stochastic Modular StrategyGraph (v4.0).
 
-Architecture (per docs/MASTER_PLAN.md Section 2.1):
-  - Scalable M-node graph (default M=64, 1-flag ablatable to M=16 flat).
-  - Sparse top-k concurrent routing (default k=4, O(k) execution per step).
-  - Low-rank factorized transition matrix E = (E_out @ E_in^T) / sqrt(r_e) (O(M * r_e)).
-  - Zero-init bottleneck micro-expert nodes:
-        a_j(z_t, s_t) = U_j + B_j @ SiLU(LN(A_j @ [z_t, s_t]))
-    with B_j zero-initialized for clean, stable startup (r=8 default; r=0 for flat rank-0 ablation).
-  - Explicit gated strategy registers s_t in R^{d_s} (d_s=16 default; d_s=0 ablatable):
-        s_{t+1} = (1 - g_t) * s_t + g_t * ds_t
-  - Post-mix squashing: a_t = tanh(sum_{j in top-k} p_{t,j} * a_j(z_t, s_t)).
-  - MoE load-balancing regularizer & zero-regression Node Mitosis primitive.
+Preserves v3's proven M=64, top_k=4, low-rank E, zero-init bottleneck micro-experts, and gated
+strategy registers, while adding:
+  - Per-node bounded log_std [B, M, d_a] for native tanh-normal stochastic policy execution
+    (supporting DreamerV3-style Imagined REINFORCE + entropy regularization).
+  - Bit-exact edit_mask preservation on b_new and all tensors inside apply_graph_delta_diff.
+  - Constant-energy node-subset VP-SDE mutation primitive for Tier-0 pool exploration.
 """
 
 from __future__ import annotations
@@ -19,24 +14,31 @@ from dataclasses import dataclass
 import math
 
 import torch
+from torch.distributions import Normal
 import torch.nn.functional as F
+
+
+def tanh_normal_sample_and_logprob(
+    mu: torch.Tensor,
+    log_std: torch.Tensor,
+    *,
+    deterministic: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Reparameterized tanh-squashed Gaussian sample, per-element log_prob, and raw Gaussian entropy."""
+    ls = log_std.clamp(-3.0, 0.0)
+    std = ls.exp()
+    dist = Normal(mu, std)
+    raw = mu if deterministic else dist.rsample()
+    a = torch.tanh(raw)
+    log_det = 2.0 * (math.log(2.0) - raw - F.softplus(-2.0 * raw))
+    log_prob = dist.log_prob(raw) - log_det
+    ent = 0.5 + 0.5 * math.log(2.0 * math.pi) + ls
+    return a, log_prob, ent
 
 
 @dataclass
 class StrategyGraph:
-    """Batched high-capacity modular Strategy Graph.
-
-    Shapes (with d_in = d_z + d_s):
-        K:     [B, M, d_in]       unit-norm trigger keys
-        U:     [B, M, d_a]        action bias atoms in [-4.0, 4.0]
-        E_out: [B, M, r_e]        outgoing low-rank transition embeddings in [-2.5, 2.5]
-        E_in:  [B, M, r_e]        incoming low-rank transition embeddings in [-2.5, 2.5]
-        b:     [B, M]             trigger biases in [-8.0, 0.0] (max-shifted)
-        A:     [B, M, r, d_in]    micro-expert input projections in [-2.0, 2.0] (r=0 => empty)
-        B_w:   [B, M, d_a, r]     micro-expert output projections in [-2.0, 2.0] (zero-init)
-        S_g:   [B, M, d_s]        strategy register gate logits in [-4.0, 4.0] (d_s=0 => empty)
-        S_u:   [B, M, d_s]        strategy register candidate updates in [-4.0, 4.0]
-    """
+    """Batched high-capacity stochastic modular Strategy Graph."""
 
     K: torch.Tensor
     U: torch.Tensor
@@ -47,8 +49,8 @@ class StrategyGraph:
     B_w: torch.Tensor
     S_g: torch.Tensor
     S_u: torch.Tensor
+    log_std: torch.Tensor
     top_k: int = 4
-    log_std: torch.Tensor | None = None
 
     @property
     def batch_size(self) -> int:
@@ -91,167 +93,57 @@ class StrategyGraph:
         return self.K.dtype
 
     def num_parameters(self) -> int:
-        """Structured parameter count per single graph (batch element)."""
         return sum(t.numel() // self.batch_size for t in self.tensors())
 
     def tensors(self) -> tuple[torch.Tensor, ...]:
-        base = (self.K, self.U, self.E_out, self.E_in, self.b, self.A, self.B_w, self.S_g, self.S_u)
-        return base + (self.log_std,) if self.log_std is not None else base
+        return (self.K, self.U, self.E_out, self.E_in, self.b, self.A, self.B_w, self.S_g, self.S_u, self.log_std)
 
     def edge_matrix(self) -> torch.Tensor:
-        """Materialize low-rank transition matrix [B, M, M] = (E_out @ E_in^T) / r_e."""
         scale = 1.0 / float(max(1, self.edge_rank))
         return torch.einsum("bir,bjr->bij", self.E_out, self.E_in) * scale
 
     def to(self, device: torch.device | str) -> "StrategyGraph":
-        return StrategyGraph(
-            K=self.K.to(device),
-            U=self.U.to(device),
-            E_out=self.E_out.to(device),
-            E_in=self.E_in.to(device),
-            b=self.b.to(device),
-            A=self.A.to(device),
-            B_w=self.B_w.to(device),
-            S_g=self.S_g.to(device),
-            S_u=self.S_u.to(device),
-            top_k=self.top_k,
-            log_std=self.log_std.to(device) if self.log_std is not None else None,
-        )
+        return StrategyGraph(*[t.to(device) for t in self.tensors()], top_k=self.top_k)
 
     def detach(self) -> "StrategyGraph":
-        return StrategyGraph(
-            K=self.K.detach(),
-            U=self.U.detach(),
-            E_out=self.E_out.detach(),
-            E_in=self.E_in.detach(),
-            b=self.b.detach(),
-            A=self.A.detach(),
-            B_w=self.B_w.detach(),
-            S_g=self.S_g.detach(),
-            S_u=self.S_u.detach(),
-            top_k=self.top_k,
-            log_std=self.log_std.detach() if self.log_std is not None else None,
-        )
+        return StrategyGraph(*[t.detach() for t in self.tensors()], top_k=self.top_k)
 
     def clone(self) -> "StrategyGraph":
-        return StrategyGraph(
-            K=self.K.clone(),
-            U=self.U.clone(),
-            E_out=self.E_out.clone(),
-            E_in=self.E_in.clone(),
-            b=self.b.clone(),
-            A=self.A.clone(),
-            B_w=self.B_w.clone(),
-            S_g=self.S_g.clone(),
-            S_u=self.S_u.clone(),
-            top_k=self.top_k,
-            log_std=self.log_std.clone() if self.log_std is not None else None,
-        )
+        return StrategyGraph(*[t.clone() for t in self.tensors()], top_k=self.top_k)
 
     def canonicalize(self) -> "StrategyGraph":
-        """Enforce unit-norm keys and bounded modular parameters after every edit or gradient step."""
         K = self.K / self.K.norm(dim=-1, keepdim=True).clamp(min=1e-6)
         U = self.U.clamp(-4.0, 4.0)
         E_out = self.E_out.clamp(-2.5, 2.5)
         E_in = self.E_in.clamp(-2.5, 2.5)
-        b_shift = self.b - self.b.max(dim=-1, keepdim=True).values
-        b = b_shift.clamp(-16.0, 0.0)
+        b = (self.b - self.b.max(dim=-1, keepdim=True).values).clamp(-16.0, 0.0)
         A = self.A.clamp(-2.0, 2.0)
         B_w = self.B_w.clamp(-2.0, 2.0)
         S_g = self.S_g.clamp(-4.0, 4.0)
         S_u = self.S_u.clamp(-4.0, 4.0)
-        ls = self.log_std.clamp(-3.0, 0.0) if self.log_std is not None else None
-        return StrategyGraph(
-            K=K, U=U, E_out=E_out, E_in=E_in, b=b, A=A, B_w=B_w, S_g=S_g, S_u=S_u, top_k=self.top_k, log_std=ls
-        )
+        ls = self.log_std.clamp(-3.0, 0.0)
+        return StrategyGraph(K, U, E_out, E_in, b, A, B_w, S_g, S_u, ls, top_k=self.top_k)
 
     def slice_single(self, idx: int) -> "StrategyGraph":
         s = slice(idx, idx + 1)
-        return StrategyGraph(
-            K=self.K[s], U=self.U[s], E_out=self.E_out[s], E_in=self.E_in[s],
-            b=self.b[s], A=self.A[s], B_w=self.B_w[s], S_g=self.S_g[s], S_u=self.S_u[s],
-            top_k=self.top_k,
-            log_std=self.log_std[s] if self.log_std is not None else None,
-        )
+        return StrategyGraph(*[t[s] for t in self.tensors()], top_k=self.top_k)
 
     def expand_batch(self, batch_size: int) -> "StrategyGraph":
-        assert self.batch_size == 1, "expand_batch expects batch_size == 1"
+        assert self.batch_size == 1
         B = int(batch_size)
-        return StrategyGraph(
-            K=self.K.expand(B, -1, -1),
-            U=self.U.expand(B, -1, -1),
-            E_out=self.E_out.expand(B, -1, -1),
-            E_in=self.E_in.expand(B, -1, -1),
-            b=self.b.expand(B, -1),
-            A=self.A.expand(B, -1, -1, -1),
-            B_w=self.B_w.expand(B, -1, -1, -1),
-            S_g=self.S_g.expand(B, -1, -1),
-            S_u=self.S_u.expand(B, -1, -1),
-            top_k=self.top_k,
-            log_std=self.log_std.expand(B, -1, -1) if self.log_std is not None else None,
-        )
+        return StrategyGraph(*[t.expand(B, *([-1] * (t.ndim - 1))) for t in self.tensors()], top_k=self.top_k)
 
     def repeat_interleave(self, repeats: int) -> "StrategyGraph":
         r = int(repeats)
-        return StrategyGraph(
-            K=self.K.repeat_interleave(r, dim=0),
-            U=self.U.repeat_interleave(r, dim=0),
-            E_out=self.E_out.repeat_interleave(r, dim=0),
-            E_in=self.E_in.repeat_interleave(r, dim=0),
-            b=self.b.repeat_interleave(r, dim=0),
-            A=self.A.repeat_interleave(r, dim=0),
-            B_w=self.B_w.repeat_interleave(r, dim=0),
-            S_g=self.S_g.repeat_interleave(r, dim=0),
-            S_u=self.S_u.repeat_interleave(r, dim=0),
-            top_k=self.top_k,
-            log_std=self.log_std.repeat_interleave(r, dim=0) if self.log_std is not None else None,
-        )
+        return StrategyGraph(*[t.repeat_interleave(r, dim=0) for t in self.tensors()], top_k=self.top_k)
 
     def permute_slots(self, perm: torch.Tensor) -> "StrategyGraph":
-        """Apply a node permutation `perm [M]` to verify exact permutation equivariance."""
-        return StrategyGraph(
-            K=self.K[:, perm, :],
-            U=self.U[:, perm, :],
-            E_out=self.E_out[:, perm, :],
-            E_in=self.E_in[:, perm, :],
-            b=self.b[:, perm],
-            A=self.A[:, perm, :, :],
-            B_w=self.B_w[:, perm, :, :],
-            S_g=self.S_g[:, perm, :],
-            S_u=self.S_u[:, perm, :],
-            top_k=self.top_k,
-            log_std=self.log_std[:, perm, :] if self.log_std is not None else None,
-        )
+        return StrategyGraph(*[t[:, perm] for t in self.tensors()], top_k=self.top_k)
 
     @staticmethod
     def cat(graphs: list["StrategyGraph"]) -> "StrategyGraph":
-        has_ls = any(g.log_std is not None for g in graphs)
-        ls_cat = (
-            torch.cat(
-                [
-                    g.log_std
-                    if g.log_std is not None
-                    else torch.full((g.batch_size, g.m_max, g.d_a), -0.7, device=g.device, dtype=g.dtype)
-                    for g in graphs
-                ],
-                dim=0,
-            )
-            if has_ls
-            else None
-        )
-        return StrategyGraph(
-            K=torch.cat([g.K for g in graphs], dim=0),
-            U=torch.cat([g.U for g in graphs], dim=0),
-            E_out=torch.cat([g.E_out for g in graphs], dim=0),
-            E_in=torch.cat([g.E_in for g in graphs], dim=0),
-            b=torch.cat([g.b for g in graphs], dim=0),
-            A=torch.cat([g.A for g in graphs], dim=0),
-            B_w=torch.cat([g.B_w for g in graphs], dim=0),
-            S_g=torch.cat([g.S_g for g in graphs], dim=0),
-            S_u=torch.cat([g.S_u for g in graphs], dim=0),
-            top_k=graphs[0].top_k,
-            log_std=ls_cat,
-        )
+        cols = [torch.cat([g.tensors()[i] for g in graphs], dim=0) for i in range(10)]
+        return StrategyGraph(*cols, top_k=graphs[0].top_k)
 
     @staticmethod
     def random_init(
@@ -265,11 +157,10 @@ class StrategyGraph:
         node_mlp_rank: int = 8,
         d_s: int = 16,
         n_active: int | None = None,
-        stochastic: bool = False,
+        init_log_std: float = -1.2,
         device: torch.device | str = "cpu",
         dtype: torch.dtype = torch.float32,
     ) -> "StrategyGraph":
-        """Initialize a modular StrategyGraph with zero-init micro-expert output B_w."""
         B, M = int(batch_size), int(m_max)
         r_e = max(1, int(edge_rank))
         r_m = max(0, int(node_mlp_rank))
@@ -289,7 +180,7 @@ class StrategyGraph:
         b[:, :n_act] = 0.0
 
         A = torch.zeros(B, M, r_m, d_in, device=device, dtype=dtype)
-        B_w = torch.zeros(B, M, d_a, r_m, device=device, dtype=dtype)  # zero-init residual!
+        B_w = torch.zeros(B, M, d_a, r_m, device=device, dtype=dtype)
         if r_m > 0:
             A[:, :n_act] = torch.randn(B, n_act, r_m, d_in, device=device, dtype=dtype) / math.sqrt(d_in)
 
@@ -298,39 +189,34 @@ class StrategyGraph:
         if ds > 0:
             S_u[:, :n_act] = torch.randn(B, n_act, ds, device=device, dtype=dtype) * 0.2
 
-        ls = torch.full((B, M, d_a), -0.7, device=device, dtype=dtype) if stochastic else None
-
-        return StrategyGraph(
-            K=K, U=U, E_out=E_out, E_in=E_in, b=b, A=A, B_w=B_w, S_g=S_g, S_u=S_u, top_k=k_eff, log_std=ls
-        ).canonicalize()
+        ls = torch.full((B, M, d_a), float(init_log_std), device=device, dtype=dtype)
+        return StrategyGraph(K, U, E_out, E_in, b, A, B_w, S_g, S_u, ls, top_k=k_eff).canonicalize()
 
     def init_state(self, batch_size: int | None = None) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return zero-initialized `(p_prev [B, M], s_prev [B, d_s])`."""
         B = self.batch_size if batch_size is None else int(batch_size)
-        p0 = torch.zeros(B, self.m_max, device=self.device, dtype=self.dtype)
-        s0 = torch.zeros(B, self.d_s, device=self.device, dtype=self.dtype)
-        return p0, s0
+        return (
+            torch.zeros(B, self.m_max, device=self.device, dtype=self.dtype),
+            torch.zeros(B, self.d_s, device=self.device, dtype=self.dtype),
+        )
 
-    def _route_core(
+    def _route_pre(
         self,
         z_t: torch.Tensor,
         p_prev: torch.Tensor,
         s_prev: torch.Tensor | None = None,
         *,
         tau_r: float = 0.2,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        """Shared O(k) sparse top-k modular routing core returning (a_pre, p_t, s_next, p_dense, log_std_mix)."""
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         B, M = self.batch_size, self.m_max
         ds = self.d_s
         if s_prev is None:
             s_prev = torch.zeros(B, ds, device=z_t.device, dtype=z_t.dtype)
 
-        x_in = torch.cat([z_t, s_prev], dim=-1) if ds > 0 else z_t  # [B, d_in]
+        x_in = torch.cat([z_t, s_prev], dim=-1) if ds > 0 else z_t
         x_norm = x_in / x_in.norm(dim=-1, keepdim=True).clamp(min=1e-6)
         k_norm = self.K / self.K.norm(dim=-1, keepdim=True).clamp(min=1e-6)
         cos_sim = torch.einsum("bd,bjd->bj", x_norm, k_norm) / float(tau_r)
 
-        # Low-rank factorized transition bias: O(M * r_e), scaled to match cos_sim range
         e_out_c = self.E_out.clamp(-2.5, 2.5)
         e_in_c = self.E_in.clamp(-2.5, 2.5)
         msg = torch.einsum("bi,bir->br", p_prev, e_out_c)
@@ -342,19 +228,19 @@ class StrategyGraph:
         k_eff = min(self.top_k, M)
         r_m = self.mlp_rank
         U_c = self.U.clamp(-4.0, 4.0)
-        ls_mix: torch.Tensor | None = None
+        ls_c = self.log_std.clamp(-3.0, 0.0)
 
         if k_eff < M:
-            topk_vals, topk_idx = torch.topk(logits, k=k_eff, dim=-1)  # [B, k]
-            p_k = F.softmax(topk_vals, dim=-1)  # [B, k]
+            topk_vals, topk_idx = torch.topk(logits, k=k_eff, dim=-1)
+            p_k = F.softmax(topk_vals, dim=-1)
             p_t = torch.zeros_like(logits).scatter_(-1, topk_idx, p_k)
 
-            # Gather strictly top-k active nodes -> O(k) micro-expert execution
             b_idx = torch.arange(B, device=z_t.device).unsqueeze(1).expand(B, k_eff)
-            U_k = U_c[b_idx, topk_idx]  # [B, k, d_a]
+            U_k = U_c[b_idx, topk_idx]
+            ls_k = ls_c[b_idx, topk_idx]
             if r_m > 0:
-                A_k = self.A.clamp(-2.0, 2.0)[b_idx, topk_idx]    # [B, k, r, d_in]
-                B_k = self.B_w.clamp(-2.0, 2.0)[b_idx, topk_idx]  # [B, k, d_a, r]
+                A_k = self.A.clamp(-2.0, 2.0)[b_idx, topk_idx]
+                B_k = self.B_w.clamp(-2.0, 2.0)[b_idx, topk_idx]
                 pre_h = torch.einsum("bkrd,bd->bkr", A_k, x_in)
                 h_k = F.silu(F.layer_norm(pre_h, (r_m,)))
                 a_k = U_k + torch.einsum("bkar,bkr->bka", B_k, h_k)
@@ -362,9 +248,7 @@ class StrategyGraph:
                 a_k = U_k
 
             a_pre = torch.einsum("bk,bka->ba", p_k, a_k)
-            if self.log_std is not None:
-                ls_k = self.log_std.clamp(-3.0, 0.0)[b_idx, topk_idx]
-                ls_mix = torch.einsum("bk,bka->ba", p_k, ls_k).clamp(-3.0, 0.0)
+            ls_pre = torch.einsum("bk,bka->ba", p_k, ls_k)
             if ds > 0:
                 Sg_k = self.S_g.clamp(-4.0, 4.0)[b_idx, topk_idx]
                 Su_k = self.S_u.clamp(-4.0, 4.0)[b_idx, topk_idx]
@@ -382,8 +266,7 @@ class StrategyGraph:
             else:
                 a_m = U_c
             a_pre = torch.einsum("bm,bma->ba", p_t, a_m)
-            if self.log_std is not None:
-                ls_mix = torch.einsum("bm,bma->ba", p_t, self.log_std.clamp(-3.0, 0.0)).clamp(-3.0, 0.0)
+            ls_pre = torch.einsum("bm,bma->ba", p_t, ls_c)
             if ds > 0:
                 g_t = torch.sigmoid(torch.einsum("bm,bms->bs", p_t, self.S_g.clamp(-4.0, 4.0)))
                 ds_t = torch.tanh(torch.einsum("bm,bms->bs", p_t, self.S_u.clamp(-4.0, 4.0)))
@@ -391,7 +274,7 @@ class StrategyGraph:
             else:
                 s_next = s_prev
 
-        return a_pre, p_t, s_next, p_dense, ls_mix
+        return a_pre, ls_pre, p_t, s_next, p_dense
 
     def route_step(
         self,
@@ -400,51 +283,21 @@ class StrategyGraph:
         s_prev: torch.Tensor | None = None,
         *,
         tau_r: float = 0.2,
+        deterministic: bool = True,
         return_dense_p: bool = False,
+        return_dist: bool = False,
     ):
-        """Single O(k) sparse top-k modular routing step.
-
-        Args:
-            z_t:    [B, d_z]
-            p_prev: [B, M]   previous node occupancy (zeros at episode start)
-            s_prev: [B, d_s] previous strategy register state (optional; zeros if None)
-        Returns:
-            `(a_t, p_t, s_next)` (or `(a_t, p_t, s_next, p_dense)` when `return_dense_p=True`).
-        """
-        a_pre, p_t, s_next, p_dense, _ = self._route_core(z_t, p_prev, s_prev, tau_r=tau_r)
-        a_t = torch.tanh(a_pre)
+        a_pre, ls_pre, p_t, s_next, p_dense = self._route_pre(z_t, p_prev, s_prev, tau_r=tau_r)
+        if return_dist:
+            a_t, lp, ent = tanh_normal_sample_and_logprob(a_pre, ls_pre, deterministic=deterministic)
+            return a_t, lp.sum(dim=-1), ent.sum(dim=-1), p_t, s_next, p_dense
+        if deterministic:
+            a_t = torch.tanh(a_pre)
+        else:
+            a_t, _, _ = tanh_normal_sample_and_logprob(a_pre, ls_pre, deterministic=False)
         if return_dense_p:
             return a_t, p_t, s_next, p_dense
         return a_t, p_t, s_next
-
-    def route_step_stochastic(
-        self,
-        z_t: torch.Tensor,
-        p_prev: torch.Tensor,
-        s_prev: torch.Tensor | None = None,
-        *,
-        tau_r: float = 0.2,
-        default_log_std: float = -0.7,
-        return_dense_p: bool = False,
-    ):
-        """Stochastic tanh-Normal routing step for imagined REINFORCE (`--actor-grad reinforce`).
-
-        Samples `raw ~ Normal(a_pre, std)` (detached sample for score-function gradient) and evaluates
-        exact `log_prob(a_t)` + Gaussian entropy `H` wrt `(a_pre, log_std)` so log_prob has full gradient.
-        """
-        a_pre, p_t, s_next, p_dense, ls_mix = self._route_core(z_t, p_prev, s_prev, tau_r=tau_r)
-        if ls_mix is None:
-            ls_mix = torch.full_like(a_pre, float(default_log_std))
-        std = ls_mix.clamp(-3.0, 0.0).exp()
-        dist = torch.distributions.Normal(a_pre, std)
-        raw = dist.sample()  # score-function sample: detached from (a_pre, std)
-        a_t = torch.tanh(raw)
-        log_det = 2.0 * (math.log(2.0) - raw - F.softplus(-2.0 * raw))
-        log_prob = (dist.log_prob(raw) - log_det).sum(dim=-1)  # [B]
-        entropy = dist.entropy().sum(dim=-1)  # [B]
-        if return_dense_p:
-            return a_t, p_t, s_next, p_dense, log_prob, entropy
-        return a_t, p_t, s_next, log_prob, entropy
 
     def route_sequence(
         self,
@@ -454,24 +307,13 @@ class StrategyGraph:
         s_init: torch.Tensor | None = None,
         *,
         tau_r: float = 0.2,
+        deterministic: bool = True,
         return_dense_p: bool = False,
     ):
-        """Roll modular routing across z_seq [B, T, d_z], resetting (p, s) = 0 where is_first == 1."""
         B, T, _ = z_seq.shape
-        p_prev = (
-            torch.zeros(B, self.m_max, device=z_seq.device, dtype=z_seq.dtype)
-            if p_init is None
-            else p_init
-        )
-        s_prev = (
-            torch.zeros(B, self.d_s, device=z_seq.device, dtype=z_seq.dtype)
-            if s_init is None
-            else s_init
-        )
-        a_list: list[torch.Tensor] = []
-        p_list: list[torch.Tensor] = []
-        s_list: list[torch.Tensor] = []
-        pd_list: list[torch.Tensor] = []
+        p_prev = torch.zeros(B, self.m_max, device=z_seq.device, dtype=z_seq.dtype) if p_init is None else p_init
+        s_prev = torch.zeros(B, self.d_s, device=z_seq.device, dtype=z_seq.dtype) if s_init is None else s_init
+        a_list, p_list, s_list, pd_list = [], [], [], []
         for t in range(T):
             if is_first is not None:
                 keep = 1.0 - is_first[:, t : t + 1].to(z_seq.dtype)
@@ -480,56 +322,21 @@ class StrategyGraph:
                     s_prev = s_prev * keep
             if return_dense_p:
                 a_t, p_t, s_t, pd_t = self.route_step(
-                    z_seq[:, t], p_prev, s_prev, tau_r=tau_r, return_dense_p=True
+                    z_seq[:, t], p_prev, s_prev, tau_r=tau_r, deterministic=deterministic, return_dense_p=True
                 )
                 pd_list.append(pd_t)
             else:
-                a_t, p_t, s_t = self.route_step(z_seq[:, t], p_prev, s_prev, tau_r=tau_r)
+                a_t, p_t, s_t = self.route_step(
+                    z_seq[:, t], p_prev, s_prev, tau_r=tau_r, deterministic=deterministic
+                )
             a_list.append(a_t)
             p_list.append(p_t)
             s_list.append(s_t)
             p_prev, s_prev = p_t, s_t
-        a_seq = torch.stack(a_list, dim=1)
-        p_seq = torch.stack(p_list, dim=1)
-        s_seq = torch.stack(s_list, dim=1)
+        a_seq, p_seq, s_seq = torch.stack(a_list, dim=1), torch.stack(p_list, dim=1), torch.stack(s_list, dim=1)
         if return_dense_p:
             return a_seq, p_seq, s_seq, torch.stack(pd_list, dim=1)
         return a_seq, p_seq, s_seq
-
-    def mitosis_split(self, slot_src: int, slot_dst: int, *, eps: float = 0.02) -> "StrategyGraph":
-        """Zero-regression Node Mitosis: split `slot_src` into siblings `(slot_src, slot_dst)`.
-
-        At eps=0 (with top_k >= 2), shifting both biases by -ln(2) preserves the exact sum of
-        routing probabilities, edge messages, action mix, and register updates bit-for-bit.
-        Small orthogonal eps breaks symmetry so subsequent edits specialize the two halves.
-        """
-        assert self.batch_size == 1, "mitosis_split operates on a single graph (batch_size == 1)"
-        g = self.clone()
-        s, d = int(slot_src), int(slot_dst)
-        assert s != d and 0 <= s < self.m_max and 0 <= d < self.m_max
-        with torch.no_grad():
-            k_src = g.K[0, s].clone()
-            if eps > 0.0:
-                noise = torch.randn_like(k_src)
-                noise = noise - (noise * k_src).sum() * k_src
-                noise = noise / noise.norm().clamp(min=1e-6)
-                g.K[0, s] = F.normalize(k_src + eps * noise, dim=-1, eps=1e-6)
-                g.K[0, d] = F.normalize(k_src - eps * noise, dim=-1, eps=1e-6)
-            else:
-                g.K[0, d].copy_(k_src)
-            g.U[0, d].copy_(g.U[0, s])
-            g.E_out[0, d].copy_(g.E_out[0, s])
-            g.E_in[0, d].copy_(g.E_in[0, s])
-            g.A[0, d].copy_(g.A[0, s])
-            g.B_w[0, d].copy_(g.B_w[0, s])
-            g.S_g[0, d].copy_(g.S_g[0, s])
-            g.S_u[0, d].copy_(g.S_u[0, s])
-            if g.log_std is not None:
-                g.log_std[0, d].copy_(g.log_std[0, s])
-            b_split = g.b[0, s] - math.log(2.0)
-            g.b[0, s] = b_split
-            g.b[0, d] = b_split
-        return g.canonicalize()
 
     @staticmethod
     def usage_entropy(p_bar: torch.Tensor) -> torch.Tensor:
@@ -537,57 +344,33 @@ class StrategyGraph:
         return -(p * p.log()).sum(dim=-1)
 
     @staticmethod
-    def normalized_usage_entropy(p_bar: torch.Tensor) -> torch.Tensor:
-        """Scale-free usage entropy H(p_bar) / ln(M_max) in [0, 1]."""
-        m_max = max(2, int(p_bar.shape[-1]))
-        return StrategyGraph.usage_entropy(p_bar) / math.log(m_max)
-
-    @staticmethod
     def effective_active_nodes(p_bar: torch.Tensor) -> torch.Tensor:
         return torch.exp(StrategyGraph.usage_entropy(p_bar))
 
     @staticmethod
     def load_balance_loss(p_sparse_bar: torch.Tensor, p_dense_bar: torch.Tensor) -> torch.Tensor:
-        """MoE load-balancing regularizer: M * sum_j(f_j.detach() * P_j) - 1.0 (>= 0; 0 at uniform)."""
         m = float(p_sparse_bar.shape[-1])
         return (m * (p_sparse_bar.detach() * p_dense_bar).sum(dim=-1) - 1.0).clamp(min=0.0)
 
     def state_dict(self) -> dict:
-        d = {
-            "K": self.K.detach().cpu(),
-            "U": self.U.detach().cpu(),
-            "E_out": self.E_out.detach().cpu(),
-            "E_in": self.E_in.detach().cpu(),
-            "b": self.b.detach().cpu(),
-            "A": self.A.detach().cpu(),
-            "B_w": self.B_w.detach().cpu(),
-            "S_g": self.S_g.detach().cpu(),
-            "S_u": self.S_u.detach().cpu(),
-            "top_k": int(self.top_k),
-        }
-        if self.log_std is not None:
-            d["log_std"] = self.log_std.detach().cpu()
+        names = ("K", "U", "E_out", "E_in", "b", "A", "B_w", "S_g", "S_u", "log_std")
+        d = {n: t.detach().cpu() for n, t in zip(names, self.tensors())}
+        d["top_k"] = int(self.top_k)
         return d
 
     @staticmethod
     def from_state_dict(d: dict, device: torch.device | str = "cpu") -> "StrategyGraph":
+        U = d["U"].to(device)
+        ls = d["log_std"].to(device) if "log_std" in d else torch.full_like(U, -1.2)
         return StrategyGraph(
-            K=d["K"].to(device),
-            U=d["U"].to(device),
-            E_out=d["E_out"].to(device),
-            E_in=d["E_in"].to(device),
-            b=d["b"].to(device),
-            A=d["A"].to(device),
-            B_w=d["B_w"].to(device),
-            S_g=d["S_g"].to(device),
-            S_u=d["S_u"].to(device),
+            K=d["K"].to(device), U=U, E_out=d["E_out"].to(device), E_in=d["E_in"].to(device),
+            b=d["b"].to(device), A=d["A"].to(device), B_w=d["B_w"].to(device),
+            S_g=d["S_g"].to(device), S_u=d["S_u"].to(device), log_std=ls,
             top_k=int(d.get("top_k", 4)),
-            log_std=d["log_std"].to(device) if d.get("log_std") is not None else None,
         )
 
 
 def st_clamp(x: torch.Tensor, lo: float, hi: float) -> torch.Tensor:
-    """Straight-through clamp: exact forward bounds [lo, hi] with unit gradient everywhere."""
     return x + (x.clamp(lo, hi) - x).detach()
 
 
@@ -604,29 +387,26 @@ def apply_graph_delta_diff(
     dB_raw: torch.Tensor | None = None,
     dSg_raw: torch.Tensor | None = None,
     dSu_raw: torch.Tensor | None = None,
+    dls_raw: torch.Tensor | None = None,
     edit_mask: torch.Tensor | None = None,
-    scales: tuple[float, ...] = (0.5, 2.0, 1.0, 1.0, 4.0, 0.5, 0.5, 1.5, 1.5),
+    scales: tuple[float, ...] = (0.5, 2.0, 1.0, 1.0, 4.0, 0.5, 0.5, 1.5, 1.5, 0.5),
 ) -> tuple[StrategyGraph, torch.Tensor]:
-    """Differentiable tangent-space + ST-clamp sparse masked residual update on modular StrategyGraph.
-
-    When `edit_mask [B, M]` (in {0, 1}) is provided, all nodes with `edit_mask == 0` remain
-    bit-for-bit identical to `G_parent` (surgical sparse patching).
-    """
-    sk, su, seo, sei, sb, sa, sbw, ssg, ssu = scales
-
+    """Differentiable tangent-space + ST-clamp sparse masked residual update (bit-exact on edit_mask==0)."""
+    sk, su, seo, sei, sb, sa, sbw, ssg, ssu, sls = scales
     if isinstance(gate, tuple):
         g_K, g_U, g_Eo, g_Ei, g_b = gate[:5]
         g_A = gate[5] if len(gate) > 5 else g_U
         g_B = gate[6] if len(gate) > 6 else g_U
         g_Sg = gate[7] if len(gate) > 7 else g_U
         g_Su = gate[8] if len(gate) > 8 else g_U
+        g_ls = gate[9] if len(gate) > 9 else g_U
     else:
-        g_K = g_U = g_Eo = g_Ei = g_b = g_A = g_B = g_Sg = g_Su = gate
+        g_K = g_U = g_Eo = g_Ei = g_b = g_A = g_B = g_Sg = g_Su = g_ls = gate
 
     if edit_mask is not None:
         m = edit_mask.to(G_parent.dtype)
         g_K, g_U, g_Eo, g_Ei, g_b = g_K * m, g_U * m, g_Eo * m, g_Ei * m, g_b * m
-        g_A, g_B, g_Sg, g_Su = g_A * m, g_B * m, g_Sg * m, g_Su * m
+        g_A, g_B, g_Sg, g_Su, g_ls = g_A * m, g_B * m, g_Sg * m, g_Su * m, g_ls * m
 
     def _u1(g: torch.Tensor) -> torch.Tensor:
         return g.unsqueeze(-1) if g.ndim == 2 else g
@@ -634,36 +414,35 @@ def apply_graph_delta_diff(
     def _u2(g: torch.Tensor) -> torch.Tensor:
         return g.unsqueeze(-1).unsqueeze(-1) if g.ndim == 2 else g
 
-    # Tangent-plane update on K (exact unit norm, bit-exact on masked nodes)
     dK = sk * dK_raw
     dot = (dK * G_parent.K).sum(dim=-1, keepdim=True)
-    dK_tan = dK - dot * G_parent.K
-    K_upd = F.normalize(G_parent.K + _u1(g_K) * dK_tan, dim=-1, eps=1e-6)
+    K_upd = F.normalize(G_parent.K + _u1(g_K) * (dK - dot * G_parent.K), dim=-1, eps=1e-6)
     K_new = torch.where(edit_mask.unsqueeze(-1) > 0.5, K_upd, G_parent.K) if edit_mask is not None else K_upd
 
     U_raw = G_parent.U + _u1(g_U) * (su * dU_raw)
     Eo_raw = G_parent.E_out + _u1(g_Eo) * (seo * dE_out_raw)
     Ei_raw = G_parent.E_in + _u1(g_Ei) * (sei * dE_in_raw)
     b_pre = G_parent.b + g_b * (sb * db_raw)
-    b_shifted = b_pre - b_pre.max(dim=-1, keepdim=True).values
+    b_clamped = st_clamp(b_pre, -16.0, 0.0)
+    b_new = (
+        torch.where(edit_mask > 0.5, b_clamped, G_parent.b)
+        if edit_mask is not None
+        else st_clamp(b_pre - b_pre.max(dim=-1, keepdim=True).values, -16.0, 0.0)
+    )
 
     U_new = st_clamp(U_raw, -4.0, 4.0)
     Eo_new = st_clamp(Eo_raw, -2.5, 2.5)
     Ei_new = st_clamp(Ei_raw, -2.5, 2.5)
-    b_new = st_clamp(b_shifted, -16.0, 0.0)
-
     if edit_mask is not None:
         m1 = edit_mask.unsqueeze(-1) > 0.5
         U_new = torch.where(m1, U_new, G_parent.U)
         Eo_new = torch.where(m1, Eo_new, G_parent.E_out)
         Ei_new = torch.where(m1, Ei_new, G_parent.E_in)
-        b_new = torch.where(edit_mask > 0.5, b_new, G_parent.b)
 
     ov_loss = (
         F.relu(U_raw.abs() - 4.0).pow(2).mean()
         + F.relu(Eo_raw.abs() - 2.5).pow(2).mean()
         + F.relu(Ei_raw.abs() - 2.5).pow(2).mean()
-        + F.relu(-16.0 - b_shifted).pow(2).mean()
     )
 
     if dA_raw is not None and G_parent.mlp_rank > 0:
@@ -702,9 +481,38 @@ def apply_graph_delta_diff(
     else:
         Su_new = G_parent.S_u
 
-    g_out = StrategyGraph(
-        K=K_new, U=U_new, E_out=Eo_new, E_in=Ei_new, b=b_new,
-        A=A_new, B_w=B_new, S_g=Sg_new, S_u=Su_new, top_k=G_parent.top_k,
-        log_std=G_parent.log_std,
+    if dls_raw is not None:
+        ls_raw = G_parent.log_std + _u1(g_ls) * (sls * dls_raw)
+        ls_new = st_clamp(ls_raw, -3.0, 0.0)
+        if edit_mask is not None:
+            ls_new = torch.where(edit_mask.unsqueeze(-1) > 0.5, ls_new, G_parent.log_std)
+    else:
+        ls_new = G_parent.log_std
+
+    return StrategyGraph(K_new, U_new, Eo_new, Ei_new, b_new, A_new, B_new, Sg_new, Su_new, ls_new, top_k=G_parent.top_k), ov_loss
+
+
+@torch.no_grad()
+def mutate_graph_node_subset(parent: StrategyGraph, *, sigma0: float = 0.25, max_nodes: int = 8) -> StrategyGraph:
+    """Constant-energy VP-SDE node-subset mutation on a single StrategyGraph (B=1)."""
+    assert parent.batch_size == 1
+    M = parent.m_max
+    k_mut = int(torch.randint(1, min(M, max(2, int(max_nodes))) + 1, (1,)).item())
+    p_frac = float(k_mut) / float(M)
+    u = min(1.0, (1.0 - math.sqrt(max(0.0, 1.0 - sigma0 * sigma0))) / max(p_frac, 1e-4))
+    keep = max(0.0, 1.0 - u)
+    alpha = math.sqrt(max(0.0, 2.0 * u - u * u))
+
+    fresh = StrategyGraph.random_init(
+        1, M, parent.d_z, parent.d_a,
+        top_k=parent.top_k, edge_rank=parent.edge_rank,
+        node_mlp_rank=parent.mlp_rank, d_s=parent.d_s,
+        device=parent.device, dtype=parent.dtype,
     )
-    return g_out, ov_loss
+    idx = torch.randperm(M, device=parent.device)[:k_mut]
+    out = parent.clone()
+    for attr in ("K", "U", "E_out", "E_in", "b", "A", "B_w", "S_g", "S_u", "log_std"):
+        t_o = getattr(out, attr)
+        t_f = getattr(fresh, attr)
+        t_o[:, idx] = keep * t_o[:, idx] + alpha * t_f[:, idx]
+    return out.canonicalize()
