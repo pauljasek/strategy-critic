@@ -6,7 +6,7 @@ import gymnasium as gym
 import numpy as np
 import torch
 
-from envs_stoch import EpisodeRecord, build_episode_record, make_stoch_env
+from envs_stoch import EpisodeRecord, StratifiedEpisodeBuffer, build_episode_record, make_stoch_env
 from rollout_workers import ParallelRolloutPool, RolloutTask, _execute_single_unseeded
 from strategy_architect import StrategyArchitect
 from strategy_critic import (
@@ -19,7 +19,7 @@ from strategy_critic import (
 )
 from strategy_graph import StrategyGraph, apply_graph_delta_diff
 from train_graph import TopKArchive, build_parser, run_training
-from world_motor import WorldModel, simnorm
+from world_motor import WorldModel, barlow_twins_loss, compute_world_model_loss, simnorm
 
 
 def _dummy_ep(ep_return: float, ep_len: int = 4, policy_id: int = 1) -> EpisodeRecord:
@@ -333,3 +333,111 @@ def test_v3_1_ckpt_resume_parity(tmp_path):
     resumed = run_training(parser.parse_args(base + ["--iterations", "2", "--resume-ckpt", ckpt, "--save-ckpt", ckpt]))
     for key in ("env_steps", "screen_best", "elite_return", "sigma_cal", "unique_tested", "tier0_picks", "l_dyn", "l_v"):
         assert resumed["history"][1][key] == ref["history"][1][key], f"v3.1 resume mismatch on {key}"
+
+
+def test_v3_1_2_barlow_twins_and_detached_pred_e():
+    torch.manual_seed(312)
+    # 1. Frobenius-per-dim Barlow Twins strongly penalizes partial rank-10 collapse at D=32 and is D-invariant
+    N = 512
+    z10 = torch.randn(N, 10)
+    proj32 = torch.randn(10, 32) / np.sqrt(10.0)
+    u_rank10 = (z10 @ proj32) * 1.5
+    k_rank10 = u_rank10 + 0.05 * torch.randn_like(u_rank10)
+    l_rank10 = float(barlow_twins_loss(u_rank10, k_rank10).item())
+    assert l_rank10 > 0.35, f"Expected strong penalty on rank-10 collapse at D=32, got {l_rank10:.4f}"
+
+    u_full32 = torch.randn(N, 32) * 1.5
+    l_full32 = float(barlow_twins_loss(u_full32, u_full32 + 0.1 * torch.randn_like(u_full32)).item())
+    assert l_full32 < 0.25, f"Expected low loss on full-rank u_std=1.5, got {l_full32:.4f}"
+
+    # Dimension invariance: 50% rank collapse at D=32 vs D=64 should produce comparable loss
+    u_half32 = (torch.randn(N, 16) @ (torch.randn(16, 32) / np.sqrt(16.0))) * 1.5
+    u_half64 = (torch.randn(N, 32) @ (torch.randn(32, 64) / np.sqrt(32.0))) * 1.5
+    l_half32 = float(barlow_twins_loss(u_half32, u_half32 + 0.05 * torch.randn_like(u_half32)).item())
+    l_half64 = float(barlow_twins_loss(u_half64, u_half64 + 0.05 * torch.randn_like(u_half64)).item())
+    assert abs(l_half32 - l_half64) < 0.25, f"Expected D-invariant half-rank loss: D=32 ({l_half32:.3f}) vs D=64 ({l_half64:.3f})"
+
+    # 2. Detached e_cur in pred_e still flows finite gradients to all WM submodules
+    wm = WorldModel(d_obs=8, d_act=2, d_e=16, simnorm_v=4, d_m=8, d_h=32, n_w=4, k_w=4, rew_bins=41)
+    buf = StratifiedEpisodeBuffer(max_episodes=16, seed=7)
+    for pid in range(4):
+        obs = [np.random.randn(8).astype(np.float32) for _ in range(17)]
+        act = [np.random.uniform(-1, 1, size=2).astype(np.float32) for _ in range(16)]
+        rew = [0.5] * 15 + [-10.0 if pid % 2 == 0 else 10.0]
+        cont = [1.0] * 15 + [0.0]
+        buf.add_episode(build_episode_record(obs, act, rew, cont, policy_id=pid, terminated=True))
+    batch = buf.sample_sequences(4, 12, device="cpu", gamma=0.99)
+    wm.zero_grad()
+    lw, m = compute_world_model_loss(wm, batch, train_horizon=3, lambda_idm=4.0, lambda_bt=1.0, lambda_val_aux=0.1)
+    assert torch.isfinite(lw)
+    lw.backward()
+    for name, mod in (
+        ("obs_encoder", wm.obs_encoder),
+        ("dyn_mlp", wm.dyn_mlp),
+        ("pred_head", wm.pred_head),
+        ("post", wm.post),
+        ("prior", wm.prior),
+        ("bt_proj", wm.bt_proj),
+        ("idm1_head", wm.idm1_head),
+        ("idm4_head", wm.idm4_head),
+        ("rew_head", wm.rew_head),
+        ("cont_head", wm.cont_head),
+    ):
+        gnorm = sum(float(p.grad.abs().sum().item()) for p in mod.parameters() if p.grad is not None)
+        assert gnorm > 0.0, f"Zero gradient on WorldModel.{name} after detached pred_e skip!"
+
+
+def test_v3_1_2_archive_staleness_decay_and_diversity():
+    torch.manual_seed(313)
+    arch = TopKArchive(max_size=6, n_min_crown=4, eval_window=8, age_decay=0.85)
+    graphs = [
+        StrategyGraph.random_init(1, 8, d_z=16, d_a=2, top_k=4, edge_rank=4, node_mlp_rank=4, d_s=4)
+        for _ in range(6)
+    ]
+    occ = torch.full((8,), 1.0 / 8.0)
+
+    # Stale n=4 policy from iter 5 (mean=-75)
+    for _ in range(4):
+        arch.record_episode(1, _dummy_ep(-75.0, policy_id=1), graph=graphs[0], source="adam", iteration=5, occ=occ)
+    # Fresh n=3 policy at iter 19 (mean=-65)
+    for _ in range(3):
+        arch.record_episode(2, _dummy_ep(-65.0, policy_id=2), graph=graphs[1], source="adam", iteration=19, occ=occ)
+    # Lucky n=1 policy at iter 19 (same raw mean -65 as policy 2, should rank below proven n=3 under shrinkage)
+    arch.record_episode(3, _dummy_ep(-65.0, policy_id=3), graph=graphs[2], source="tier0_rand", iteration=19, occ=occ)
+    # Extra diverse policies
+    for idx, (pid, ret) in enumerate([(4, -85.0), (5, -90.0), (6, -95.0)], start=3):
+        for _ in range(2):
+            arch.record_episode(pid, _dummy_ep(ret, policy_id=pid), graph=graphs[idx], source="adam", iteration=18, occ=occ)
+
+    cur_iter = 20
+    mu_buf = -150.0
+    e_stale = arch.get(1)
+    e_fresh = arch.get(2)
+    e_lucky = arch.get(3)
+    assert e_stale is not None and e_fresh is not None and e_lucky is not None
+
+    # 1. Effective n decays smoothly with staleness
+    n_eff_stale = arch.effective_n(e_stale, cur_iter)
+    assert abs(n_eff_stale - 4.0 * (0.85 ** 15)) < 1e-6 and n_eff_stale < 0.4
+    assert abs(arch.effective_n(e_fresh, cur_iter) - 3.0 * 0.85) < 1e-6
+
+    # 2. Stale n=4 ghost cannot block fresh n=3 from claiming #1
+    best_e = arch.best(cur_iter=cur_iter, mu_buf=mu_buf)
+    assert best_e is not None and best_e.policy_id == 2, f"Expected fresh policy 2 as #1, got {best_e.policy_id if best_e else None}"
+
+    # 3. Empirical-Bayes shrunk_mean ranks proven n=3 above noisy n=1 at identical raw mean
+    assert arch.shrunk_mean(e_fresh, cur_iter, mu_buf) > arch.shrunk_mean(e_lucky, cur_iter, mu_buf)
+
+    # 4. top_k(4) returns 4 distinct policies in descending shrunk_mean order
+    top4 = arch.top_k(4, cur_iter=cur_iter, mu_buf=mu_buf)
+    assert len(top4) == 4 and len({e.policy_id for e in top4}) == 4
+    assert top4[0].policy_id == 2
+
+    # 5. state_dict / load_state_dict preserves last_eval_iter and age_decay
+    arch_copy = TopKArchive(max_size=2, n_min_crown=9, age_decay=0.5)
+    arch_copy.load_state_dict(arch.state_dict())
+    assert abs(arch_copy.age_decay - 0.85) < 1e-9
+    assert arch_copy.get(1).last_eval_iter == 5
+    assert arch_copy.get(2).last_eval_iter == 19
+    assert arch_copy.best(cur_iter=cur_iter, mu_buf=mu_buf).policy_id == 2
+

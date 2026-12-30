@@ -116,8 +116,8 @@ def balanced_kl(
     return float(dyn_weight) * kl_dyn + float(rep_weight) * kl_rep
 
 
-def barlow_twins_loss(u: torch.Tensor, k: torch.Tensor, *, off_weight: float = 2.0) -> torch.Tensor:
-    """Dimension-invariant O(1) Barlow Twins + u_std in [1.0, 2.0] variance band + u_off auto-covariance."""
+def barlow_twins_loss(u: torch.Tensor, k: torch.Tensor, *, off_weight: float = 0.15) -> torch.Tensor:
+    """Dimension-invariant O(1) Barlow Twins (Frobenius-per-dim off-diag) + u_std in [1.0, 2.0] band + u_off."""
     N, D = u.shape
     if N < 4:
         return torch.zeros((), device=u.device, dtype=u.dtype)
@@ -126,7 +126,7 @@ def barlow_twins_loss(u: torch.Tensor, k: torch.Tensor, *, off_weight: float = 2
     u_n = (u - u.mean(dim=0, keepdim=True)) / (u_std.unsqueeze(0) + 1e-4)
     k_n = (k - k.mean(dim=0, keepdim=True)) / (k_std.unsqueeze(0) + 1e-4)
     off_mask = 1.0 - torch.eye(D, device=u.device, dtype=u.dtype)
-    denom = float(D * max(1, D - 1))
+    denom = float(max(1, D))
 
     c = (u_n.T @ k_n) / float(N)
     on_diag = (torch.diagonal(c) - 1.0).pow(2).mean()
@@ -483,9 +483,9 @@ def compute_world_model_loss(
         q_log = wm.post(torch.cat([d_cur, e_live_k], dim=-1)).view(B, L_k, wm.n_w, wm.k_w)
 
         w_post = sample_cat_st(q_log, unimix=0.01)
-        e_hat_post = wm.pred_e(e_cur, d_cur, w_post)
+        e_hat_post = wm.pred_e(e_cur.detach(), d_cur, w_post)
         w_prior = sample_cat_st(p_log, unimix=0.01)
-        e_hat_prior = wm.pred_e(e_cur, d_cur, w_prior)
+        e_hat_prior = wm.pred_e(e_cur.detach(), d_cur, w_prior)
 
         # k=1: post dynamics keeps stochastic wind sharp + terminal-weighted DreamerV3 KL + dual post/prior rew/cont
         # k>=2: prior dynamics directly anchors open-loop rollout manifold against 5-step drift
@@ -543,7 +543,7 @@ def compute_world_model_loss(
         l_dyn = l_kl = zero
 
     total = (
-        5.0 * l_dyn
+        l_dyn
         + l_kl
         + l_rew
         + 0.5 * l_cont

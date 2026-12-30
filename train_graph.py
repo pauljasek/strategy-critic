@@ -82,18 +82,26 @@ class ArchiveEntry:
     returns: list[float] = field(default_factory=list)
     episodes: list[EpisodeRecord] = field(default_factory=list)
     occ: torch.Tensor | None = None
+    last_eval_iter: int = 0
+
+    def __post_init__(self) -> None:
+        if self.last_eval_iter == 0 and self.iteration > 0:
+            self.last_eval_iter = int(self.iteration)
 
     def record_episode(
         self,
         ep: EpisodeRecord,
         *,
         occ: torch.Tensor | None = None,
-        window: int = 16,
+        iteration: int | None = None,
+        window: int = 8,
         max_episodes: int = 6,
     ) -> None:
         self.returns = (self.returns + [float(ep.ep_return)])[-window:]
         self.mean_return = float(np.mean(self.returns))
         self.episodes = (self.episodes + [ep])[-max_episodes:]
+        if iteration is not None:
+            self.last_eval_iter = max(self.last_eval_iter, int(iteration))
         if occ is not None:
             occ_cpu = occ.detach().float().cpu()
             if self.occ is None:
@@ -110,6 +118,7 @@ class ArchiveEntry:
             "mean_return": self.mean_return,
             "source": self.source,
             "iteration": self.iteration,
+            "last_eval_iter": self.last_eval_iter,
             "returns": list(self.returns),
             "episodes": self.episodes,
             "occ": self.occ.detach().cpu() if self.occ is not None else None,
@@ -119,12 +128,14 @@ class ArchiveEntry:
     def from_dict(d: dict) -> "ArchiveEntry":
         rets = [float(x) for x in d.get("returns", [])] or [float(d["mean_return"])]
         occ_v = d.get("occ")
+        born = int(d["iteration"])
         return ArchiveEntry(
             policy_id=int(d["policy_id"]),
             graph=StrategyGraph.from_state_dict(d["graph"], device="cpu"),
             mean_return=float(np.mean(rets)),
             source=str(d["source"]),
-            iteration=int(d["iteration"]),
+            iteration=born,
+            last_eval_iter=int(d.get("last_eval_iter", born)),
             returns=rets,
             episodes=list(d["episodes"]),
             occ=occ_v.float().cpu() if occ_v is not None else None,
@@ -136,11 +147,12 @@ EliteEntry = ArchiveEntry
 
 
 class TopKArchive:
-    """Plain Top-K Elite Archive (v3.1, K=16 default).
+    """Top-K Diverse Elite Archive (v3.1.2, K=16 default) with smooth staleness decay.
 
-    Keeps the best strategies ever seen ordered by empirical mean return while requiring
-    `len(returns) >= n_min_crown` (default 4) solely to claim `#1` / `best_checkpoint`.
-    Protects `#1` during pruning while letting strong `n=1` breakthroughs enter and get confirmed.
+    Tracks `last_eval_iter` and decays effective sample count `n_eff = n * age_decay^stale_iters`
+    so stale policies automatically regain uncertainty in Thompson allocation (triggering re-eval
+    under current `enc_ema`) and cannot camp indefinitely on `#1`. Ranks non-crowned entries by
+    scale-free empirical-Bayes posterior mean `(mu_buf + n_eff * mean_return) / (1 + n_eff)`.
     """
 
     def __init__(
@@ -148,13 +160,15 @@ class TopKArchive:
         max_size: int = 16,
         *,
         n_min_crown: int = 4,
-        eval_window: int = 16,
+        eval_window: int = 8,
         max_episodes: int = 6,
+        age_decay: float = 0.85,
     ):
         self.max_size = max(1, int(max_size))
         self.n_min_crown = max(1, int(n_min_crown))
         self.eval_window = max(1, int(eval_window))
         self.max_episodes = max(1, int(max_episodes))
+        self.age_decay = float(np.clip(age_decay, 0.1, 1.0))
         self.entries: list[ArchiveEntry] = []
 
     def __len__(self) -> int:
@@ -166,12 +180,42 @@ class TopKArchive:
                 return e
         return None
 
-    def best(self) -> ArchiveEntry | None:
+    def effective_n(self, e: ArchiveEntry, cur_iter: int | None = None) -> float:
+        n = float(len(e.returns))
+        if cur_iter is None or self.age_decay >= 1.0:
+            return n
+        stale = max(0, int(cur_iter) - int(e.last_eval_iter))
+        return n * (self.age_decay ** stale)
+
+    def shrunk_mean(self, e: ArchiveEntry, cur_iter: int | None = None, mu_buf: float | None = None) -> float:
+        if mu_buf is None or not math.isfinite(mu_buf):
+            return float(e.mean_return)
+        n_eff = self.effective_n(e, cur_iter)
+        return float((float(mu_buf) + n_eff * float(e.mean_return)) / (1.0 + n_eff))
+
+    def best(self, cur_iter: int | None = None, mu_buf: float | None = None) -> ArchiveEntry | None:
         if not self.entries:
             return None
-        mature = [e for e in self.entries if len(e.returns) >= self.n_min_crown]
-        pool = mature if mature else self.entries
-        return max(pool, key=lambda e: e.mean_return)
+        min_fresh = min(float(self.n_min_crown), 2.0)
+        mature = [
+            e for e in self.entries
+            if len(e.returns) >= self.n_min_crown and self.effective_n(e, cur_iter) >= min_fresh
+        ]
+        if mature:
+            return max(mature, key=lambda e: e.mean_return)
+        semi = [
+            e for e in self.entries
+            if len(e.returns) >= 2 and self.effective_n(e, cur_iter) >= 1.25
+        ]
+        if semi:
+            return max(semi, key=lambda e: self.shrunk_mean(e, cur_iter, mu_buf))
+        return max(self.entries, key=lambda e: self.shrunk_mean(e, cur_iter, mu_buf))
+
+    def top_k(self, k: int, *, cur_iter: int | None = None, mu_buf: float | None = None) -> list[ArchiveEntry]:
+        if not self.entries:
+            return []
+        ranked = sorted(self.entries, key=lambda e: self.shrunk_mean(e, cur_iter, mu_buf), reverse=True)
+        return ranked[: max(1, int(k))]
 
     def record_episode(
         self,
@@ -185,7 +229,9 @@ class TopKArchive:
     ) -> ArchiveEntry:
         existing = self.get(policy_id)
         if existing is not None:
-            existing.record_episode(ep, occ=occ, window=self.eval_window, max_episodes=self.max_episodes)
+            existing.record_episode(
+                ep, occ=occ, iteration=iteration, window=self.eval_window, max_episodes=self.max_episodes
+            )
             return existing
         assert graph is not None, "graph is required when inserting a new policy_id into TopKArchive"
         entry = ArchiveEntry(
@@ -194,6 +240,7 @@ class TopKArchive:
             mean_return=float(ep.ep_return),
             source=str(source),
             iteration=int(iteration),
+            last_eval_iter=int(iteration),
             returns=[float(ep.ep_return)],
             episodes=[ep],
             occ=occ.detach().float().cpu() if occ is not None else None,
@@ -201,12 +248,12 @@ class TopKArchive:
         self.entries.append(entry)
         return entry
 
-    def prune(self) -> None:
+    def prune(self, cur_iter: int | None = None, mu_buf: float | None = None) -> None:
         if not self.entries:
             return
-        crowned = self.best()
+        crowned = self.best(cur_iter=cur_iter, mu_buf=mu_buf)
         others = [e for e in self.entries if e is not crowned]
-        others.sort(key=lambda e: e.mean_return, reverse=True)
+        others.sort(key=lambda e: self.shrunk_mean(e, cur_iter, mu_buf), reverse=True)
         kept = ([crowned] if crowned is not None else []) + others[: max(0, self.max_size - 1)]
         self.entries = kept[: self.max_size]
 
@@ -232,6 +279,7 @@ class TopKArchive:
             "n_min_crown": self.n_min_crown,
             "eval_window": self.eval_window,
             "max_episodes": self.max_episodes,
+            "age_decay": self.age_decay,
             "entries": [e.to_dict() for e in self.entries],
         }
 
@@ -240,6 +288,7 @@ class TopKArchive:
         self.n_min_crown = int(d["n_min_crown"])
         self.eval_window = int(d["eval_window"])
         self.max_episodes = int(d["max_episodes"])
+        self.age_decay = float(d.get("age_decay", 0.85))
         self.entries = [ArchiveEntry.from_dict(e) for e in d["entries"]]
 
 
@@ -761,6 +810,7 @@ def run_training(args: argparse.Namespace) -> dict:
         max_size=args.max_elites,
         n_min_crown=args.n_min_crown,
         eval_window=args.eval_window,
+        age_decay=args.archive_age_decay,
     )
     awr_queue: list[AWRPair] = []
     winner_counts: dict[str, int] = {
@@ -939,9 +989,10 @@ def run_training(args: argparse.Namespace) -> dict:
 
             n_graph_params = (live_actor.graph() if live_actor is not None else _new_random_graph(m_max)).num_parameters()
             print(
-                f"[v3.1 init] env={cfg.env_name} mode={args.mode} actor_grad={args.actor_grad} "
+                f"[v3.1.2 init] env={cfg.env_name} mode={args.mode} actor_grad={args.actor_grad} "
                 f"M={m_max} top_k={top_k} r_e={edge_rank} r_mlp={node_mlp_rank} d_s={d_s} graph_params={n_graph_params} "
-                f"pool={args.pool_size} eps/it={args.episodes_per_iter} workers={args.num_workers} K_arch={args.max_elites} "
+                f"pool={args.pool_size} eps/it={args.episodes_per_iter} workers={args.num_workers} "
+                f"K_arch={args.max_elites}(age_dec={args.archive_age_decay},win={args.eval_window}) "
                 f"buf_cap={args.buffer_episodes} d_e={wm.d_e} d_m={wm.d_m} H_wm={args.wm_train_horizon} H_imag={args.imag_horizon} "
                 f"c_imag={args.critic_imag_frac:.2f}(H={args.critic_imag_horizon}) m_drop={args.critic_m_dropout:.2f} "
                 f"lam_idm={args.lambda_idm} lam_bt={args.lambda_bt} lam_vaux={args.lambda_val_aux} "
@@ -959,9 +1010,11 @@ def run_training(args: argparse.Namespace) -> dict:
                 if last3 and any(m.get("ood20") is not None for m in last3)
                 else None
             )
-            best_e = archive.best()
+            last_it = history[-1]["iter"] if history else None
+            mu_b_sum, _ = buffer_return_stats(buf)
+            best_e = archive.best(cur_iter=last_it, mu_buf=mu_b_sum)
             return {
-                "version": "v3.1",
+                "version": "v3.1.2",
                 "config": vars(args),
                 "total_elapsed_s": round(time.time() - t_start, 2),
                 "total_env_steps": total_env_steps,
@@ -980,7 +1033,7 @@ def run_training(args: argparse.Namespace) -> dict:
             if parent:
                 os.makedirs(parent, exist_ok=True)
             payload = {
-                "version": "v3.1",
+                "version": "v3.1.2",
                 "iter": int(cur_iter),
                 "args": vars(args),
                 "wm": wm.state_dict(),
@@ -1120,26 +1173,25 @@ def run_training(args: argparse.Namespace) -> dict:
             wm.eval()
             critic.train()
             cr_m: dict[str, float] = {}
-            best_cur = archive.best()
-            pi_eval: StrategyGraph | None = (
-                best_cur.graph.to(device)
-                if best_cur is not None
-                else (live_actor.graph() if (live_actor is not None and not is_arch_only) else None)
-            )
+            mu_buf_c, _ = buffer_return_stats(buf)
+            top_arch = archive.top_k(4, cur_iter=it, mu_buf=mu_buf_c)
+            pi_eval_pool: list[StrategyGraph] = [e.graph.to(device) for e in top_arch]
+            if live_actor is not None and not is_arch_only:
+                pi_eval_pool.append(live_actor.graph())
             imag_frac = max(0.0, min(1.0, float(args.critic_imag_frac)))
             for c_step in range(critic_steps_it):
                 use_imag = (
-                    (pi_eval is not None)
+                    bool(pi_eval_pool)
                     and (imag_frac > 0.0)
                     and (int(math.floor((c_step + 1) * imag_frac + 1e-9)) > int(math.floor(c_step * imag_frac + 1e-9)))
                 )
                 if use_imag:
-                    assert pi_eval is not None
+                    pi_step = random.choice(pi_eval_pool)
                     e_ci, h_ci, z_ci, p_ci, s_ci = sample_imagination_starts(
-                        buf, wm, pi_eval, m_start=args.critic_batch_size, tail_frac=0.15, device=device
+                        buf, wm, pi_step, m_start=args.critic_batch_size, tail_frac=0.15, device=device
                     )
                     lv, g_lam_v, cr_m = compute_imagined_value_critic_loss(
-                        wm, critic, target_critic, pi_eval, e_ci, h_ci, z_ci, p_ci, s_ci,
+                        wm, critic, target_critic, pi_step, e_ci, h_ci, z_ci, p_ci, s_ci,
                         horizon=args.critic_imag_horizon, gamma=cfg.gamma, lam=args.td_lambda,
                         slowreg_weight=args.v_slowreg, m_dropout=args.critic_m_dropout,
                     )
@@ -1412,7 +1464,7 @@ def run_training(args: argparse.Namespace) -> dict:
             n_obs = np.zeros(n_pool, dtype=np.float64)
             mean_obs_std = np.zeros(n_pool, dtype=np.float64)
             for idx_e, e in enumerate(archive.entries):
-                n_obs[idx_e] = float(len(e.returns))
+                n_obs[idx_e] = archive.effective_n(e, it)
                 mean_obs_std[idx_e] = (float(e.mean_return) - mu_buf) / sigma_buf
 
             b_ep = max(1, int(args.episodes_per_iter))
@@ -1443,7 +1495,7 @@ def run_training(args: argparse.Namespace) -> dict:
                 )
 
             # 5. Execute All B_ep Episodes in Parallel (Strictly Unseeded)
-            prev_best = archive.best()
+            prev_best = archive.best(cur_iter=it, mu_buf=mu_buf)
             rollout_results = rollout_pool.run_batch(wm, tasks, device=device)
 
             new_steps = 0
@@ -1481,8 +1533,9 @@ def run_training(args: argparse.Namespace) -> dict:
                 picked_tilde_r_list.append((float(ep.ep_return) - mu_buf) / sigma_buf)
 
             last_new_steps = new_steps
-            archive.prune()
-            new_best = archive.best()
+            mu_buf_post, _ = buffer_return_stats(buf)
+            archive.prune(cur_iter=it, mu_buf=mu_buf_post)
+            new_best = archive.best(cur_iter=it, mu_buf=mu_buf_post)
 
             if is_arch_polish and prev_best is not None and new_best is not None and new_best.policy_id != prev_best.policy_id:
                 if prev_best.episodes and new_best.episodes:
@@ -1566,6 +1619,7 @@ def run_training(args: argparse.Namespace) -> dict:
             best_mu = float(new_best.mean_return) if new_best is not None else -1e9
             best_n = len(new_best.returns) if new_best is not None else 0
             winner_age = (it - new_best.iteration) if new_best is not None else 0
+            winner_stale = (it - new_best.last_eval_iter) if new_best is not None else 0
             unique_tested = len(set(picks))
             sigma_cal = math.sqrt(float(return_prior.sigma_cal_sq.item()))
             screen_best_ret = float(max(ep_returns)) if ep_returns else -1e9
@@ -1582,6 +1636,7 @@ def run_training(args: argparse.Namespace) -> dict:
                 "best_n": best_n,
                 "winner_source": best_src,
                 "winner_age": int(winner_age),
+                "winner_stale": int(winner_stale),
                 "archive_size": len(archive),
                 "unique_tested": int(unique_tested),
                 "tier0_picks": int(tier0_picks),
@@ -1631,7 +1686,7 @@ def run_training(args: argparse.Namespace) -> dict:
                 )
             print(
                 f"it={it:3d} steps={total_env_steps:6d} bmax_it={row['screen_best']:+6.1f} bmean={row['batch_mean']:+6.1f} "
-                f"best={row['elite_return']:+6.1f}(n={best_n:2d},age={winner_age:2d},{best_src[:5]}) "
+                f"best={row['elite_return']:+6.1f}(n={best_n:2d},age={winner_age:2d}/st={winner_stale:2d},{best_src[:5]}) "
                 f"uniq={unique_tested:2d} t0={tier0_picks:2d} scal={sigma_cal:.2f} "
                 f"id15={id_s} ood20={ood_s} nodes={row['eff_nodes']:.1f} "
                 f"dyn={row['l_dyn']:.2f} idm={row['l_idm']:.2f} bt={row['l_bt']:.2f} rew={row['l_rew']:.2f} "
@@ -1740,7 +1795,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--mut-sigma", type=float, default=0.25)
     p.add_argument("--max-elites", type=int, default=16)
     p.add_argument("--n-min-crown", type=int, default=4)
-    p.add_argument("--eval-window", type=int, default=16)
+    p.add_argument("--eval-window", type=int, default=8)
+    p.add_argument("--archive-age-decay", type=float, default=0.85)
     p.add_argument("--prior-hid", type=int, default=64)
     p.add_argument("--prior-n-ens", type=int, default=5)
     p.add_argument("--prior-lr", type=float, default=1e-3)
