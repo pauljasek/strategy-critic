@@ -604,7 +604,7 @@ def rollout_imagined_skill_branches(
     *,
     horizon: int = 8,
     r_k: float = 2.0,
-    policy_branch_frac: float = 0.5,
+    policy_branch_frac: float = 0.75,
 ) -> dict[str, torch.Tensor]:
     """Roll out short 1..k step imagined branches inside frozen MoP-JEPA from real anchor states.
 

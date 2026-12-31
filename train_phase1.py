@@ -462,6 +462,7 @@ def build_checkpoint_payload(
     wm_frozen: bool,
     best_eval_return: float,
     last_wm_dyn: float = float("inf"),
+    r_k_calibrated: bool = False,
     wm: MoPJEPAWorldModel,
     skill: SkillController,
     lift: ContrastiveActionLift,
@@ -484,6 +485,7 @@ def build_checkpoint_payload(
         "wm_frozen": bool(wm_frozen),
         "best_eval_return": float(best_eval_return),
         "last_wm_dyn": float(last_wm_dyn),
+        "r_k_calibrated": bool(r_k_calibrated),
         "models": {
             "wm": wm.state_dict(),
             "skill": skill.state_dict(),
@@ -567,6 +569,7 @@ def restore_checkpoint_payload(
         "wm_frozen": bool(ckpt.get("wm_frozen", False)),
         "best_eval_return": float(ckpt["best_eval_return"]),
         "last_wm_dyn": float(ckpt.get("last_wm_dyn", float("inf"))),
+        "r_k_calibrated": bool(ckpt.get("r_k_calibrated", False)),
     }
 
 
@@ -663,8 +666,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # Node 1: Skill Layer & Feasibility Ensemble
     p.add_argument("--macro-k", type=int, default=8, help="Macro planning horizon k")
     p.add_argument("--k-max", type=int, default=14, help="Hindsight cap k_max (~1.5k-2k)")
-    p.add_argument("--r-k", type=float, default=2.0, help="Strategy max local displacement radius r_k")
-    p.add_argument("--r-max", type=float, default=4.0, help="Skill Layer clamped radius r_max")
+    p.add_argument("--r-k", type=float, default=4.0, help="Strategy max local displacement radius r_k")
+    p.add_argument("--r-max", type=float, default=8.0, help="Skill Layer clamped radius r_max")
+    p.add_argument("--auto-r-k", action="store_true", default=True, help="Auto-calibrate r_k to real Stage-0 p90(||z_{t+k}-z_t||_2)")
+    p.add_argument("--no-auto-r-k", action="store_false", dest="auto_r_k")
     p.add_argument("--skill-hidden", type=int, default=128)
     p.add_argument("--skill-batch-size", type=int, default=128)
     p.add_argument("--skill-negatives", type=int, default=0, help="0 = fast O(B) in-batch cross-trajectory negatives; >0 = K explicit negatives")
@@ -672,7 +677,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--lift-tau", type=float, default=1.0, help="Action Lift temperature tau")
     p.add_argument("--lift-w-max", type=float, default=10.0, help="Action Lift weight clip w_max")
     p.add_argument("--no-action-lift", action="store_true", default=False, help="Ablation: disable BCE Action Lift")
-    p.add_argument("--skill-lr", type=float, default=3e-4)
+    p.add_argument("--skill-lr", type=float, default=5e-4)
     p.add_argument("--lift-lr", type=float, default=3e-4)
     p.add_argument(
         "--skill-imag-mode",
@@ -681,7 +686,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=["none", "hindsight", "backprop", "both"],
         help="Optional MoP-JEPA Skill Layer acceleration (pi_theta ONLY; hard boundary from lift & feasibility)",
     )
-    p.add_argument("--skill-imag-weight", type=float, default=0.5, help="Weight on imagined hindsight WGCSL loss")
+    p.add_argument("--skill-imag-weight", type=float, default=0.2, help="Weight on imagined hindsight WGCSL loss")
     p.add_argument("--skill-imag-branches", type=int, default=64, help="Number of imagined branches rolled out per cycle")
     p.add_argument("--skill-imag-horizon", type=int, default=0, help="Imagined rollout horizon (0 = macro_k)")
     p.add_argument("--skill-imag-wm-thresh", type=float, default=0.5, help="Activate imagination once wm_dyn <= thresh (<=0 always on)")
@@ -701,19 +706,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--critic-q-hidden", type=int, default=128)
     p.add_argument("--critic-strategies-per-batch", type=int, default=8)
     p.add_argument("--critic-trans-per-strategy", type=int, default=16)
-    p.add_argument("--critic-lr", type=float, default=3e-4)
-    p.add_argument("--critic-target-tau", type=float, default=0.01)
+    p.add_argument("--critic-lr", type=float, default=5e-4)
+    p.add_argument("--critic-target-tau", type=float, default=0.05)
     p.add_argument("--gamma", type=float, default=0.99)
 
     # Node 4: Strategy Architect A_phi
     p.add_argument("--arch-seed-dim", type=int, default=32)
     p.add_argument("--arch-hidden", type=int, default=256)
-    p.add_argument("--arch-lr", type=float, default=1e-4)
+    p.add_argument("--arch-lr", type=float, default=3e-4)
     p.add_argument("--arch-states", type=int, default=32)
     p.add_argument("--arch-batch-per-profile", type=int, default=2)
     p.add_argument("--arch-sigma-q-clip", type=float, default=50.0)
-    p.add_argument("--arch-skill-scale", type=float, default=10.0)
-    p.add_argument("--arch-div-scale", type=float, default=10.0)
+    p.add_argument("--arch-skill-scale", type=float, default=0.5, help="Q-scale-normalized skill dial weight")
+    p.add_argument("--arch-div-scale", type=float, default=0.5, help="Q-scale-normalized output-space diversity dial weight")
 
     # Staged Warmup & Cadence Ratios
     p.add_argument("--total-cycles", type=int, default=100)
@@ -725,7 +730,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--n-q", type=int, default=32, help="Baseline Critic & Feasibility gradient steps per cycle (N_Q)")
     p.add_argument("--skill-ratio", type=float, default=3.0, help="Skill Layer steps = int(skill_ratio * N_Q) (2x-4x)")
     p.add_argument("--wm-stage0-steps", type=int, default=40, help="MoP-JEPA steps per Stage 0 cycle")
-    p.add_argument("--arch-steps", type=int, default=3, help="Architect steps per Critic refresh (1-5, << N_Q)")
+    p.add_argument("--arch-steps", type=int, default=4, help="Architect steps per Critic refresh (1-5, << N_Q)")
 
     # Replay Windows, Archive, Eval & Checkpointing
     p.add_argument("--max-episodes", type=int, default=4000)
@@ -878,6 +883,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
     wm_frozen = False
     best_eval_return = -float("inf")
     last_wm_dyn = float("inf")
+    r_k_calibrated = False
 
     if loaded_ckpt is not None:
         restored = restore_checkpoint_payload(
@@ -900,6 +906,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
         wm_frozen = restored["wm_frozen"]
         best_eval_return = restored["best_eval_return"]
         last_wm_dyn = restored["last_wm_dyn"]
+        r_k_calibrated = restored["r_k_calibrated"]
         print(
             f"[Phase1] Resumed from {args.resume_ckpt} at cycle={start_cycle}, "
             f"env_steps={total_env_steps}, episodes={buffer.num_episodes}, wm_frozen={wm_frozen}"
@@ -983,6 +990,31 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                 wm.freeze()
                 buffer.refresh_latents(wm, device=device)
                 wm_frozen = True
+
+            # Scale-free auto-calibration of r_k to empirical p90(||z_{t+k} - z_t||_2) after Stage 0
+            if stage >= 1 and getattr(args, "auto_r_k", True) and not r_k_calibrated:
+                k_step = max(1, int(args.macro_k))
+                dk_list = [
+                    np.linalg.norm(ep.z[k_step:] - ep.z[:-k_step], axis=-1)
+                    for ep in buffer.episodes
+                    if ep.z.shape[0] > k_step
+                ]
+                if dk_list:
+                    dk_all = np.concatenate(dk_list, axis=0)
+                    r_k_auto = float(np.clip(np.percentile(dk_all, 90), 1.0, 10.0))
+                    args.r_k = r_k_auto
+                    args.r_max = 2.0 * r_k_auto
+                    config_dict["r_k"] = args.r_k
+                    config_dict["r_max"] = args.r_max
+                    critic.r_k = args.r_k
+                    skill.r_max = args.r_max
+                    feas.r_max = args.r_max
+                    print(
+                        f"[Phase1] Auto-calibrated r_k={args.r_k:.2f}, r_max={args.r_max:.2f} "
+                        f"(from real {k_step}-step latent p90 over {len(dk_all)} transitions)",
+                        flush=True,
+                    )
+                r_k_calibrated = True
 
             # ---------------------------------------------------------------
             # 1. Collect Rollouts (Stage 0/1: random bounded MLPs; Stage 2: 5-profile Architect)
@@ -1403,6 +1435,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                             wm_frozen=wm_frozen,
                             best_eval_return=best_eval_return,
                             last_wm_dyn=last_wm_dyn,
+                            r_k_calibrated=r_k_calibrated,
                             wm=wm,
                             skill=skill,
                             lift=lift,
@@ -1431,6 +1464,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                         wm_frozen=wm_frozen,
                         best_eval_return=best_eval_return,
                         last_wm_dyn=last_wm_dyn,
+                        r_k_calibrated=r_k_calibrated,
                         wm=wm,
                         skill=skill,
                         lift=lift,

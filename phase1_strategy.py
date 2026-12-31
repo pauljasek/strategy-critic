@@ -539,9 +539,9 @@ class StrategyArchitect(nn.Module):
             b_head = nn.Linear(hidden_dim, sl.out_dim)
             init_scale = 0.5 / math.sqrt(float(sl.in_dim))
             if idx == len(graph_spec.param_slices) - 1:
-                init_scale *= 0.5
+                init_scale *= 0.25
             nn.init.normal_(w_head.weight, std=init_scale / math.sqrt(float(hidden_dim)))
-            nn.init.normal_(w_head.bias, std=init_scale * 0.5)
+            nn.init.normal_(w_head.bias, std=init_scale * 0.25)
             nn.init.normal_(b_head.weight, std=0.02)
             nn.init.zeros_(b_head.bias)
             self.weight_heads.append(w_head)
@@ -635,16 +635,18 @@ def compute_architect_loss(
     batch_per_profile: int = 2,
     r_k: float = 2.0,
     sigma_q_clip: float = 50.0,
-    skill_weight_scale: float = 10.0,
-    div_weight_scale: float = 10.0,
+    skill_weight_scale: float = 0.5,
+    div_weight_scale: float = 0.5,
     profiles: Sequence[DialProfile] = DIAL_PROFILES,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute negative Architect objective -J(phi) through frozen Q and Feasibility Ensemble.
 
     J(phi) = E[ Q_mean(z, S(z), S)
                 + beta_d * clip(sigma_Q)
-                + lambda_skill_d * U_skill(z, z + S(z))
-                + lambda_div_d * R_div({S(z)}) ]
+                + lambda_skill_d * q_scale * U_skill(z, z + S(z))
+                + lambda_div_d * q_scale * R_div({S(z)}) ]
+    where U_skill is normalized by r_k and q_scale adapts to Q's batch magnitude/spread so
+    auxiliary dials never swamp Q on low-return tasks or vanish on high-return tasks.
     """
     device = z_states.device
     dial_list: list[int] = []
@@ -693,6 +695,11 @@ def compute_architect_loss(
             elite_dz, _ = batched_strategy_dist(elite_params.to(device), architect.graph_spec, e_z, r_k=r_k)
         else:
             elite_dz = None
+        # Detached scale factor adapts auxiliary dials cleanly across all env return magnitudes
+        q_scale = torch.maximum(
+            q_mean_b.std(unbiased=False),
+            0.1 * q_mean_b.abs().mean(),
+        ).clamp(min=1.0)
 
     div_b = compute_output_space_diversity(mu_dz, elite_dz, r_k=r_k)  # [B]
 
@@ -700,12 +707,13 @@ def compute_architect_loss(
     l_skill_vec = torch.tensor([p.lambda_skill for p in profile_objs], device=device, dtype=z_states.dtype)
     l_div_vec = torch.tensor([p.lambda_div for p in profile_objs], device=device, dtype=z_states.dtype)
 
+    r_scale = max(float(r_k), 1e-3)
     u_skill_parts = []
     for i, prof in enumerate(profile_objs):
         if prof.skill_mode == "safe_feasible":
-            u_skill_parts.append(-mu_skill_b[i])
+            u_skill_parts.append(-mu_skill_b[i] / r_scale)
         elif prof.skill_mode == "skill_frontier":
-            u_skill_parts.append(sigma_skill_b[i])
+            u_skill_parts.append(sigma_skill_b[i] / r_scale)
         else:
             u_skill_parts.append(torch.zeros((), device=device, dtype=z_states.dtype))
     u_skill_b = torch.stack(u_skill_parts, dim=0)
@@ -713,8 +721,8 @@ def compute_architect_loss(
     j_per_sample = (
         q_mean_b
         + beta_vec * sigma_q_b
-        + l_skill_vec * float(skill_weight_scale) * u_skill_b
-        + l_div_vec * float(div_weight_scale) * div_b
+        + l_skill_vec * float(skill_weight_scale) * q_scale * u_skill_b
+        + l_div_vec * float(div_weight_scale) * q_scale * div_b
     )
     loss = -j_per_sample.mean()
 
@@ -723,6 +731,7 @@ def compute_architect_loss(
             "arch_loss": float(loss.item()),
             "arch_J": float(j_per_sample.mean().item()),
             "arch_q_mean": float(q_mean_b.mean().item()),
+            "arch_q_scale": float(q_scale.item()),
             "arch_sigma_q": float(sigma_q_b.mean().item()),
             "arch_mu_skill": float(mu_skill_b.mean().item()),
             "arch_sigma_skill": float(sigma_skill_b.mean().item()),
