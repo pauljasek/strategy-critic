@@ -1,0 +1,882 @@
+"""Phase 1 Base Infrastructure: Clean Anchored MoP-JEPA Latent Space & Replay Storage.
+
+Grounded in v4.0's Hard-Assigned Mixture-of-Predictors JEPA while excluding v2-v4
+stabilization plumbing (no PopArt, no symlog observation scaling, no dual EMA).
+
+Provides:
+- `MLPObsEncoder`: Decoder-free LayerNorm observation encoder (raw obs, no symlog; swappable with CNN).
+- `MoPJEPAWorldModel`: Full-EMA anchored belief state z_t = [e_t, m_t] with K gated residual
+  dynamics predictors, router, TC-SVReg, EP-IDM (k=1, k=4), and plain scalar reward/cont heads.
+- `compute_mop_jepa_loss`: Self-contained MoP-JEPA training loss + diagnostics.
+- `EpisodeTrajectory`, `CommandedAttempt`, `MacroTransition`, `Phase1ReplayBuffer`:
+  O(1) raw trajectory storage (no materialized hindsight pairs), strict separation of real
+  commanded skill attempts (for Feasibility Ensemble d_hat), and recency-window sampling.
+- `make_phase1_env`, `GustImpulseWrapper`, action scaling utilities for continuous & discrete envs.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import copy
+from typing import Sequence
+
+import gymnasium as gym
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+# ---------------------------------------------------------------------------
+# Environment & Action Utilities (Continuous + Discrete Ready)
+# ---------------------------------------------------------------------------
+
+
+class GustImpulseWrapper(gym.Wrapper):
+    """Optional stochastic gust impulse wrapper for LunarLander environments."""
+
+    def __init__(self, env: gym.Env, gust_prob: float = 0.02, gust_impulse: float = 8.0):
+        super().__init__(env)
+        self.gust_prob = float(gust_prob)
+        self.gust_impulse = float(gust_impulse)
+        self._rng = np.random.default_rng(0)
+
+    def reset(self, *, seed: int | None = None, options: dict | None = None):
+        if seed is not None:
+            self._rng = np.random.default_rng(int(seed) + 100003)
+        return self.env.reset(seed=seed, options=options)
+
+    def step(self, action):
+        lander = getattr(self.env.unwrapped, "lander", None)
+        if lander is not None and self._rng.random() < self.gust_prob:
+            direction = -1.0 if self._rng.random() < 0.5 else 1.0
+            mag = float(self._rng.uniform(0.5, 1.0) * self.gust_impulse) * direction
+            try:
+                lander.ApplyLinearImpulse((mag, 0.0), lander.worldCenter, True)
+            except Exception:
+                pass
+        return self.env.step(action)
+
+
+def make_phase1_env(
+    env_name: str = "LunarLanderContinuous-v3",
+    *,
+    enable_wind: bool = True,
+    wind_power: float = 15.0,
+    turbulence_power: float = 1.5,
+    enable_gust: bool = False,
+    gust_prob: float = 0.02,
+    gust_impulse: float = 8.0,
+    max_episode_steps: int | None = None,
+) -> gym.Env:
+    """Create a Phase 1 environment (windy LunarLanderContinuous, Hopper-v5, or discrete envs)."""
+    kwargs: dict = {}
+    if env_name.startswith("LunarLander"):
+        kwargs["enable_wind"] = bool(enable_wind)
+        if enable_wind:
+            kwargs["wind_power"] = float(wind_power)
+            kwargs["turbulence_power"] = float(turbulence_power)
+    if max_episode_steps is not None:
+        kwargs["max_episode_steps"] = int(max_episode_steps)
+    env = gym.make(env_name, **kwargs)
+    if enable_gust and env_name.startswith("LunarLander"):
+        env = GustImpulseWrapper(env, gust_prob=gust_prob, gust_impulse=gust_impulse)
+    return env
+
+
+def inspect_env_spec(env: gym.Env) -> dict:
+    """Return observation/action dimensions and action space metadata."""
+    obs_dim = int(np.prod(env.observation_space.shape))
+    if isinstance(env.action_space, gym.spaces.Box):
+        return {
+            "obs_dim": obs_dim,
+            "action_type": "continuous",
+            "action_dim": int(np.prod(env.action_space.shape)),
+            "act_low": np.asarray(env.action_space.low, dtype=np.float32).reshape(-1),
+            "act_high": np.asarray(env.action_space.high, dtype=np.float32).reshape(-1),
+        }
+    if isinstance(env.action_space, gym.spaces.Discrete):
+        return {
+            "obs_dim": obs_dim,
+            "action_type": "discrete",
+            "action_dim": int(env.action_space.n),
+            "act_low": None,
+            "act_high": None,
+        }
+    raise ValueError(f"Unsupported action space: {env.action_space}")
+
+
+def scale_action_to_env(action_norm: np.ndarray, act_low: np.ndarray, act_high: np.ndarray) -> np.ndarray:
+    """Map normalized action in [-1, 1] to environment Box bounds."""
+    clipped = np.clip(np.asarray(action_norm, dtype=np.float32), -1.0, 1.0)
+    return act_low + 0.5 * (clipped + 1.0) * (act_high - act_low)
+
+
+def action_to_vec(action, action_type: str, action_dim: int) -> np.ndarray:
+    """Convert normalized continuous action [-1, 1] or discrete int into float32 vector [action_dim]."""
+    if action_type == "continuous":
+        return np.asarray(action, dtype=np.float32).reshape(action_dim)
+    vec = np.zeros(action_dim, dtype=np.float32)
+    vec[int(action)] = 1.0
+    return vec
+
+
+# ---------------------------------------------------------------------------
+# Clean MoP-JEPA World Model (No symlog obs scaling, no PopArt, single EMA)
+# ---------------------------------------------------------------------------
+
+
+def _mlp(in_dim: int, hidden: Sequence[int], out_dim: int, *, final_ln: bool = False) -> nn.Sequential:
+    layers: list[nn.Module] = []
+    cur = int(in_dim)
+    for h in hidden:
+        layers.extend([nn.Linear(cur, int(h)), nn.LayerNorm(int(h)), nn.SiLU()])
+        cur = int(h)
+    layers.append(nn.Linear(cur, int(out_dim)))
+    if final_ln:
+        layers.append(nn.LayerNorm(int(out_dim)))
+    return nn.Sequential(*layers)
+
+
+class MLPObsEncoder(nn.Module):
+    """Decoder-free LayerNorm observation encoder (raw obs, no symlog; swappable with CNN)."""
+
+    def __init__(self, d_obs: int, d_e: int = 32, hidden: int = 128):
+        super().__init__()
+        self.d_obs = int(d_obs)
+        self.d_e = int(d_e)
+        self.net = _mlp(self.d_obs, [int(hidden), int(hidden)], self.d_e, final_ln=True)
+
+    def forward(self, obs: torch.Tensor) -> torch.Tensor:
+        return self.net(obs)
+
+
+def tc_svreg_loss(e_seq: torch.Tensor, *, n_slices: int = 32, target_std: float = 0.75) -> torch.Tensor:
+    """Temporally Centered One-Sided Sliced Variance Regularization to prevent representation collapse."""
+    B, T, D = e_seq.shape
+    if B * T < 4:
+        return torch.zeros((), device=e_seq.device, dtype=e_seq.dtype)
+    if T >= 2:
+        ep_mean = e_seq.mean(dim=1, keepdim=True)
+        e_centered = (e_seq - ep_mean).reshape(B * T, D)
+    else:
+        e_centered = e_seq.reshape(B * T, D)
+    # Also include cross-batch variance so global latent space stays well-spread
+    e_global = e_seq.reshape(B * T, D)
+    e_global = e_global - e_global.mean(dim=0, keepdim=True)
+
+    dirs = torch.randn(D, int(n_slices), device=e_seq.device, dtype=e_seq.dtype)
+    dirs = F.normalize(dirs, dim=0, eps=1e-6)
+
+    proj_tc = e_centered @ dirs
+    std_tc = torch.sqrt(proj_tc.var(dim=0, unbiased=False) + 1e-4)
+    loss_tc = F.relu(float(target_std) * 0.5 - std_tc).pow(2).mean()
+
+    proj_g = e_global @ dirs
+    std_g = torch.sqrt(proj_g.var(dim=0, unbiased=False) + 1e-4)
+    loss_g = F.relu(float(target_std) - std_g).pow(2).mean()
+    return 0.5 * (loss_tc + loss_g)
+
+
+class MoPJEPAWorldModel(nn.Module):
+    """Anchored Latent World Model (MoP-JEPA) for Phase 1.
+
+    Produces anchored belief state z_t = [e_t, m_t] in R^{d_z} carrying observation history.
+    Uses a single EMA belief frontend (enc_ema, gru_ema, m_proj_ema) and Hard-Assigned
+    Mixture-of-Predictors dynamics with TC-SVReg + EP-IDM grounding.
+    Excludes PopArt, symlog obs scaling, and dual EMA machinery.
+    """
+
+    def __init__(
+        self,
+        d_obs: int,
+        d_act: int,
+        *,
+        d_e: int = 32,
+        d_m: int = 16,
+        d_h: int = 128,
+        n_modes: int = 4,
+        action_type: str = "continuous",
+        obs_encoder: nn.Module | None = None,
+    ):
+        super().__init__()
+        self.d_obs = int(d_obs)
+        self.d_act = int(d_act)
+        self.d_e = int(d_e)
+        self.d_m = int(d_m)
+        self.d_z = self.d_e + self.d_m
+        self.d_h = int(d_h)
+        self.n_modes = max(1, int(n_modes))
+        self.action_type = str(action_type)
+
+        # Swappable decoder-free encoder + single EMA target
+        self.obs_encoder: nn.Module = (
+            obs_encoder
+            if obs_encoder is not None
+            else MLPObsEncoder(self.d_obs, d_e=self.d_e, hidden=self.d_h)
+        )
+        self.enc_ema: nn.Module = copy.deepcopy(self.obs_encoder)
+
+        # Recurrent belief core + single EMA mirror
+        self.gru = nn.GRUCell(self.d_e + self.d_act, self.d_h)
+        self.m_proj = nn.Linear(self.d_h, self.d_m)
+        with torch.no_grad():
+            self.m_proj.weight.mul_(0.1)
+            self.m_proj.bias.zero_()
+        self.gru_ema: nn.GRUCell = copy.deepcopy(self.gru)
+        self.m_proj_ema: nn.Linear = copy.deepcopy(self.m_proj)
+
+        for mod in (self.enc_ema, self.gru_ema, self.m_proj_ema):
+            for p in mod.parameters():
+                p.requires_grad_(False)
+            mod.eval()
+
+        # MoP-JEPA: action-conditioned context + K gated residual predictor heads + mode router
+        self.dyn_mlp = _mlp(self.d_z + self.d_act, [self.d_h, self.d_h], self.d_h, final_ln=True)
+        self.mode_router = _mlp(self.d_h, [max(32, self.d_h // 2)], self.n_modes)
+        self.mode_preds = nn.ModuleList([_mlp(self.d_h, [self.d_h], self.d_e) for _ in range(self.n_modes)])
+        for head in self.mode_preds:
+            nn.init.normal_(head[-1].weight, mean=0.0, std=0.02)
+            nn.init.zeros_(head[-1].bias)
+        self.res_gate = nn.Parameter(torch.full((self.d_e,), 0.25))
+        self.e_post_ln = nn.LayerNorm(self.d_e)
+
+        # Decoder-free grounding heads: EP-IDM (k=1 and k=4)
+        self.idm1_head = _mlp(2 * self.d_e, [self.d_h], self.d_act)
+        self.idm4_head = _mlp(2 * self.d_e, [self.d_h], 4 * self.d_act)
+
+        # Plain scalar reward & continuation heads (no PopArt / no symlog two-hot)
+        self.rew_head = _mlp(self.d_e + self.d_h, [self.d_h], 1)
+        nn.init.zeros_(self.rew_head[-1].weight)
+        nn.init.zeros_(self.rew_head[-1].bias)
+        self.cont_head = _mlp(self.d_e + self.d_h, [max(64, self.d_h // 2)], 1)
+
+        self._frozen = False
+
+    def freeze(self) -> None:
+        """Freeze all MoP-JEPA parameters (for Phase 1 pass-1 isolation after Stage 0 warmup)."""
+        self.hard_sync_ema()
+        for p in self.parameters():
+            p.requires_grad_(False)
+        self._frozen = True
+
+    @property
+    def is_frozen(self) -> bool:
+        return self._frozen
+
+    @torch.no_grad()
+    def hard_sync_ema(self) -> None:
+        self.enc_ema.load_state_dict(self.obs_encoder.state_dict())
+        self.gru_ema.load_state_dict(self.gru.state_dict())
+        self.m_proj_ema.load_state_dict(self.m_proj.state_dict())
+        for mod in (self.enc_ema, self.gru_ema, self.m_proj_ema):
+            for p in mod.parameters():
+                p.requires_grad_(False)
+            mod.eval()
+
+    @torch.no_grad()
+    def sync_ema(self, tau: float = 0.995) -> None:
+        pairs = [
+            (self.obs_encoder, self.enc_ema),
+            (self.gru, self.gru_ema),
+            (self.m_proj, self.m_proj_ema),
+        ]
+        for online, ema in pairs:
+            for po, pe in zip(online.parameters(), ema.parameters()):
+                pe.data.mul_(tau).add_(po.data, alpha=1.0 - tau)
+            for bo, be in zip(online.buffers(), ema.buffers()):
+                be.data.copy_(bo.data)
+
+    def trainable_parameters(self) -> list[nn.Parameter]:
+        return [p for p in self.parameters() if p.requires_grad]
+
+    def init_hidden(self, batch_size: int = 1, device: torch.device | None = None) -> torch.Tensor:
+        dev = device if device is not None else next(self.parameters()).device
+        return torch.zeros(int(batch_size), self.d_h, device=dev, dtype=torch.float32)
+
+    def encode_obs(self, obs: torch.Tensor, *, use_ema: bool = True) -> torch.Tensor:
+        enc = self.enc_ema if use_ema else self.obs_encoder
+        return enc(obs)
+
+    def predict_modes(self, e_cur: torch.Tensor, d_cur: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return all K gated residual successor predictions `[..., K, d_e]` and router logits `[..., K]`."""
+        gate = self.res_gate.view(*([1] * (e_cur.ndim - 1)), self.d_e)
+        preds = [self.e_post_ln(e_cur + gate * head(d_cur)) for head in self.mode_preds]
+        e_modes = torch.stack(preds, dim=-2)
+        router_logits = self.mode_router(d_cur)
+        return e_modes, router_logits
+
+    def step_belief(
+        self,
+        obs_t: torch.Tensor,
+        a_prev: torch.Tensor,
+        h_prev: torch.Tensor,
+        *,
+        is_first: bool = False,
+        use_ema: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Single-step anchored belief update returning (z_t, h_t, e_t)."""
+        e_t = self.encode_obs(obs_t, use_ema=use_ema)
+        gru_fn = self.gru_ema if use_ema else self.gru
+        m_fn = self.m_proj_ema if use_ema else self.m_proj
+        if is_first:
+            h_in = torch.zeros_like(h_prev)
+            a_in = torch.zeros_like(a_prev)
+        else:
+            h_in = h_prev
+            a_in = a_prev
+        h_t = gru_fn(torch.cat([e_t, a_in], dim=-1), h_in)
+        m_t = torch.tanh(m_fn(h_t))
+        z_t = torch.cat([e_t, m_t], dim=-1)
+        return z_t, h_t, e_t
+
+    def encode_sequence(
+        self,
+        obs: torch.Tensor,
+        act: torch.Tensor,
+        is_first: torch.Tensor,
+        *,
+        use_ema: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Encode observation-action sequence `[B, T, ...]` into `(z, h, e, m)`."""
+        B, T, _ = obs.shape
+        device, dtype = obs.device, obs.dtype
+        e = self.encode_obs(obs, use_ema=use_ema)
+        gru_fn = self.gru_ema if use_ema else self.gru
+        m_fn = self.m_proj_ema if use_ema else self.m_proj
+        h_cur = torch.zeros(B, self.d_h, device=device, dtype=dtype)
+        zero_a = torch.zeros(B, self.d_act, device=device, dtype=dtype)
+        hs, ms = [], []
+        for t in range(T):
+            keep = 1.0 - is_first[:, t : t + 1].to(dtype)
+            if t == 0:
+                h_prev = torch.zeros(B, self.d_h, device=device, dtype=dtype)
+                a_prev = zero_a
+            else:
+                h_prev = h_cur * keep
+                a_prev = act[:, t - 1] * keep
+            h_cur = gru_fn(torch.cat([e[:, t], a_prev], dim=-1), h_prev)
+            m_t = torch.tanh(m_fn(h_cur))
+            hs.append(h_cur)
+            ms.append(m_t)
+        h = torch.stack(hs, dim=1)
+        m = torch.stack(ms, dim=1)
+        z = torch.cat([e, m], dim=-1)
+        return z, h, e, m
+
+
+def _gru_warm_mask(is_first: torch.Tensor, warmup: int = 4) -> torch.Tensor:
+    B, T = is_first.shape
+    t_idx = torch.arange(T, device=is_first.device).unsqueeze(0).expand(B, T)
+    seen_reset = torch.cumsum(is_first > 0.5, dim=1) > 0
+    return (t_idx >= int(warmup)) | seen_reset
+
+
+def compute_mop_jepa_loss(
+    wm: MoPJEPAWorldModel,
+    obs: torch.Tensor,
+    act: torch.Tensor,
+    rew: torch.Tensor,
+    cont: torch.Tensor,
+    is_first: torch.Tensor,
+    *,
+    train_horizon: int = 4,
+    gamma_wm: float = 0.8,
+    l_coord_weight: float = 0.5,
+    lambda_idm: float = 3.0,
+    lambda_svreg: float = 1.0,
+    lambda_rew: float = 0.25,
+    lambda_cont: float = 0.5,
+    warmup: int = 4,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Compute Phase 1 MoP-JEPA loss on padded/chunked sequences `[B, T, ...]`."""
+    z, h, e, m = wm.encode_sequence(obs, act, is_first, use_ema=False)
+    with torch.no_grad():
+        _, _, e_ema, m_ema = wm.encode_sequence(obs, act, is_first, use_ema=True)
+
+    B, T, _ = obs.shape
+    H_tr = max(1, min(int(train_horizon), max(1, T - 1)))
+    warm = _gru_warm_mask(is_first, warmup=warmup)
+    zero = torch.zeros((), device=z.device, dtype=z.dtype)
+
+    # 1. Single-EMA gauge anchors
+    l_coord_e = F.mse_loss(e, e_ema)
+    l_coord_m = F.mse_loss(m[warm], m_ema[warm]) if warm.any() else zero
+    l_coord = l_coord_e + l_coord_m
+    l_m_reg = 0.05 * m.pow(2).sum(dim=-1).mean()
+
+    # 2. Collapse prevention (TC-SVReg)
+    l_svreg = tc_svreg_loss(e) if lambda_svreg > 0.0 else zero
+
+    if T <= 1:
+        total = l_coord_weight * l_coord + lambda_svreg * l_svreg + l_m_reg
+        return total, {
+            "wm_loss": float(total.item()),
+            "wm_dyn": 0.0,
+            "wm_router": 0.0,
+            "wm_idm": 0.0,
+            "wm_svreg": float(l_svreg.item()),
+            "wm_coord": float(l_coord.item()),
+        }
+
+    # 3. EP-IDM (k=1 and k=4)
+    if lambda_idm > 0.0:
+        valid_1 = (1.0 - is_first[:, 1:]) > 0.5
+        if valid_1.any():
+            logits_1 = wm.idm1_head(torch.cat([e[:, :-1][valid_1], e[:, 1:][valid_1]], dim=-1))
+            tgt_1 = act[:, :-1][valid_1]
+            if wm.action_type == "discrete":
+                l_idm1 = F.cross_entropy(logits_1, tgt_1.argmax(dim=-1))
+            else:
+                l_idm1 = F.mse_loss(torch.tanh(logits_1), tgt_1)
+        else:
+            l_idm1 = zero
+
+        if T >= 5:
+            valid_4 = (
+                ((1.0 - is_first[:, 1 : T - 3]) > 0.5)
+                & ((1.0 - is_first[:, 2 : T - 2]) > 0.5)
+                & ((1.0 - is_first[:, 3 : T - 1]) > 0.5)
+                & ((1.0 - is_first[:, 4:T]) > 0.5)
+                & (cont[:, 0 : T - 4] > 0.5)
+                & (cont[:, 1 : T - 3] > 0.5)
+                & (cont[:, 2 : T - 2] > 0.5)
+            )
+            if valid_4.any():
+                logits_4 = wm.idm4_head(torch.cat([e[:, :-4][valid_4], e[:, 4:][valid_4]], dim=-1))
+                if wm.action_type == "discrete":
+                    l4 = logits_4.view(-1, 4, wm.d_act)
+                    t4 = torch.stack(
+                        [act[:, j : T - 4 + j][valid_4].argmax(dim=-1) for j in range(4)],
+                        dim=1,
+                    )
+                    l_idm4 = F.cross_entropy(l4.reshape(-1, wm.d_act), t4.reshape(-1))
+                else:
+                    a4_tgt = torch.cat([act[:, j : T - 4 + j][valid_4] for j in range(4)], dim=-1)
+                    l_idm4 = F.mse_loss(torch.tanh(logits_4), a4_tgt)
+            else:
+                l_idm4 = zero
+        else:
+            l_idm4 = zero
+        l_idm = 0.5 * (l_idm1 + l_idm4)
+    else:
+        l_idm = zero
+
+    # 4. Hard-Assigned MoP-JEPA Multi-Step Dynamics + Plain Scalar k=1 Rew/Cont
+    e_cur = e[:, :-1]
+    h_cur = h[:, :-1]
+    alive = ((1.0 - is_first[:, 1:]) > 0.5) & warm[:, :-1]
+
+    dyn_acc = zero
+    router_acc = zero
+    l_rew = zero
+    l_cont = zero
+    w_sum = 0.0
+
+    for k in range(1, H_tr + 1):
+        L_k = T - k
+        if k > 1:
+            e_cur = e_cur[:, :-1]
+            h_cur = h_cur[:, :-1]
+            alive = alive[:, :-1] & ((1.0 - is_first[:, k:T]) > 0.5) & (cont[:, k - 2 : T - 2] > 0.5)
+
+        if not alive.any():
+            break
+
+        act_k = act[:, k - 1 : T - 1]
+        e_tgt_k = e_ema[:, k:T]
+
+        m_cur = torch.tanh(wm.m_proj(h_cur))
+        d_cur = wm.dyn_mlp(torch.cat([e_cur, m_cur, act_k], dim=-1))
+        e_modes, r_logits = wm.predict_modes(e_cur.detach(), d_cur)
+
+        errs = (e_modes - e_tgt_k.unsqueeze(-2)).pow(2).mean(dim=-1)  # [B, L_k, K]
+        win_idx = errs.detach().argmin(dim=-1)
+        win_err = errs.gather(-1, win_idx.unsqueeze(-1)).squeeze(-1)
+        l_dyn_k = win_err[alive].mean()
+
+        ce_raw = F.cross_entropy(
+            r_logits.reshape(-1, wm.n_modes), win_idx.reshape(-1), reduction="none"
+        ).view(B, L_k)
+        l_router_k = ce_raw[alive].mean()
+
+        if k == 1:
+            win_oh = F.one_hot(win_idx, num_classes=wm.n_modes).to(e_modes.dtype)
+            e_win = (e_modes * win_oh.unsqueeze(-1)).sum(dim=-2)
+            rh_win = torch.cat([e_win[alive], d_cur[alive]], dim=-1)
+            rew_pred = wm.rew_head(rh_win).squeeze(-1)
+            l_rew = F.smooth_l1_loss(rew_pred, rew[:, :-1][alive])
+            l_cont = F.binary_cross_entropy_with_logits(
+                wm.cont_head(rh_win).squeeze(-1), cont[:, :-1][alive]
+            )
+
+        wk = float(gamma_wm ** (k - 1))
+        dyn_acc = dyn_acc + wk * l_dyn_k
+        router_acc = router_acc + wk * l_router_k
+        w_sum += wk
+
+        # Advance open-loop state along winning mode for k+1
+        if k < H_tr:
+            win_oh_next = F.one_hot(win_idx, num_classes=wm.n_modes).to(e_modes.dtype)
+            e_next = (e_modes * win_oh_next.unsqueeze(-1)).sum(dim=-2)
+            h_cur = wm.gru(
+                torch.cat([e_next.reshape(-1, wm.d_e), act_k.detach().reshape(-1, wm.d_act)], dim=-1),
+                h_cur.reshape(-1, wm.d_h),
+            ).view(B, L_k, wm.d_h)
+            e_cur = e_next
+
+    if w_sum > 0.0:
+        l_dyn = dyn_acc / w_sum
+        l_router = router_acc / w_sum
+    else:
+        l_dyn = zero
+        l_router = zero
+
+    total = (
+        l_dyn
+        + 0.25 * l_router
+        + lambda_rew * l_rew
+        + lambda_cont * l_cont
+        + lambda_idm * l_idm
+        + lambda_svreg * l_svreg
+        + l_coord_weight * l_coord
+        + l_m_reg
+    )
+    stats = {
+        "wm_loss": float(total.item()),
+        "wm_dyn": float(l_dyn.item()),
+        "wm_router": float(l_router.item()),
+        "wm_rew": float(l_rew.item()),
+        "wm_cont": float(l_cont.item()),
+        "wm_idm": float(l_idm.item()),
+        "wm_svreg": float(l_svreg.item()),
+        "wm_coord": float(l_coord.item()),
+    }
+    return total, stats
+
+
+# ---------------------------------------------------------------------------
+# Phase 1 Replay Storage: O(1) Raw Trajectories + Strict Data Boundaries
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class CommandedAttempt:
+    """Single REAL commanded k-step skill attempt (exclusively for Feasibility Ensemble d_hat).
+
+    Hindsight pairs are NEVER converted into CommandedAttempt objects (prevents 0.0 arrival-error leakage).
+    """
+
+    z_start: np.ndarray        # [d_z]
+    z_cmd: np.ndarray          # [d_z] = z_start + dz_cmd
+    arrival_dist: float        # ||z_{t+k} - z_cmd||_2
+    dial_profile: str = "random"
+    episode_id: int = -1
+
+
+@dataclass
+class MacroTransition:
+    """Single k-step macro-transition for Strategy Critic Q(z_tau, dz_tau, S) TD backups."""
+
+    z_tau: np.ndarray          # [d_z]
+    dz_tau: np.ndarray         # [d_z]
+    r_k: float                 # sum_{j=0}^{m-1} gamma^j r_{tau+j}
+    z_next: np.ndarray         # [d_z] at tau + m
+    done: float                # 1.0 if terminated during the macro step, else 0.0
+    steps_taken: int           # actual steps m in [1, k]
+    strategy_id: int           # index into strategy parameter table
+    dial_profile: str = "random"
+    episode_id: int = -1
+
+
+@dataclass
+class EpisodeTrajectory:
+    """Raw trajectory stored with O(1) overhead (no materialized hindsight pairs)."""
+
+    episode_id: int
+    obs: np.ndarray            # [T + 1, d_obs] (includes final obs_{T})
+    act_vec: np.ndarray        # [T, d_act] (normalized continuous [-1,1] or one-hot discrete)
+    act_raw: np.ndarray        # [T, d_act] float32 (continuous) or [T] int64 (discrete)
+    rew: np.ndarray            # [T]
+    done: np.ndarray           # [T] (1.0 on true termination)
+    z: np.ndarray              # [T + 1, d_z] anchored MoP-JEPA latent beliefs
+    total_return: float
+    dial_profile: str = "random"
+    strategy_id: int = -1
+    attempts: list[CommandedAttempt] = field(default_factory=list)
+    macro_transitions: list[MacroTransition] = field(default_factory=list)
+
+    @property
+    def length(self) -> int:
+        return int(self.rew.shape[0])
+
+
+class Phase1ReplayBuffer:
+    """Replay buffer separating:
+    1. Long raw trajectory buffer (for MoP-JEPA & Skill Layer WGCSL + Contrastive Action Lift)
+    2. Recency-windowed real commanded attempts (exclusively for Feasibility Ensemble d_hat)
+    3. Recency-windowed k-step macro-transitions + strategy weight table (for Strategy Critic Q)
+    """
+
+    def __init__(
+        self,
+        *,
+        max_episodes: int = 2000,
+        critic_recency_episodes: int = 300,
+        feas_recency_episodes: int = 300,
+    ):
+        self.max_episodes = max(10, int(max_episodes))
+        self.critic_recency_episodes = max(10, int(critic_recency_episodes))
+        self.feas_recency_episodes = max(10, int(feas_recency_episodes))
+
+        self.episodes: list[EpisodeTrajectory] = []
+        self.strategy_params: dict[int, np.ndarray] = {}
+        self._next_ep_id: int = 0
+        self._next_strat_id: int = 0
+
+    def register_strategy(self, flat_params: np.ndarray | torch.Tensor) -> int:
+        sid = self._next_strat_id
+        self._next_strat_id += 1
+        if isinstance(flat_params, torch.Tensor):
+            arr = flat_params.detach().cpu().numpy().astype(np.float32, copy=True)
+        else:
+            arr = np.asarray(flat_params, dtype=np.float32).copy()
+        self.strategy_params[sid] = arr
+        return sid
+
+    def add_episode(self, ep: EpisodeTrajectory) -> int:
+        ep.episode_id = self._next_ep_id
+        self._next_ep_id += 1
+        for a in ep.attempts:
+            a.episode_id = ep.episode_id
+        for mt in ep.macro_transitions:
+            mt.episode_id = ep.episode_id
+        self.episodes.append(ep)
+        if len(self.episodes) > self.max_episodes:
+            dropped = self.episodes.pop(0)
+            # Prune strategy weights that are no longer referenced by any stored episode
+            if dropped.strategy_id >= 0:
+                still_used = any(e.strategy_id == dropped.strategy_id for e in self.episodes)
+                if not still_used:
+                    self.strategy_params.pop(dropped.strategy_id, None)
+        return ep.episode_id
+
+    @property
+    def num_episodes(self) -> int:
+        return len(self.episodes)
+
+    @property
+    def total_env_steps(self) -> int:
+        return sum(e.length for e in self.episodes)
+
+    @torch.no_grad()
+    def refresh_latents(self, wm: MoPJEPAWorldModel, device: torch.device | str = "cpu") -> None:
+        """Re-encode stored raw episodes under updated MoP-JEPA EMA belief (if MoP-JEPA is not frozen)."""
+        if not self.episodes:
+            return
+        dev = torch.device(device)
+        wm.eval()
+        for ep in self.episodes:
+            T = ep.length
+            obs_t = torch.from_numpy(ep.obs).unsqueeze(0).to(dev)  # [1, T+1, d_obs]
+            # Pad final dummy action for T+1 length alignment
+            act_pad = np.concatenate([ep.act_vec, np.zeros((1, ep.act_vec.shape[1]), dtype=np.float32)], axis=0)
+            act_t = torch.from_numpy(act_pad).unsqueeze(0).to(dev)
+            is_first = torch.zeros(1, T + 1, device=dev, dtype=torch.float32)
+            is_first[0, 0] = 1.0
+            z, _, _, _ = wm.encode_sequence(obs_t, act_t, is_first, use_ema=True)
+            ep.z = z[0].cpu().numpy().astype(np.float32)
+            # Refresh macro transition states using refreshed z
+            for mt in ep.macro_transitions:
+                pass  # macro transitions keep their commanded dz_tau; z_tau refreshed via index if needed
+
+    def sample_wm_sequences(
+        self,
+        batch_size: int,
+        seq_len: int,
+        rng: np.random.Generator,
+        device: torch.device | str = "cpu",
+    ) -> dict[str, torch.Tensor]:
+        """Sample fixed-length sequence chunks for MoP-JEPA updates."""
+        valid_eps = [e for e in self.episodes if e.length >= 2]
+        if not valid_eps:
+            raise RuntimeError("Replay buffer has no episodes with length >= 2 for MoP-JEPA sampling.")
+
+        d_obs = valid_eps[0].obs.shape[1]
+        d_act = valid_eps[0].act_vec.shape[1]
+        L = int(seq_len)
+
+        obs_b = np.zeros((batch_size, L, d_obs), dtype=np.float32)
+        act_b = np.zeros((batch_size, L, d_act), dtype=np.float32)
+        rew_b = np.zeros((batch_size, L), dtype=np.float32)
+        cont_b = np.ones((batch_size, L), dtype=np.float32)
+        is_first_b = np.zeros((batch_size, L), dtype=np.float32)
+
+        ep_indices = rng.integers(0, len(valid_eps), size=batch_size)
+        for i, ei in enumerate(ep_indices):
+            ep = valid_eps[int(ei)]
+            T = ep.length
+            if T >= L:
+                start = int(rng.integers(0, T - L + 1))
+                obs_b[i] = ep.obs[start : start + L]
+                act_b[i] = ep.act_vec[start : start + L]
+                rew_b[i] = ep.rew[start : start + L]
+                cont_b[i] = 1.0 - ep.done[start : start + L]
+                if start == 0:
+                    is_first_b[i, 0] = 1.0
+            else:
+                # Pad shorter episode by repeating/restarting cleanly with is_first marker
+                pos = 0
+                while pos < L:
+                    take = min(T, L - pos)
+                    obs_b[i, pos : pos + take] = ep.obs[:take]
+                    act_b[i, pos : pos + take] = ep.act_vec[:take]
+                    rew_b[i, pos : pos + take] = ep.rew[:take]
+                    cont_b[i, pos : pos + take] = 1.0 - ep.done[:take]
+                    is_first_b[i, pos] = 1.0
+                    pos += take
+
+        dev = torch.device(device)
+        return {
+            "obs": torch.from_numpy(obs_b).to(dev),
+            "act": torch.from_numpy(act_b).to(dev),
+            "rew": torch.from_numpy(rew_b).to(dev),
+            "cont": torch.from_numpy(cont_b).to(dev),
+            "is_first": torch.from_numpy(is_first_b).to(dev),
+        }
+
+    def sample_recent_states(
+        self,
+        num_states: int,
+        rng: np.random.Generator,
+        *,
+        recency_episodes: int | None = None,
+        device: torch.device | str = "cpu",
+    ) -> torch.Tensor:
+        """Sample anchored latent states z_t from recent episodes (for Architect & behavioral diversity)."""
+        win = self.episodes[-int(recency_episodes) :] if recency_episodes else self.episodes
+        if not win:
+            raise RuntimeError("No episodes in replay buffer.")
+        d_z = win[0].z.shape[1]
+        out = np.zeros((num_states, d_z), dtype=np.float32)
+        ep_idx = rng.integers(0, len(win), size=num_states)
+        for i, ei in enumerate(ep_idx):
+            ep = win[int(ei)]
+            t = int(rng.integers(0, ep.length))
+            out[i] = ep.z[t]
+        return torch.from_numpy(out).to(torch.device(device))
+
+    def get_recent_attempts(self, recency_episodes: int | None = None) -> list[CommandedAttempt]:
+        """Return ONLY real commanded attempts from the recency window (zero hindsight pairs)."""
+        w = int(recency_episodes if recency_episodes is not None else self.feas_recency_episodes)
+        recent = self.episodes[-w:]
+        attempts: list[CommandedAttempt] = []
+        for ep in recent:
+            attempts.extend(ep.attempts)
+        return attempts
+
+    def sample_commanded_attempts(
+        self,
+        batch_size: int,
+        rng: np.random.Generator,
+        *,
+        recency_episodes: int | None = None,
+        device: torch.device | str = "cpu",
+    ) -> dict[str, torch.Tensor]:
+        """Sample a minibatch of REAL commanded attempts for Feasibility Ensemble d_hat."""
+        attempts = self.get_recent_attempts(recency_episodes=recency_episodes)
+        if not attempts:
+            raise RuntimeError("No real commanded attempts stored yet.")
+        idx = rng.integers(0, len(attempts), size=batch_size)
+        z_start = np.stack([attempts[int(i)].z_start for i in idx], axis=0)
+        z_cmd = np.stack([attempts[int(i)].z_cmd for i in idx], axis=0)
+        dist = np.array([attempts[int(i)].arrival_dist for i in idx], dtype=np.float32)
+        dev = torch.device(device)
+        return {
+            "z_start": torch.from_numpy(z_start).to(dev),
+            "z_cmd": torch.from_numpy(z_cmd).to(dev),
+            "arrival_dist": torch.from_numpy(dist).to(dev),
+        }
+
+    def get_recent_macro_transitions(self, recency_episodes: int | None = None) -> list[MacroTransition]:
+        """Return k-step macro-transitions from the critic's recency window."""
+        w = int(recency_episodes if recency_episodes is not None else self.critic_recency_episodes)
+        recent = self.episodes[-w:]
+        transitions: list[MacroTransition] = []
+        for ep in recent:
+            for mt in ep.macro_transitions:
+                if mt.strategy_id in self.strategy_params:
+                    transitions.append(mt)
+        return transitions
+
+    def sample_macro_batch(
+        self,
+        num_strategies: int,
+        transitions_per_strategy: int,
+        rng: np.random.Generator,
+        *,
+        recency_episodes: int | None = None,
+        device: torch.device | str = "cpu",
+    ) -> dict[str, torch.Tensor]:
+        """Sample a policy-grouped batch of k-step macro-transitions for Strategy Critic Q TD updates.
+
+        Groups transitions by strategy_id so each strategy's raw MLP weights are encoded once
+        by the Graph Transformer Critic and queried across M transitions.
+        Returns:
+            flat_params: [B, P]
+            z_tau:       [B, M, d_z]
+            dz_tau:      [B, M, d_z]
+            r_k:         [B, M]
+            z_next:      [B, M, d_z]
+            done:        [B, M]
+            steps_taken: [B, M]
+        """
+        w = int(recency_episodes if recency_episodes is not None else self.critic_recency_episodes)
+        recent = self.episodes[-w:]
+        by_sid: dict[int, list[MacroTransition]] = {}
+        for ep in recent:
+            for mt in ep.macro_transitions:
+                if mt.strategy_id in self.strategy_params:
+                    by_sid.setdefault(mt.strategy_id, []).append(mt)
+
+        if not by_sid:
+            raise RuntimeError("No macro transitions stored in critic recency window.")
+
+        sids = list(by_sid.keys())
+        B = int(num_strategies)
+        M = int(transitions_per_strategy)
+        chosen_sids = [sids[int(i)] for i in rng.integers(0, len(sids), size=B)]
+
+        d_z = by_sid[chosen_sids[0]][0].z_tau.shape[0]
+        params_list = [self.strategy_params[sid] for sid in chosen_sids]
+        flat_params = np.stack(params_list, axis=0)
+
+        z_tau = np.zeros((B, M, d_z), dtype=np.float32)
+        dz_tau = np.zeros((B, M, d_z), dtype=np.float32)
+        r_k = np.zeros((B, M), dtype=np.float32)
+        z_next = np.zeros((B, M, d_z), dtype=np.float32)
+        done = np.zeros((B, M), dtype=np.float32)
+        steps_taken = np.zeros((B, M), dtype=np.float32)
+
+        for bi, sid in enumerate(chosen_sids):
+            pool = by_sid[sid]
+            idxs = rng.integers(0, len(pool), size=M)
+            for mi, ti in enumerate(idxs):
+                mt = pool[int(ti)]
+                z_tau[bi, mi] = mt.z_tau
+                dz_tau[bi, mi] = mt.dz_tau
+                r_k[bi, mi] = mt.r_k
+                z_next[bi, mi] = mt.z_next
+                done[bi, mi] = mt.done
+                steps_taken[bi, mi] = float(mt.steps_taken)
+
+        dev = torch.device(device)
+        return {
+            "flat_params": torch.from_numpy(flat_params).to(dev),
+            "z_tau": torch.from_numpy(z_tau).to(dev),
+            "dz_tau": torch.from_numpy(dz_tau).to(dev),
+            "r_k": torch.from_numpy(r_k).to(dev),
+            "z_next": torch.from_numpy(z_next).to(dev),
+            "done": torch.from_numpy(done).to(dev),
+            "steps_taken": torch.from_numpy(steps_taken).to(dev),
+        }

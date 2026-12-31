@@ -1,0 +1,499 @@
+"""Comprehensive unit & integration tests for Phase 1 Architecture:
+- MoP-JEPA latent space (clean, no symlog obs scaling, single EMA, freeze)
+- Node 1: Skill Controller (continuous + discrete), inexact-Delta-z conditioning,
+  on-the-fly capped geometric hindsight with strictly cross-trajectory negatives,
+  BCE Contrastive Action Lift, and real-attempt-only Feasibility Ensemble
+- Node 2: Stateless 2-layer MLP Strategy S over bounded Delta z_t + hard weight bounds
+- Node 3: Original v1 raw-weight Graph Transformer Critic ensemble Q (permutation invariance,
+  plain unbounded scalar Q, k-step TD backups)
+- Node 4: Conditional hypernetwork Strategy Architect A_phi (5 dial profiles, gradient flow
+  through frozen Q & d_hat_e, output-space diversity invariant to weight permutations)
+- End-to-end Staged Warmup (Stages 0-2), 4 per-profile telemetry metrics, and
+  BIT-EXACT full-state checkpoint & resume (models, optimizers, hyperparams, replay, RNG).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+
+import numpy as np
+import pytest
+import torch
+
+from mop_jepa import (
+    CommandedAttempt,
+    EpisodeTrajectory,
+    MoPJEPAWorldModel,
+    Phase1ReplayBuffer,
+    compute_mop_jepa_loss,
+)
+from phase1_strategy import (
+    DIAL_PROFILES,
+    Phase1StrategyCriticEnsemble,
+    StrategyArchitect,
+    batched_strategy_dist,
+    bound_strategy_weights,
+    build_strategy_spec,
+    compute_architect_loss,
+    compute_output_space_diversity,
+    sample_random_strategy_params,
+)
+from skill_layer import (
+    ContrastiveActionLift,
+    FeasibilityEnsemble,
+    SkillController,
+    compute_skill_wgcsl_loss,
+    decompose_delta_z,
+    sample_hindsight_batch,
+)
+from train_phase1 import train_phase1
+
+
+def _permute_strategy_hidden(flat_params: torch.Tensor, spec, layer_idx: int, perm: torch.Tensor) -> torch.Tensor:
+    """Permute hidden neurons at `layer_idx` (1 or 2) in a flat 2-layer MLP parameter vector."""
+    fp = flat_params.clone()
+    sl_in = spec.param_slices[layer_idx - 1]
+    sl_out = spec.param_slices[layer_idx]
+    w_in = fp[sl_in.w_start : sl_in.w_end].view(sl_in.out_dim, sl_in.in_dim)
+    b_in = fp[sl_in.b_start : sl_in.b_end]
+    w_out = fp[sl_out.w_start : sl_out.w_end].view(sl_out.out_dim, sl_out.in_dim)
+
+    fp[sl_in.w_start : sl_in.w_end] = w_in[perm].reshape(-1)
+    fp[sl_in.b_start : sl_in.b_end] = b_in[perm]
+    fp[sl_out.w_start : sl_out.w_end] = w_out[:, perm].reshape(-1)
+    return fp
+
+
+def _make_synthetic_episodes(num_eps: int = 4, length: int = 20, d_obs: int = 8, d_act: int = 2, d_z: int = 12):
+    """Build synthetic episodes whose latent states lie in disjoint bands [ep_id*100, ep_id*100 + 1]
+    so cross-trajectory negative sampling can be verified exactly."""
+    rng = np.random.default_rng(123)
+    eps = []
+    for eid in range(num_eps):
+        base = float(eid * 100)
+        z = base + rng.uniform(0.0, 1.0, size=(length + 1, d_z)).astype(np.float32)
+        obs = rng.normal(0.0, 1.0, size=(length + 1, d_obs)).astype(np.float32)
+        act = rng.uniform(-1.0, 1.0, size=(length, d_act)).astype(np.float32)
+        rew = rng.normal(0.0, 1.0, size=(length,)).astype(np.float32)
+        done = np.zeros(length, dtype=np.float32)
+        done[-1] = 1.0
+        eps.append(
+            EpisodeTrajectory(
+                episode_id=eid,
+                obs=obs,
+                act_vec=act,
+                act_raw=act.copy(),
+                rew=rew,
+                done=done,
+                z=z,
+                total_return=float(rew.sum()),
+            )
+        )
+    return eps
+
+
+# ---------------------------------------------------------------------------
+# Base Infrastructure: Clean MoP-JEPA
+# ---------------------------------------------------------------------------
+
+
+def test_mop_jepa_loss_and_freeze():
+    torch.manual_seed(0)
+    wm = MoPJEPAWorldModel(d_obs=8, d_act=2, d_e=16, d_m=8, d_h=32, n_modes=4)
+    B, T = 4, 12
+    obs = torch.randn(B, T, 8)
+    act = torch.tanh(torch.randn(B, T, 2))
+    rew = torch.randn(B, T)
+    cont = torch.ones(B, T)
+    cont[:, -1] = 0.0
+    is_first = torch.zeros(B, T)
+    is_first[:, 0] = 1.0
+
+    loss, stats = compute_mop_jepa_loss(wm, obs, act, rew, cont, is_first)
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in wm.obs_encoder.parameters())
+    assert all(p.grad is None for p in wm.enc_ema.parameters())
+    assert "wm_dyn" in stats and "wm_idm" in stats and "wm_svreg" in stats
+
+    wm.sync_ema(tau=0.95)
+    wm.freeze()
+    assert wm.is_frozen
+    assert len(wm.trainable_parameters()) == 0
+
+
+# ---------------------------------------------------------------------------
+# Node 1: Skill Layer, Hindsight, Action Lift, & Feasibility Ensemble
+# ---------------------------------------------------------------------------
+
+
+def test_inexact_delta_z_and_skill_continuous_discrete():
+    torch.manual_seed(1)
+    d_z = 16
+    z_cur = torch.randn(8, d_z)
+    z_far = z_cur + 500.0 * torch.randn(8, d_z)
+    u, r = decompose_delta_z(z_cur, z_far, r_max=4.0)
+    assert torch.allclose(u.norm(dim=-1), torch.ones(8), atol=1e-4)
+    assert torch.all(r <= 4.0 + 1e-6)
+
+    # Continuous skill controller
+    sk_c = SkillController(d_z=d_z, action_dim=3, action_type="continuous", hidden_dim=32, r_max=4.0)
+    act_c = sk_c.act(z_cur, z_far, deterministic=False)
+    assert act_c.shape == (8, 3)
+    assert torch.all(act_c >= -1.0) and torch.all(act_c <= 1.0)
+    lp_c = sk_c.log_prob(z_cur, z_far, act_c)
+    assert lp_c.shape == (8,) and torch.isfinite(lp_c).all()
+
+    # Discrete skill controller
+    sk_d = SkillController(d_z=d_z, action_dim=4, action_type="discrete", hidden_dim=32, r_max=4.0)
+    act_d = sk_d.act(z_cur, z_far, deterministic=False)
+    assert act_d.shape == (8,) and act_d.dtype == torch.long
+    lp_d = sk_d.log_prob(z_cur, z_far, act_d)
+    assert lp_d.shape == (8,) and torch.isfinite(lp_d).all()
+
+
+def test_hindsight_strictly_cross_trajectory_negatives_and_action_lift():
+    torch.manual_seed(2)
+    rng = np.random.default_rng(7)
+    eps = _make_synthetic_episodes(num_eps=5, length=20, d_obs=8, d_act=2, d_z=12)
+    hb = sample_hindsight_batch(
+        eps,
+        batch_size=64,
+        k_max=10,
+        gamma=0.99,
+        num_negatives=8,
+        jitter_scale=0.05,
+        rng=rng,
+    )
+    assert torch.all(hb["delta"] >= 1) and torch.all(hb["delta"] <= 10)
+
+    # Verify every negative comes strictly from a DIFFERENT trajectory (disjoint 100-spaced bands!)
+    anchor_bands = torch.floor(hb["z_t"][:, 0] / 100.0).long()  # [B]
+    neg_bands = torch.floor(hb["z_negs"][:, :, 0] / 100.0).long()  # [B, K]
+    assert not torch.any(neg_bands == anchor_bands.unsqueeze(1)), "Found same-trajectory negative!"
+
+    # Verify positive comes from the SAME trajectory
+    pos_bands = torch.floor(hb["z_pos"][:, 0] / 100.0).long()
+    assert torch.all(pos_bands == anchor_bands)
+
+    # Train ContrastiveActionLift and Skill WGCSL loss
+    lift = ContrastiveActionLift(d_z=12, action_dim=2, embed_dim=16, hidden_dim=32)
+    l_loss, l_stats = lift.bce_loss(hb["z_t"], hb["act_vec"], hb["z_pos"], hb["z_negs"])
+    assert torch.isfinite(l_loss)
+    l_loss.backward()
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in lift.parameters())
+    assert "lift_mean" in l_stats and "lift_p90" in l_stats
+
+    skill = SkillController(d_z=12, action_dim=2, action_type="continuous", hidden_dim=32)
+    s_loss, s_stats = compute_skill_wgcsl_loss(skill, lift, hb, tau=1.0, w_max=10.0)
+    assert torch.isfinite(s_loss)
+    assert s_stats["skill_w_max"] <= 10.0 + 1e-5
+    s_loss.backward()
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in skill.parameters())
+
+
+def test_feasibility_ensemble_strict_data_boundary_and_grad():
+    torch.manual_seed(3)
+    buf = Phase1ReplayBuffer(max_episodes=20, feas_recency_episodes=5)
+    eps = _make_synthetic_episodes(num_eps=4, length=10, d_obs=8, d_act=2, d_z=12)
+    # Episodes with zero commanded attempts must NOT leak hindsight pairs into feasibility
+    buf.add_episode(eps[0])
+    assert len(buf.get_recent_attempts()) == 0
+
+    # Add episode with real commanded attempts
+    eps[1].attempts = [
+        CommandedAttempt(
+            z_start=eps[1].z[0],
+            z_cmd=eps[1].z[0] + np.ones(12, dtype=np.float32) * 0.5,
+            arrival_dist=1.25,
+        )
+    ]
+    buf.add_episode(eps[1])
+    assert len(buf.get_recent_attempts()) == 1
+
+    feas = FeasibilityEnsemble(d_z=12, num_members=4, hidden_dim=32, r_max=4.0)
+    z_s = torch.randn(6, 12)
+    z_c = (z_s + torch.randn(6, 12)).requires_grad_(True)
+    mu, sigma = feas.predict_mean_std(z_s, z_c)
+    assert torch.all(mu >= 0.0) and torch.all(sigma >= 0.0)
+    (mu.sum() + sigma.sum()).backward()
+    assert z_c.grad is not None and z_c.grad.abs().sum() > 0
+
+    loss, stats = feas.loss(z_s, z_c.detach(), torch.full((6,), 1.5))
+    assert torch.isfinite(loss) and stats["feas_mae"] >= 0.0
+
+
+# ---------------------------------------------------------------------------
+# Nodes 2, 3, and 4: Strategy MLP, Plain GT Critic, and Conditional Architect
+# ---------------------------------------------------------------------------
+
+
+def test_strategy_bounds_and_critic_permutation_invariance_and_unbounded_scalar():
+    torch.manual_seed(4)
+    d_z = 12
+    spec = build_strategy_spec(d_z=d_z, hidden_dim=16)
+    fp = sample_random_strategy_params(spec, max_row_norm=2.0, max_bias=1.0)
+
+    # Check hard weight bounds on huge raw input
+    huge = torch.randn(3, spec.total_params) * 50.0
+    bounded = bound_strategy_weights(huge, spec, max_row_norm=2.0, max_bias=1.0)
+    for sl in spec.param_slices:
+        w = bounded[:, sl.w_start : sl.w_end].view(3, sl.out_dim, sl.in_dim)
+        b = bounded[:, sl.b_start : sl.b_end]
+        assert torch.all(w.norm(dim=-1) <= 2.0 + 1e-4)
+        assert torch.all(b.abs() <= 1.0 + 1e-4)
+
+    # Check bounded local target displacement ||mu||_2 <= r_k
+    z_in = torch.randn(3, 8, d_z) * 10.0
+    mu, sigma = batched_strategy_dist(bounded, spec, z_in, r_k=1.5)
+    assert torch.all(mu.norm(dim=-1) <= 1.5 + 1e-4)
+    assert torch.all(sigma > 0.0)
+
+    # Check Node 3 Critic exact hidden-neuron permutation invariance (layer 1 and layer 2)
+    critic = Phase1StrategyCriticEnsemble(
+        graph_spec=spec,
+        d_z=d_z,
+        num_members=3,
+        d_model=16,
+        num_layers=2,
+        num_heads=2,
+        q_hidden_dim=32,
+        r_k=1.5,
+    )
+    critic.eval()
+    perm1 = torch.randperm(16)
+    perm2 = torch.randperm(16)
+    fp_perm = _permute_strategy_hidden(_permute_strategy_hidden(fp, spec, 1, perm1), spec, 2, perm2)
+    z_q = torch.randn(1, 5, d_z)
+    dz_q = torch.randn(1, 5, d_z)
+
+    q1, s1 = critic.forward_mean_std(fp.unsqueeze(0), z_q, dz_q)
+    q2, s2 = critic.forward_mean_std(fp_perm.unsqueeze(0), z_q, dz_q)
+    assert torch.allclose(q1, q2, atol=1e-4), f"Critic not permutation-invariant: max diff={(q1-q2).abs().max()}"
+    assert torch.allclose(s1, s2, atol=1e-4)
+
+    # Verify plain unbounded scalar Q can fit targets > 12 (confirming no +/-12 symlog clamp!)
+    opt = torch.optim.Adam(critic.members.parameters(), lr=1e-2)
+    r_big = torch.full((2, 4), 100.0)
+    z_t = torch.randn(2, 4, d_z)
+    dz_t = torch.randn(2, 4, d_z)
+    done_all = torch.ones(2, 4)
+    steps = torch.full((2, 4), 8.0)
+    fp2 = torch.stack([fp, fp_perm], dim=0)
+    for _ in range(40):
+        opt.zero_grad()
+        loss, _ = critic.td_loss(fp2, z_t, dz_t, r_big, z_t, done_all, steps, gamma=0.99, huber_delta=50.0)
+        loss.backward()
+        opt.step()
+    with torch.no_grad():
+        q_fit, _ = critic.forward_mean_std(fp2, z_t, dz_t)
+    assert float(q_fit.mean().item()) > 25.0, f"Plain scalar Q appears clamped! Got {q_fit.mean().item()}"
+
+
+def test_architect_gradient_flow_frozen_critics_and_permutation_safe_diversity():
+    torch.manual_seed(5)
+    d_z = 12
+    spec = build_strategy_spec(d_z=d_z, hidden_dim=16)
+    critic = Phase1StrategyCriticEnsemble(
+        graph_spec=spec, d_z=d_z, num_members=3, d_model=16, num_layers=2, num_heads=2, q_hidden_dim=32
+    )
+    feas = FeasibilityEnsemble(d_z=d_z, num_members=3, hidden_dim=32)
+    arch = StrategyArchitect(graph_spec=spec, seed_dim=16, hidden_dim=64, max_row_norm=2.0, max_bias=1.0)
+
+    z_states = torch.randn(10, d_z)
+    elite_fp = sample_random_strategy_params(spec).unsqueeze(0)
+
+    # Verify output-space diversity gives ~0 distance to a weight-permuted copy of the elite (no permutation cheating!)
+    perm = torch.randperm(16)
+    elite_perm = _permute_strategy_hidden(elite_fp[0], spec, 1, perm).unsqueeze(0)
+    dz_orig, _ = batched_strategy_dist(elite_fp, spec, z_states, r_k=2.0)
+    dz_perm, _ = batched_strategy_dist(elite_perm, spec, z_states, r_k=2.0)
+    div_cheat = compute_output_space_diversity(dz_perm, dz_orig, r_k=2.0)
+    assert float(div_cheat.item()) < 1e-3, f"Permutation cheating gained diversity: {div_cheat.item()}"
+
+    # Verify Architect gradient flows cleanly while Critic & Feasibility remain strictly frozen
+    for p in critic.parameters():
+        p.grad = None
+    for p in feas.parameters():
+        p.grad = None
+    loss, stats = compute_architect_loss(
+        arch, critic, feas, z_states, elite_params=elite_fp, batch_per_profile=1, r_k=2.0
+    )
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in arch.parameters())
+    assert all(p.grad is None for p in critic.parameters())
+    assert all(p.grad is None for p in feas.parameters())
+    assert "arch_J" in stats and "arch_div" in stats
+
+
+# ---------------------------------------------------------------------------
+# End-to-End Stages 0-2 & Bit-Exact Full-State Checkpoint Resume
+# ---------------------------------------------------------------------------
+
+
+def test_phase1_staged_training_and_bit_exact_resume(tmp_path):
+    """Run Stages 0 -> 1 -> 2 on windy LunarLanderContinuous-v3 and verify bit-exact resume parity
+    (all models, optimizers, hyperparameters, replay buffer, telemetry, and RNG states)."""
+    dir_full = str(tmp_path / "run_full")
+    dir_part = str(tmp_path / "run_part")
+
+    base_args = [
+        "--env", "LunarLanderContinuous-v3",
+        "--enable-wind",
+        "--max-episode-steps", "40",
+        "--seed", "42",
+        "--d-e", "16",
+        "--d-m", "8",
+        "--d-h", "32",
+        "--n-modes", "2",
+        "--wm-seq-len", "12",
+        "--wm-batch-size", "8",
+        "--macro-k", "6",
+        "--k-max", "10",
+        "--skill-hidden", "32",
+        "--skill-batch-size", "16",
+        "--skill-negatives", "4",
+        "--feas-members", "2",
+        "--feas-batch-size", "16",
+        "--strategy-hidden", "16",
+        "--critic-members", "2",
+        "--critic-d-model", "16",
+        "--critic-layers", "1",
+        "--critic-heads", "2",
+        "--critic-q-hidden", "32",
+        "--critic-strategies-per-batch", "4",
+        "--critic-trans-per-strategy", "4",
+        "--arch-seed-dim", "16",
+        "--arch-hidden", "64",
+        "--arch-states", "8",
+        "--arch-batch-per-profile", "1",
+        "--seed-random-episodes", "3",
+        "--stage0-cycles", "2",
+        "--stage1-cycles", "1",
+        "--n-q", "2",
+        "--skill-ratio", "2.0",
+        "--wm-stage0-steps", "2",
+        "--arch-steps", "1",
+        "--rollouts-per-profile", "1",
+        "--eval-every", "5",
+        "--eval-episodes", "2",
+        "--ckpt-every", "3",
+    ]
+
+    # 1. Uninterrupted 5-cycle run (cycles 0,1 = Stage 0; cycle 2 = Stage 1 + ckpt; cycles 3,4 = Stage 2)
+    sum_full = train_phase1(base_args + ["--total-cycles", "5", "--out-dir", dir_full])
+
+    # 2. Split run: stop at cycle 3 (cycles 0,1,2 -> saves latest.pt at cycle 2), then resume to 5
+    train_phase1(base_args + ["--total-cycles", "3", "--out-dir", dir_part])
+    ckpt_mid = os.path.join(dir_part, "latest.pt")
+    assert os.path.exists(ckpt_mid)
+
+    # Deliberately pass different dummy hyperparams on CLI to verify checkpoint restores original hyperparams!
+    sum_resumed = train_phase1(
+        [
+            "--resume-ckpt", ckpt_mid,
+            "--total-cycles", "5",
+            "--out-dir", dir_part,
+            "--eval-every", "5",
+            "--ckpt-every", "3",
+            "--n-q", "999",        # must be overridden by saved checkpoint config!
+            "--lift-tau", "99.0",  # must be overridden by saved checkpoint config!
+        ]
+    )
+
+    # Verify all 4 Phase 1 telemetry metrics exist for all 5 Stage-2 dial profiles
+    profiles = sum_full["last_cycle"]["profiles"]
+    for prof in DIAL_PROFILES:
+        assert prof.name in profiles, f"Missing telemetry for profile {prof.name}"
+        pm = profiles[prof.name]
+        for key in (
+            "elite_breakthrough_rate",
+            "return_p90",
+            "skill_frontier_mu_drop",
+            "skill_frontier_sigma_drop",
+            "critic_cal_gap",
+            "archive_behav_dist",
+        ):
+            assert key in pm
+
+    # Verify bit-exact parity between uninterrupted run and resumed run
+    assert sum_full["total_env_steps"] == sum_resumed["total_env_steps"]
+    assert sum_full["best_eval_return"] == pytest.approx(sum_resumed["best_eval_return"], abs=1e-5)
+    assert sum_full["best_elite_return"] == pytest.approx(sum_resumed["best_elite_return"], abs=1e-5)
+
+    ck_full = torch.load(os.path.join(dir_full, "latest.pt"), map_location="cpu", weights_only=False)
+    ck_res = torch.load(os.path.join(dir_part, "latest.pt"), map_location="cpu", weights_only=False)
+
+    assert ck_res["config"]["n_q"] == 2
+    assert ck_res["config"]["lift_tau"] == 1.0
+    assert ck_full["wm_frozen"] is True and ck_res["wm_frozen"] is True
+
+    for name in ("wm", "skill", "lift", "feas", "critic", "architect"):
+        sd_a = ck_full["models"][name]
+        sd_b = ck_res["models"][name]
+        for k in sd_a:
+            assert torch.allclose(sd_a[k].float(), sd_b[k].float(), atol=1e-5), (
+                f"Resume mismatch in model '{name}' tensor '{k}'"
+            )
+
+    for opt_name in ("wm", "skill", "lift", "feas", "critic", "architect"):
+        st_a = ck_full["optimizers"][opt_name]["state"]
+        st_b = ck_res["optimizers"][opt_name]["state"]
+        assert set(st_a.keys()) == set(st_b.keys()), f"Optimizer state key mismatch in {opt_name}"
+
+
+def test_phase1_discrete_env_smoke(tmp_path):
+    """Verify discrete action spaces (CartPole-v1) run cleanly through Stages 0-2."""
+    out_dir = str(tmp_path / "cartpole_smoke")
+    summary = train_phase1(
+        [
+            "--env", "CartPole-v1",
+            "--max-episode-steps", "30",
+            "--seed", "7",
+            "--d-e", "12",
+            "--d-m", "4",
+            "--d-h", "24",
+            "--n-modes", "2",
+            "--wm-seq-len", "8",
+            "--wm-batch-size", "4",
+            "--macro-k", "4",
+            "--k-max", "6",
+            "--skill-hidden", "24",
+            "--skill-batch-size", "16",
+            "--skill-negatives", "4",
+            "--feas-members", "2",
+            "--feas-batch-size", "8",
+            "--strategy-hidden", "12",
+            "--critic-members", "2",
+            "--critic-d-model", "16",
+            "--critic-layers", "1",
+            "--critic-heads", "2",
+            "--critic-q-hidden", "24",
+            "--critic-strategies-per-batch", "2",
+            "--critic-trans-per-strategy", "4",
+            "--arch-seed-dim", "12",
+            "--arch-hidden", "32",
+            "--arch-states", "6",
+            "--arch-batch-per-profile", "1",
+            "--seed-random-episodes", "3",
+            "--stage0-cycles", "1",
+            "--stage1-cycles", "1",
+            "--total-cycles", "3",
+            "--n-q", "2",
+            "--skill-ratio", "2.0",
+            "--wm-stage0-steps", "2",
+            "--arch-steps", "1",
+            "--eval-every", "3",
+            "--eval-episodes", "2",
+            "--ckpt-every", "3",
+            "--out-dir", out_dir,
+        ]
+    )
+    assert summary["total_env_steps"] > 0
+    assert os.path.exists(os.path.join(out_dir, "metrics.jsonl"))
+    assert os.path.exists(os.path.join(out_dir, "latest.pt"))
+    with open(os.path.join(out_dir, "summary.json")) as f:
+        s = json.load(f)
+    assert s["env"] == "CartPole-v1"

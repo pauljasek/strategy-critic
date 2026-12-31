@@ -1,0 +1,80 @@
+"""Concise status & per-profile attribution summary script for Phase 1 runs.
+
+Usage:
+    .venv/bin/python scripts/status_phase1.py checkpoints/phase1_*
+"""
+
+from __future__ import annotations
+
+import glob
+import json
+import os
+import sys
+
+
+def summarize_run(run_dir: str) -> None:
+    metrics_path = os.path.join(run_dir, "metrics.jsonl")
+    if not os.path.exists(metrics_path):
+        print(f"{run_dir}: no metrics.jsonl yet")
+        return
+
+    rows = []
+    with open(metrics_path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                rows.append(json.loads(line))
+    if not rows:
+        print(f"{run_dir}: empty metrics.jsonl")
+        return
+
+    last = rows[-1]
+    evals = [r["eval"] for r in rows if r.get("eval")]
+    last_eval = evals[-1] if evals else {}
+    best_eval = last.get("best_eval_return", float("nan"))
+    sec_med = sorted(r.get("cycle_sec", 0.0) for r in rows)[len(rows) // 2]
+
+    print(
+        f"=== {run_dir} | c={last['cycle']} S{last['stage']} steps={last['total_env_steps']} "
+        f"med={sec_med:.1f}s/c | bestEval={best_eval:.1f} "
+        f"lastEval={last_eval.get('eval_mean', float('nan')):.1f} "
+        f"iqm={last_eval.get('eval_iqm', float('nan')):.1f} "
+        f"elite={last.get('best_elite_ret', float('nan')):.1f} ==="
+    )
+    print(
+        f"  skill_loss={last.get('skill', {}).get('skill_loss', float('nan')):.3f} "
+        f"lift_mean={last.get('lift', {}).get('lift_mean', float('nan')):+.3f} "
+        f"lift_p90={last.get('lift', {}).get('lift_p90', float('nan')):+.3f} "
+        f"arr_true={last.get('feas', {}).get('feas_true_mean', float('nan')):.3f} "
+        f"feas_mae={last.get('feas', {}).get('feas_mae', float('nan')):.3f} "
+        f"q_td={last.get('critic', {}).get('q_td_mae', float('nan')):.2f} "
+        f"arch_J={last.get('architect', {}).get('arch_J', float('nan')):.2f}"
+    )
+
+    profs = last.get("profiles", {})
+    if profs:
+        print(
+            "  profile           |   n |  ret_mu |  ret_p90 |  bt_rate | cal_gap | behav_d | arr_err | fr_mu_dp | fr_sig_dp"
+        )
+        for name in sorted(profs.keys()):
+            m = profs[name]
+            print(
+                f"  {name:17s} | {int(m['n']):3d} | {m['return_mean']:7.1f} | {m['return_p90']:8.1f} | "
+                f"{m['elite_breakthrough_rate']:8.3f} | {m['critic_cal_gap']:+7.1f} | "
+                f"{m['archive_behav_dist']:7.3f} | {m['arrival_err_mean']:7.3f} | "
+                f"{m['skill_frontier_mu_drop']:+8.4f} | {m['skill_frontier_sigma_drop']:+9.4f}"
+            )
+
+
+def main(argv: list[str]) -> None:
+    targets = argv if argv else sorted(glob.glob("checkpoints/phase1_*"))
+    if not targets:
+        print("No Phase 1 run directories found.")
+        return
+    for t in targets:
+        if os.path.isdir(t):
+            summarize_run(t)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

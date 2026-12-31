@@ -1,0 +1,1386 @@
+"""Phase 1 Training Loop: MoP-JEPA + Skill Layer + Plain GT Strategy Critic + Strategy Architect.
+
+Implements the complete Phase 1 Architecture Plan (`docs/PHASE1_ARCHITECTURE_PLAN.md`):
+- Staged Warmup:
+    Stage 0 (Seed & Motor Warmup): Random bounded MLP strategies train MoP-JEPA, Skill Layer
+      (pi_theta, f_psi, f_0), and Feasibility Ensemble (d_hat_e). Optionally freezes MoP-JEPA
+      after Stage 0 for pass-1 latent coordinate isolation.
+    Stage 1 (Critic Warmup): Unfreezes raw-weight Graph Transformer Strategy Critic (Q) TD
+      updates while keeping Architect (A_phi) frozen.
+    Stage 2 (Full Loop): Unfreezes Strategy Architect (A_phi) on the fixed 5-profile rollout
+      split (exploit, safe-feasible, strategy-explore, skill-frontier, novel-basin).
+- Per-Cycle Update Cadence & Replay Windows:
+    Skill Layer (pi_theta, f_psi, f_0): 2x-4x N_Q on full long replay buffer.
+    Feasibility Ensemble (d_hat_e) & Strategy Critic (Q): N_Q on shorter recency window.
+    Strategy Architect (A_phi): 1-5 steps per Critic refresh (<< N_Q).
+- Per-Profile Attribution Telemetry (4 Phase 1 metrics):
+    1. Elite Breakthrough Rate (+ 90th-percentile return)
+    2. Skill Frontier Yield (post-update drop in mu_skill & sigma_skill on visited pairs)
+    3. Critic Calibration Gap (predicted Q vs realized discounted return + TD MAE)
+    4. Archive Behavioral Distance (mean Delta z(z) L2 divergence from current elites)
+- Atomic Full-State Checkpointing & Exact Resume:
+    Persists all models, optimizers, hyperparameters, replay buffer, elite archive,
+    telemetry buffers, training counters, and all RNG states (PyTorch, NumPy, Python, Env).
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import deque
+from dataclasses import asdict, dataclass
+import json
+import os
+import random
+import time
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn as nn
+
+from mop_jepa import (
+    CommandedAttempt,
+    EpisodeTrajectory,
+    MacroTransition,
+    MoPJEPAWorldModel,
+    Phase1ReplayBuffer,
+    action_to_vec,
+    compute_mop_jepa_loss,
+    inspect_env_spec,
+    make_phase1_env,
+    scale_action_to_env,
+)
+from phase1_strategy import (
+    DIAL_NAME_TO_PROFILE,
+    DIAL_PROFILES,
+    Phase1StrategyCriticEnsemble,
+    StrategyArchitect,
+    batched_strategy_dist,
+    build_strategy_spec,
+    compute_architect_loss,
+    sample_random_strategy_params,
+    sample_strategy_displacement,
+)
+from skill_layer import (
+    ContrastiveActionLift,
+    FeasibilityEnsemble,
+    SkillController,
+    compute_skill_wgcsl_loss,
+    sample_hindsight_batch,
+)
+
+
+# ---------------------------------------------------------------------------
+# Elite Archive & Per-Profile Telemetry
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class EliteEntry:
+    strategy_id: int
+    flat_params: np.ndarray
+    empirical_return: float
+    dial_profile: str
+    cycle: int
+
+
+class EliteArchive:
+    """Top-K empirical elite archive for breakthrough attribution, behavioral repulsion, & eval."""
+
+    def __init__(self, max_size: int = 16):
+        self.max_size = max(1, int(max_size))
+        self.entries: list[EliteEntry] = []
+
+    def try_insert(
+        self,
+        strategy_id: int,
+        flat_params: np.ndarray,
+        empirical_return: float,
+        dial_profile: str,
+        cycle: int,
+    ) -> bool:
+        """Insert strategy if it beats the current worst elite (or archive is not full). Returns True on breakthrough."""
+        ret = float(empirical_return)
+        if len(self.entries) < self.max_size:
+            self.entries.append(
+                EliteEntry(
+                    strategy_id=int(strategy_id),
+                    flat_params=np.asarray(flat_params, dtype=np.float32).copy(),
+                    empirical_return=ret,
+                    dial_profile=str(dial_profile),
+                    cycle=int(cycle),
+                )
+            )
+            self.entries.sort(key=lambda e: e.empirical_return, reverse=True)
+            return True
+        if ret > self.entries[-1].empirical_return:
+            self.entries[-1] = EliteEntry(
+                strategy_id=int(strategy_id),
+                flat_params=np.asarray(flat_params, dtype=np.float32).copy(),
+                empirical_return=ret,
+                dial_profile=str(dial_profile),
+                cycle=int(cycle),
+            )
+            self.entries.sort(key=lambda e: e.empirical_return, reverse=True)
+            return True
+        return False
+
+    def params_tensor(self, device: torch.device | str = "cpu") -> torch.Tensor | None:
+        if not self.entries:
+            return None
+        arr = np.stack([e.flat_params for e in self.entries], axis=0)
+        return torch.from_numpy(arr).to(torch.device(device))
+
+    @property
+    def best(self) -> EliteEntry | None:
+        return self.entries[0] if self.entries else None
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "max_size": self.max_size,
+            "entries": [asdict(e) for e in self.entries],
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        self.max_size = int(state["max_size"])
+        self.entries = [EliteEntry(**d) for d in state["entries"]]
+
+
+class ProfileTelemetryTracker:
+    """Rolling per-profile attribution tracker for all 4 Phase 1 telemetry metrics."""
+
+    def __init__(self, window: int = 50):
+        self.window = max(5, int(window))
+        self.records: dict[str, deque[dict[str, float]]] = {}
+
+    def _bucket(self, profile: str) -> deque[dict[str, float]]:
+        if profile not in self.records:
+            self.records[profile] = deque(maxlen=self.window)
+        return self.records[profile]
+
+    def log_rollout(
+        self,
+        profile: str,
+        *,
+        ep_return: float,
+        disc_return: float,
+        breakthrough: bool,
+        pred_q0: float,
+        behavioral_dist: float,
+        arrival_err: float,
+        frontier_mu_drop: float = 0.0,
+        frontier_sigma_drop: float = 0.0,
+    ) -> None:
+        self._bucket(profile).append(
+            {
+                "ep_return": float(ep_return),
+                "disc_return": float(disc_return),
+                "breakthrough": 1.0 if breakthrough else 0.0,
+                "pred_q0": float(pred_q0),
+                "cal_gap": float(pred_q0 - disc_return),
+                "behavioral_dist": float(behavioral_dist),
+                "arrival_err": float(arrival_err),
+                "frontier_mu_drop": float(frontier_mu_drop),
+                "frontier_sigma_drop": float(frontier_sigma_drop),
+            }
+        )
+
+    def summarize(self) -> dict[str, dict[str, float]]:
+        out: dict[str, dict[str, float]] = {}
+        for prof, dq in self.records.items():
+            if not dq:
+                continue
+            rets = np.array([r["ep_return"] for r in dq], dtype=np.float64)
+            bt = np.array([r["breakthrough"] for r in dq], dtype=np.float64)
+            gap = np.array([r["cal_gap"] for r in dq], dtype=np.float64)
+            bdist = np.array([r["behavioral_dist"] for r in dq], dtype=np.float64)
+            aerr = np.array([r["arrival_err"] for r in dq], dtype=np.float64)
+            f_mu = np.array([r["frontier_mu_drop"] for r in dq], dtype=np.float64)
+            f_sig = np.array([r["frontier_sigma_drop"] for r in dq], dtype=np.float64)
+            out[prof] = {
+                "n": float(len(dq)),
+                "return_mean": float(rets.mean()),
+                "return_p90": float(np.percentile(rets, 90)),
+                "elite_breakthrough_rate": float(bt.mean()),
+                "critic_cal_gap": float(gap.mean()),
+                "critic_cal_abs_gap": float(np.abs(gap).mean()),
+                "archive_behav_dist": float(bdist.mean()),
+                "arrival_err_mean": float(aerr.mean()),
+                "skill_frontier_mu_drop": float(f_mu.mean()),
+                "skill_frontier_sigma_drop": float(f_sig.mean()),
+            }
+        return out
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "window": self.window,
+            "records": {k: list(v) for k, v in self.records.items()},
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        self.window = int(state["window"])
+        self.records = {
+            k: deque(v, maxlen=self.window) for k, v in state.get("records", {}).items()
+        }
+
+
+# ---------------------------------------------------------------------------
+# Seed-Free Env RNG Helpers (Preserved Across Checkpoints)
+# ---------------------------------------------------------------------------
+
+
+def seed_env_rng_once(env, seed: int) -> None:
+    """Seed env RNG once at initialization so training calls plain `env.reset()` without seeds."""
+    env.unwrapped._np_random = np.random.default_rng(int(seed))
+    if hasattr(env, "_rng") and isinstance(env._rng, np.random.Generator):
+        env._rng = np.random.default_rng(int(seed) + 100003)
+
+
+def get_env_rng_state(env) -> dict[str, Any]:
+    st: dict[str, Any] = {"np_random_bg": env.unwrapped.np_random.bit_generator.state}
+    if hasattr(env, "_rng") and isinstance(env._rng, np.random.Generator):
+        st["wrapper_rng_bg"] = env._rng.bit_generator.state
+    return st
+
+
+def set_env_rng_state(env, state: dict[str, Any]) -> None:
+    if "np_random_bg" in state:
+        env.unwrapped.np_random.bit_generator.state = state["np_random_bg"]
+    if "wrapper_rng_bg" in state and hasattr(env, "_rng") and isinstance(env._rng, np.random.Generator):
+        env._rng.bit_generator.state = state["wrapper_rng_bg"]
+
+
+# ---------------------------------------------------------------------------
+# Hierarchical Rollout Execution (Strategy S replans every k steps -> Skill pi_theta)
+# ---------------------------------------------------------------------------
+
+
+@torch.no_grad()
+def rollout_strategy_episode(
+    env,
+    env_spec: dict[str, Any],
+    wm: MoPJEPAWorldModel,
+    skill: SkillController,
+    strategy_params: torch.Tensor,
+    strategy_spec,
+    strategy_id: int,
+    *,
+    macro_k: int = 8,
+    r_k: float = 2.0,
+    gamma: float = 0.99,
+    dial_profile: str = "random",
+    deterministic: bool = False,
+    eval_seed: int | None = None,
+    use_random_actions: bool = False,
+    rng: np.random.Generator | None = None,
+) -> EpisodeTrajectory:
+    """Execute one episode with Strategy S replanning every `macro_k` env steps and Skill pi_theta executing.
+
+    During training (`eval_seed is None`), calls plain `env.reset()` with ZERO seed argument.
+    Records:
+    - Raw trajectory (obs, act_vec, act_raw, rew, done, anchored z)
+    - Real commanded skill attempts (z_t, z'_cmd, ||z_{t+k} - z'_cmd||_2) for Feasibility Ensemble
+    - k-step macro-transitions (z_tau, dz_tau, r_k, z_next, done, steps_taken, strategy_id) for Q Critic
+    """
+    device = next(wm.parameters()).device
+    action_type = env_spec["action_type"]
+    action_dim = env_spec["action_dim"]
+    act_low = env_spec["act_low"]
+    act_high = env_spec["act_high"]
+
+    if eval_seed is not None:
+        obs, _ = env.reset(seed=int(eval_seed))
+    else:
+        obs, _ = env.reset()
+    obs = np.asarray(obs, dtype=np.float32).reshape(-1)
+
+    h_prev = wm.init_hidden(batch_size=1, device=device)
+    a_prev_vec = torch.zeros(1, action_dim, device=device, dtype=torch.float32)
+    z_t, h_t, _ = wm.step_belief(
+        torch.from_numpy(obs).unsqueeze(0).to(device),
+        a_prev_vec,
+        h_prev,
+        is_first=True,
+        use_ema=True,
+    )
+    z_cur = z_t[0]
+
+    obs_list = [obs.copy()]
+    z_list = [z_cur.cpu().numpy().astype(np.float32)]
+    act_vec_list: list[np.ndarray] = []
+    act_raw_list: list[np.ndarray] = []
+    rew_list: list[float] = []
+    done_list: list[float] = []
+    attempts: list[CommandedAttempt] = []
+    macro_transitions: list[MacroTransition] = []
+
+    strat_fp = strategy_params.to(device)
+    total_return = 0.0
+    terminated = False
+    truncated = False
+
+    while not (terminated or truncated):
+        # Macro step start: Strategy S emits bounded displacement Delta z_tau -> z'_cmd = z_tau + Delta z_tau
+        z_tau = z_cur.clone()
+        dz_tau = sample_strategy_displacement(
+            strat_fp,
+            strategy_spec,
+            z_tau,
+            r_k=r_k,
+            deterministic=deterministic,
+        )
+        z_cmd = z_tau + dz_tau
+
+        r_k_acc = 0.0
+        gamma_pow = 1.0
+        steps_taken = 0
+
+        for _ in range(int(macro_k)):
+            if use_random_actions:
+                if action_type == "continuous":
+                    if rng is not None:
+                        a_norm = rng.uniform(-1.0, 1.0, size=(action_dim,)).astype(np.float32)
+                    else:
+                        a_norm = np.random.uniform(-1.0, 1.0, size=(action_dim,)).astype(np.float32)
+                    env_act = scale_action_to_env(a_norm, act_low, act_high)
+                    a_vec = a_norm
+                    a_raw = a_norm
+                else:
+                    a_int = int(rng.integers(0, action_dim)) if rng is not None else int(np.random.randint(0, action_dim))
+                    env_act = a_int
+                    a_vec = action_to_vec(a_int, "discrete", action_dim)
+                    a_raw = np.int64(a_int)
+            else:
+                a_out = skill.act(
+                    z_cur.unsqueeze(0),
+                    z_cmd.unsqueeze(0),
+                    deterministic=deterministic,
+                )[0]
+                if action_type == "continuous":
+                    a_norm = a_out.cpu().numpy().astype(np.float32)
+                    env_act = scale_action_to_env(a_norm, act_low, act_high)
+                    a_vec = a_norm
+                    a_raw = a_norm
+                else:
+                    a_int = int(a_out.item())
+                    env_act = a_int
+                    a_vec = action_to_vec(a_int, "discrete", action_dim)
+                    a_raw = np.int64(a_int)
+
+            next_obs, rew, terminated, truncated, _ = env.step(env_act)
+            next_obs = np.asarray(next_obs, dtype=np.float32).reshape(-1)
+            rew_f = float(rew)
+            total_return += rew_f
+            r_k_acc += gamma_pow * rew_f
+            gamma_pow *= float(gamma)
+            steps_taken += 1
+
+            a_vec_t = torch.from_numpy(a_vec).unsqueeze(0).to(device)
+            z_next_t, h_t, _ = wm.step_belief(
+                torch.from_numpy(next_obs).unsqueeze(0).to(device),
+                a_vec_t,
+                h_t,
+                is_first=False,
+                use_ema=True,
+            )
+            z_cur = z_next_t[0]
+
+            obs_list.append(next_obs.copy())
+            z_list.append(z_cur.cpu().numpy().astype(np.float32))
+            act_vec_list.append(a_vec.astype(np.float32))
+            act_raw_list.append(a_raw)
+            rew_list.append(rew_f)
+            done_list.append(1.0 if terminated else 0.0)
+
+            if terminated or truncated:
+                break
+
+        # Record real commanded attempt (ONLY when executing Skill Layer, never random warmup actions)
+        if not use_random_actions:
+            arr_dist = float(torch.linalg.vector_norm(z_cur - z_cmd, ord=2).item())
+            attempts.append(
+                CommandedAttempt(
+                    z_start=z_tau.cpu().numpy().astype(np.float32),
+                    z_cmd=z_cmd.cpu().numpy().astype(np.float32),
+                    arrival_dist=arr_dist,
+                    dial_profile=dial_profile,
+                )
+            )
+        # Record k-step macro-transition for Strategy Critic Q
+        if strategy_id >= 0:
+            macro_transitions.append(
+                MacroTransition(
+                    z_tau=z_tau.cpu().numpy().astype(np.float32),
+                    dz_tau=dz_tau.cpu().numpy().astype(np.float32),
+                    r_k=float(r_k_acc),
+                    z_next=z_cur.cpu().numpy().astype(np.float32),
+                    done=1.0 if terminated else 0.0,
+                    steps_taken=int(steps_taken),
+                    strategy_id=int(strategy_id),
+                    dial_profile=dial_profile,
+                )
+            )
+
+    return EpisodeTrajectory(
+        episode_id=-1,
+        obs=np.stack(obs_list, axis=0).astype(np.float32),
+        act_vec=np.stack(act_vec_list, axis=0).astype(np.float32),
+        act_raw=np.stack(act_raw_list, axis=0),
+        rew=np.asarray(rew_list, dtype=np.float32),
+        done=np.asarray(done_list, dtype=np.float32),
+        z=np.stack(z_list, axis=0).astype(np.float32),
+        total_return=float(total_return),
+        dial_profile=dial_profile,
+        strategy_id=int(strategy_id),
+        attempts=attempts,
+        macro_transitions=macro_transitions,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Atomic Full-State Checkpoint Save & Exact Resume
+# ---------------------------------------------------------------------------
+
+
+def save_checkpoint_atomic(path: str, payload: dict[str, Any]) -> None:
+    """Atomically save a full training checkpoint so crashes never leave corrupt files."""
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp_path = f"{path}.tmp.{os.getpid()}"
+    torch.save(payload, tmp_path)
+    os.replace(tmp_path, path)
+
+
+def build_checkpoint_payload(
+    *,
+    config: dict[str, Any],
+    cycle: int,
+    total_env_steps: int,
+    stage: int,
+    wm_frozen: bool,
+    best_eval_return: float,
+    wm: MoPJEPAWorldModel,
+    skill: SkillController,
+    lift: ContrastiveActionLift,
+    feas: FeasibilityEnsemble,
+    critic: Phase1StrategyCriticEnsemble,
+    architect: StrategyArchitect,
+    optimizers: dict[str, torch.optim.Optimizer],
+    buffer: Phase1ReplayBuffer,
+    elites: EliteArchive,
+    telemetry: ProfileTelemetryTracker,
+    np_rng: np.random.Generator,
+    train_env,
+) -> dict[str, Any]:
+    return {
+        "format_version": 1,
+        "config": dict(config),
+        "cycle": int(cycle),
+        "total_env_steps": int(total_env_steps),
+        "stage": int(stage),
+        "wm_frozen": bool(wm_frozen),
+        "best_eval_return": float(best_eval_return),
+        "models": {
+            "wm": wm.state_dict(),
+            "skill": skill.state_dict(),
+            "lift": lift.state_dict(),
+            "feas": feas.state_dict(),
+            "critic": critic.state_dict(),
+            "architect": architect.state_dict(),
+        },
+        "optimizers": {k: opt.state_dict() for k, opt in optimizers.items()},
+        "buffer": {
+            "max_episodes": buffer.max_episodes,
+            "critic_recency_episodes": buffer.critic_recency_episodes,
+            "feas_recency_episodes": buffer.feas_recency_episodes,
+            "episodes": buffer.episodes,
+            "strategy_params": buffer.strategy_params,
+            "_next_ep_id": buffer._next_ep_id,
+            "_next_strat_id": buffer._next_strat_id,
+        },
+        "elites": elites.state_dict(),
+        "telemetry": telemetry.state_dict(),
+        "rng": {
+            "torch_cpu": torch.get_rng_state(),
+            "numpy_bg": np_rng.bit_generator.state,
+            "python_random": random.getstate(),
+            "env_rng": get_env_rng_state(train_env),
+        },
+    }
+
+
+def restore_checkpoint_payload(
+    ckpt: dict[str, Any],
+    *,
+    wm: MoPJEPAWorldModel,
+    skill: SkillController,
+    lift: ContrastiveActionLift,
+    feas: FeasibilityEnsemble,
+    critic: Phase1StrategyCriticEnsemble,
+    architect: StrategyArchitect,
+    optimizers: dict[str, torch.optim.Optimizer],
+    buffer: Phase1ReplayBuffer,
+    elites: EliteArchive,
+    telemetry: ProfileTelemetryTracker,
+    np_rng: np.random.Generator,
+    train_env,
+) -> dict[str, Any]:
+    wm.load_state_dict(ckpt["models"]["wm"])
+    if ckpt.get("wm_frozen", False):
+        wm.freeze()
+    skill.load_state_dict(ckpt["models"]["skill"])
+    lift.load_state_dict(ckpt["models"]["lift"])
+    feas.load_state_dict(ckpt["models"]["feas"])
+    critic.load_state_dict(ckpt["models"]["critic"])
+    architect.load_state_dict(ckpt["models"]["architect"])
+
+    for k, opt in optimizers.items():
+        if k in ckpt["optimizers"]:
+            opt.load_state_dict(ckpt["optimizers"][k])
+
+    buf_st = ckpt["buffer"]
+    buffer.max_episodes = int(buf_st["max_episodes"])
+    buffer.critic_recency_episodes = int(buf_st["critic_recency_episodes"])
+    buffer.feas_recency_episodes = int(buf_st["feas_recency_episodes"])
+    buffer.episodes = buf_st["episodes"]
+    buffer.strategy_params = buf_st["strategy_params"]
+    buffer._next_ep_id = int(buf_st["_next_ep_id"])
+    buffer._next_strat_id = int(buf_st["_next_strat_id"])
+
+    elites.load_state_dict(ckpt["elites"])
+    telemetry.load_state_dict(ckpt["telemetry"])
+
+    rng_st = ckpt["rng"]
+    torch.set_rng_state(rng_st["torch_cpu"])
+    np_rng.bit_generator.state = rng_st["numpy_bg"]
+    random.setstate(rng_st["python_random"])
+    set_env_rng_state(train_env, rng_st["env_rng"])
+
+    return {
+        "cycle": int(ckpt["cycle"]),
+        "total_env_steps": int(ckpt["total_env_steps"]),
+        "stage": int(ckpt["stage"]),
+        "wm_frozen": bool(ckpt.get("wm_frozen", False)),
+        "best_eval_return": float(ckpt["best_eval_return"]),
+    }
+
+
+# ---------------------------------------------------------------------------
+# External Deterministic Evaluation (Fixed Seeds Strictly Outside Training)
+# ---------------------------------------------------------------------------
+
+
+@torch.no_grad()
+def evaluate_phase1(
+    eval_env,
+    env_spec: dict[str, Any],
+    wm: MoPJEPAWorldModel,
+    skill: SkillController,
+    strategy_params: torch.Tensor,
+    strategy_spec,
+    *,
+    num_episodes: int = 16,
+    base_seed: int = 10000,
+    macro_k: int = 8,
+    r_k: float = 2.0,
+    gamma: float = 0.99,
+) -> dict[str, float]:
+    returns = []
+    arr_errs = []
+    for i in range(int(num_episodes)):
+        ep = rollout_strategy_episode(
+            eval_env,
+            env_spec,
+            wm,
+            skill,
+            strategy_params,
+            strategy_spec,
+            strategy_id=-1,
+            macro_k=macro_k,
+            r_k=r_k,
+            gamma=gamma,
+            dial_profile="eval",
+            deterministic=True,
+            eval_seed=int(base_seed + i),
+        )
+        returns.append(ep.total_return)
+        if ep.attempts:
+            arr_errs.extend([a.arrival_dist for a in ep.attempts])
+    rets = np.asarray(returns, dtype=np.float64)
+    # Interquartile mean (IQM) for robust reporting
+    s = np.sort(rets)
+    q1 = len(s) // 4
+    q3 = max(q1 + 1, len(s) - q1)
+    iqm = float(s[q1:q3].mean())
+    return {
+        "eval_mean": float(rets.mean()),
+        "eval_std": float(rets.std(ddof=0)),
+        "eval_iqm": iqm,
+        "eval_p10": float(np.percentile(rets, 10)),
+        "eval_p90": float(np.percentile(rets, 90)),
+        "eval_arrival_err": float(np.mean(arr_errs)) if arr_errs else float("nan"),
+    }
+
+
+# ---------------------------------------------------------------------------
+# CLI & Main Staged Training Loop
+# ---------------------------------------------------------------------------
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Strategy-Critic Phase 1: MoP-JEPA + Skill Layer + GT Critic + Architect")
+    # Environment
+    p.add_argument("--env", type=str, default="LunarLanderContinuous-v3")
+    p.add_argument("--enable-wind", action="store_true", default=True)
+    p.add_argument("--no-wind", action="store_false", dest="enable_wind")
+    p.add_argument("--wind-power", type=float, default=15.0)
+    p.add_argument("--turbulence-power", type=float, default=1.5)
+    p.add_argument("--enable-gust", action="store_true", default=False)
+    p.add_argument("--max-episode-steps", type=int, default=None)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--device", type=str, default="cpu")
+    p.add_argument("--threads", type=int, default=1)
+    p.add_argument("--out-dir", type=str, default="checkpoints/phase1_run")
+
+    # Latent World Model (MoP-JEPA)
+    p.add_argument("--d-e", type=int, default=32)
+    p.add_argument("--d-m", type=int, default=16)
+    p.add_argument("--d-h", type=int, default=128)
+    p.add_argument("--n-modes", type=int, default=4)
+    p.add_argument("--wm-seq-len", type=int, default=24)
+    p.add_argument("--wm-batch-size", type=int, default=32)
+    p.add_argument("--wm-lr", type=float, default=3e-4)
+    p.add_argument("--wm-ema-tau", type=float, default=0.995)
+    p.add_argument("--freeze-jepa-after-stage0", action="store_true", default=True)
+    p.add_argument("--no-freeze-jepa-after-stage0", action="store_false", dest="freeze_jepa_after_stage0")
+    p.add_argument("--jepa-slow-steps", type=int, default=2, help="Slow MoP-JEPA steps per cycle if not frozen")
+
+    # Node 1: Skill Layer & Feasibility Ensemble
+    p.add_argument("--macro-k", type=int, default=8, help="Macro planning horizon k")
+    p.add_argument("--k-max", type=int, default=14, help="Hindsight cap k_max (~1.5k-2k)")
+    p.add_argument("--r-k", type=float, default=2.0, help="Strategy max local displacement radius r_k")
+    p.add_argument("--r-max", type=float, default=4.0, help="Skill Layer clamped radius r_max")
+    p.add_argument("--skill-hidden", type=int, default=128)
+    p.add_argument("--skill-batch-size", type=int, default=128)
+    p.add_argument("--skill-negatives", type=int, default=16)
+    p.add_argument("--skill-jitter", type=float, default=0.05)
+    p.add_argument("--lift-tau", type=float, default=1.0, help="Action Lift temperature tau")
+    p.add_argument("--lift-w-max", type=float, default=10.0, help="Action Lift weight clip w_max")
+    p.add_argument("--no-action-lift", action="store_true", default=False, help="Ablation: disable BCE Action Lift")
+    p.add_argument("--skill-lr", type=float, default=3e-4)
+    p.add_argument("--lift-lr", type=float, default=3e-4)
+    p.add_argument("--feas-members", type=int, default=5)
+    p.add_argument("--feas-batch-size", type=int, default=128)
+    p.add_argument("--feas-lr", type=float, default=3e-4)
+
+    # Node 2: Strategy S & Node 3: Plain GT Strategy Critic Q
+    p.add_argument("--strategy-hidden", type=int, default=32)
+    p.add_argument("--strategy-max-row-norm", type=float, default=2.0)
+    p.add_argument("--strategy-max-bias", type=float, default=1.0)
+    p.add_argument("--critic-members", type=int, default=5)
+    p.add_argument("--critic-d-model", type=int, default=32)
+    p.add_argument("--critic-layers", type=int, default=2)
+    p.add_argument("--critic-heads", type=int, default=4)
+    p.add_argument("--critic-q-hidden", type=int, default=128)
+    p.add_argument("--critic-strategies-per-batch", type=int, default=8)
+    p.add_argument("--critic-trans-per-strategy", type=int, default=16)
+    p.add_argument("--critic-lr", type=float, default=3e-4)
+    p.add_argument("--critic-target-tau", type=float, default=0.01)
+    p.add_argument("--gamma", type=float, default=0.99)
+
+    # Node 4: Strategy Architect A_phi
+    p.add_argument("--arch-seed-dim", type=int, default=32)
+    p.add_argument("--arch-hidden", type=int, default=256)
+    p.add_argument("--arch-lr", type=float, default=1e-4)
+    p.add_argument("--arch-states", type=int, default=32)
+    p.add_argument("--arch-batch-per-profile", type=int, default=2)
+    p.add_argument("--arch-sigma-q-clip", type=float, default=50.0)
+    p.add_argument("--arch-skill-scale", type=float, default=10.0)
+    p.add_argument("--arch-div-scale", type=float, default=10.0)
+
+    # Staged Warmup & Cadence Ratios
+    p.add_argument("--total-cycles", type=int, default=100)
+    p.add_argument("--stage0-cycles", type=int, default=10, help="Seed & motor warmup cycles")
+    p.add_argument("--stage1-cycles", type=int, default=10, help="Critic warmup cycles (A_phi frozen)")
+    p.add_argument("--seed-random-episodes", type=int, default=12, help="Initial random-action seed episodes before Stage 0")
+    p.add_argument("--rollouts-per-profile", type=int, default=1, help="Rollouts per dial profile in Stage 2 (5 profiles)")
+    p.add_argument("--n-q", type=int, default=16, help="Baseline Critic & Feasibility gradient steps per cycle (N_Q)")
+    p.add_argument("--skill-ratio", type=float, default=3.0, help="Skill Layer steps = int(skill_ratio * N_Q) (2x-4x)")
+    p.add_argument("--wm-stage0-steps", type=int, default=32, help="MoP-JEPA steps per Stage 0 cycle")
+    p.add_argument("--arch-steps", type=int, default=2, help="Architect steps per Critic refresh (1-5, << N_Q)")
+
+    # Replay Windows, Archive, Eval & Checkpointing
+    p.add_argument("--max-episodes", type=int, default=2000)
+    p.add_argument("--critic-recency-episodes", type=int, default=300)
+    p.add_argument("--feas-recency-episodes", type=int, default=300)
+    p.add_argument("--elite-archive-size", type=int, default=16)
+    p.add_argument("--telemetry-window", type=int, default=50)
+    p.add_argument("--eval-every", type=int, default=10)
+    p.add_argument("--eval-episodes", type=int, default=16)
+    p.add_argument("--ckpt-every", type=int, default=5)
+    p.add_argument("--resume-ckpt", type=str, default=None, help="Path to full-state checkpoint to resume exactly")
+    return p
+
+
+def _discounted_return(rew: np.ndarray, gamma: float) -> float:
+    acc = 0.0
+    g = 1.0
+    for r in rew:
+        acc += g * float(r)
+        g *= float(gamma)
+    return float(acc)
+
+
+def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    # If resuming, restore saved hyperparameters first so resume matches training configuration exactly
+    loaded_ckpt: dict[str, Any] | None = None
+    if args.resume_ckpt is not None:
+        loaded_ckpt = torch.load(args.resume_ckpt, map_location=args.device, weights_only=False)
+        saved_cfg = dict(loaded_ckpt["config"])
+        # Allow extending total_cycles, out_dir, ckpt_every, eval_every, device, threads on resume
+        keep_overrides = {
+            "total_cycles": args.total_cycles,
+            "out_dir": args.out_dir,
+            "ckpt_every": args.ckpt_every,
+            "eval_every": args.eval_every,
+            "device": args.device,
+            "threads": args.threads,
+            "resume_ckpt": args.resume_ckpt,
+        }
+        saved_cfg.update(keep_overrides)
+        args = argparse.Namespace(**saved_cfg)
+
+    torch.set_num_threads(max(1, int(args.threads)))
+    os.makedirs(args.out_dir, exist_ok=True)
+    device = torch.device(args.device)
+
+    # Seed everything cleanly once at startup (restored identically if resuming)
+    random.seed(args.seed)
+    np_rng = np.random.default_rng(args.seed)
+    torch.manual_seed(args.seed)
+
+    train_env = make_phase1_env(
+        args.env,
+        enable_wind=args.enable_wind,
+        wind_power=args.wind_power,
+        turbulence_power=args.turbulence_power,
+        enable_gust=args.enable_gust,
+        max_episode_steps=args.max_episode_steps,
+    )
+    seed_env_rng_once(train_env, args.seed + 7919)
+
+    eval_env = make_phase1_env(
+        args.env,
+        enable_wind=args.enable_wind,
+        wind_power=args.wind_power,
+        turbulence_power=args.turbulence_power,
+        enable_gust=args.enable_gust,
+        max_episode_steps=args.max_episode_steps,
+    )
+    env_spec = inspect_env_spec(train_env)
+
+    # Instantiate Base + Nodes 1-4
+    wm = MoPJEPAWorldModel(
+        d_obs=env_spec["obs_dim"],
+        d_act=env_spec["action_dim"],
+        d_e=args.d_e,
+        d_m=args.d_m,
+        d_h=args.d_h,
+        n_modes=args.n_modes,
+        action_type=env_spec["action_type"],
+    ).to(device)
+
+    d_z = wm.d_z
+    skill = SkillController(
+        d_z=d_z,
+        action_dim=env_spec["action_dim"],
+        action_type=env_spec["action_type"],
+        hidden_dim=args.skill_hidden,
+        r_max=args.r_max,
+    ).to(device)
+
+    lift = ContrastiveActionLift(
+        d_z=d_z,
+        action_dim=env_spec["action_dim"],
+        embed_dim=64,
+        hidden_dim=args.skill_hidden,
+    ).to(device)
+
+    feas = FeasibilityEnsemble(
+        d_z=d_z,
+        num_members=args.feas_members,
+        hidden_dim=args.skill_hidden,
+        r_max=args.r_max,
+    ).to(device)
+
+    strategy_spec = build_strategy_spec(d_z=d_z, hidden_dim=args.strategy_hidden, activation="tanh")
+
+    critic = Phase1StrategyCriticEnsemble(
+        graph_spec=strategy_spec,
+        d_z=d_z,
+        num_members=args.critic_members,
+        d_model=args.critic_d_model,
+        num_layers=args.critic_layers,
+        num_heads=args.critic_heads,
+        q_hidden_dim=args.critic_q_hidden,
+        critic_arch="hier_gt",
+        r_k=args.r_k,
+    ).to(device)
+
+    architect = StrategyArchitect(
+        graph_spec=strategy_spec,
+        seed_dim=args.arch_seed_dim,
+        hidden_dim=args.arch_hidden,
+        max_row_norm=args.strategy_max_row_norm,
+        max_bias=args.strategy_max_bias,
+    ).to(device)
+
+    optimizers: dict[str, torch.optim.Optimizer] = {
+        "wm": torch.optim.Adam(wm.trainable_parameters(), lr=args.wm_lr),
+        "skill": torch.optim.Adam(skill.parameters(), lr=args.skill_lr),
+        "lift": torch.optim.Adam(lift.parameters(), lr=args.lift_lr),
+        "feas": torch.optim.Adam(feas.parameters(), lr=args.feas_lr),
+        "critic": torch.optim.Adam(critic.members.parameters(), lr=args.critic_lr),
+        "architect": torch.optim.Adam(architect.parameters(), lr=args.arch_lr),
+    }
+
+    buffer = Phase1ReplayBuffer(
+        max_episodes=args.max_episodes,
+        critic_recency_episodes=args.critic_recency_episodes,
+        feas_recency_episodes=args.feas_recency_episodes,
+    )
+    elites = EliteArchive(max_size=args.elite_archive_size)
+    telemetry = ProfileTelemetryTracker(window=args.telemetry_window)
+
+    start_cycle = 0
+    total_env_steps = 0
+    wm_frozen = False
+    best_eval_return = -float("inf")
+
+    if loaded_ckpt is not None:
+        restored = restore_checkpoint_payload(
+            loaded_ckpt,
+            wm=wm,
+            skill=skill,
+            lift=lift,
+            feas=feas,
+            critic=critic,
+            architect=architect,
+            optimizers=optimizers,
+            buffer=buffer,
+            elites=elites,
+            telemetry=telemetry,
+            np_rng=np_rng,
+            train_env=train_env,
+        )
+        start_cycle = restored["cycle"] + 1
+        total_env_steps = restored["total_env_steps"]
+        wm_frozen = restored["wm_frozen"]
+        best_eval_return = restored["best_eval_return"]
+        print(
+            f"[Phase1] Resumed from {args.resume_ckpt} at cycle={start_cycle}, "
+            f"env_steps={total_env_steps}, episodes={buffer.num_episodes}, wm_frozen={wm_frozen}"
+        )
+    else:
+        # Initial random-action seed collection so MoP-JEPA and Skill Layer start with real data
+        dummy_strat = sample_random_strategy_params(
+            strategy_spec,
+            rng=np_rng,
+            max_row_norm=args.strategy_max_row_norm,
+            max_bias=args.strategy_max_bias,
+        )
+        for _ in range(int(args.seed_random_episodes)):
+            ep = rollout_strategy_episode(
+                train_env,
+                env_spec,
+                wm,
+                skill,
+                dummy_strat,
+                strategy_spec,
+                strategy_id=-1,
+                macro_k=args.macro_k,
+                r_k=args.r_k,
+                gamma=args.gamma,
+                dial_profile="seed_random",
+                deterministic=False,
+                use_random_actions=True,
+                rng=np_rng,
+            )
+            buffer.add_episode(ep)
+            total_env_steps += ep.length
+
+        # Pre-fit MoP-JEPA on seed rollouts and hard-sync EMA so initial latent space is grounded
+        for _ in range(max(4, int(args.wm_stage0_steps))):
+            seq_b = buffer.sample_wm_sequences(args.wm_batch_size, args.wm_seq_len, np_rng, device=device)
+            optimizers["wm"].zero_grad(set_to_none=True)
+            wm_loss, _ = compute_mop_jepa_loss(
+                wm,
+                seq_b["obs"],
+                seq_b["act"],
+                seq_b["rew"],
+                seq_b["cont"],
+                seq_b["is_first"],
+            )
+            wm_loss.backward()
+            nn.utils.clip_grad_norm_(wm.trainable_parameters(), 5.0)
+            optimizers["wm"].step()
+            wm.sync_ema(tau=args.wm_ema_tau)
+        wm.hard_sync_ema()
+        buffer.refresh_latents(wm, device=device)
+
+    metrics_path = os.path.join(args.out_dir, "metrics.jsonl")
+    latest_ckpt_path = os.path.join(args.out_dir, "latest.pt")
+    best_ckpt_path = os.path.join(args.out_dir, "best.pt")
+    config_dict = vars(args).copy()
+
+    n_q = max(1, int(args.n_q))
+    skill_steps = max(1, int(round(float(args.skill_ratio) * n_q)))
+    arch_steps = max(1, int(args.arch_steps))
+    stage0_end = int(args.stage0_cycles)
+    stage1_end = stage0_end + int(args.stage1_cycles)
+
+    last_summary: dict[str, Any] = {}
+    t_start = time.time()
+
+    try:
+        for cycle in range(start_cycle, int(args.total_cycles)):
+            c_t0 = time.time()
+            if cycle < stage0_end:
+                stage = 0
+            elif cycle < stage1_end:
+                stage = 1
+            else:
+                stage = 2
+
+            # Transition out of Stage 0: optionally freeze MoP-JEPA for pass-1 stability
+            if stage >= 1 and args.freeze_jepa_after_stage0 and not wm_frozen:
+                wm.freeze()
+                buffer.refresh_latents(wm, device=device)
+                wm_frozen = True
+
+            # ---------------------------------------------------------------
+            # 1. Collect Rollouts (Stage 0/1: random bounded MLPs; Stage 2: 5-profile Architect)
+            # ---------------------------------------------------------------
+            cycle_rollouts: list[tuple[EpisodeTrajectory, torch.Tensor, float, float]] = []
+            # Pre-sample shared replay states for behavioral distance telemetry
+            shared_z = buffer.sample_recent_states(
+                min(32, max(8, args.arch_states)),
+                np_rng,
+                recency_episodes=args.critic_recency_episodes,
+                device=device,
+            )
+            elite_params_t = elites.params_tensor(device=device)
+            with torch.no_grad():
+                if elite_params_t is not None:
+                    e_z = shared_z.unsqueeze(0).expand(elite_params_t.shape[0], -1, -1)
+                    elite_dz_shared, _ = batched_strategy_dist(elite_params_t, strategy_spec, e_z, r_k=args.r_k)
+                else:
+                    elite_dz_shared = None
+
+            if stage < 2:
+                num_eps = max(1, int(args.rollouts_per_profile)) * len(DIAL_PROFILES)
+                for _ in range(num_eps):
+                    fp = sample_random_strategy_params(
+                        strategy_spec,
+                        rng=np_rng,
+                        max_row_norm=args.strategy_max_row_norm,
+                        max_bias=args.strategy_max_bias,
+                    )
+                    prof_name = "stage0_rand" if stage == 0 else "stage1_rand"
+                    sid = buffer.register_strategy(fp)
+                    ep = rollout_strategy_episode(
+                        train_env,
+                        env_spec,
+                        wm,
+                        skill,
+                        fp,
+                        strategy_spec,
+                        strategy_id=sid,
+                        macro_k=args.macro_k,
+                        r_k=args.r_k,
+                        gamma=args.gamma,
+                        dial_profile=prof_name,
+                        deterministic=False,
+                    )
+                    buffer.add_episode(ep)
+                    total_env_steps += ep.length
+                    with torch.no_grad():
+                        z0 = torch.from_numpy(ep.z[0]).to(device).view(1, 1, -1)
+                        dz0 = (
+                            torch.from_numpy(ep.macro_transitions[0].dz_tau).to(device).view(1, 1, -1)
+                            if ep.macro_transitions
+                            else torch.zeros_like(z0)
+                        )
+                        q0, _ = critic.forward_mean_std(fp.unsqueeze(0).to(device), z0, dz0)
+                        pred_q0 = float(q0.item())
+                        bdist = 0.0
+                        if elite_dz_shared is not None:
+                            s_dz, _ = batched_strategy_dist(fp.unsqueeze(0).to(device), strategy_spec, shared_z, r_k=args.r_k)
+                            d_el = torch.sqrt((s_dz.unsqueeze(1) - elite_dz_shared.unsqueeze(0)).pow(2).sum(dim=-1) + 1e-6)
+                            bdist = float(d_el.mean(dim=-1).min().item())
+                    cycle_rollouts.append((ep, fp, pred_q0, bdist))
+            else:
+                # Stage 2: Fixed rollout split across the 5 Phase 1 dial profiles
+                dial_ids_cycle: list[int] = []
+                for prof in DIAL_PROFILES:
+                    for _ in range(max(1, int(args.rollouts_per_profile))):
+                        dial_ids_cycle.append(prof.index)
+                with torch.no_grad():
+                    synth_params = architect.sample_strategies(dial_ids_cycle, device=device)  # [B, P]
+
+                for bi, did in enumerate(dial_ids_cycle):
+                    prof = DIAL_PROFILES[did]
+                    fp = synth_params[bi].detach().cpu()
+                    sid = buffer.register_strategy(fp)
+                    ep = rollout_strategy_episode(
+                        train_env,
+                        env_spec,
+                        wm,
+                        skill,
+                        fp,
+                        strategy_spec,
+                        strategy_id=sid,
+                        macro_k=args.macro_k,
+                        r_k=args.r_k,
+                        gamma=args.gamma,
+                        dial_profile=prof.name,
+                        deterministic=False,
+                    )
+                    buffer.add_episode(ep)
+                    total_env_steps += ep.length
+                    with torch.no_grad():
+                        z0 = torch.from_numpy(ep.z[0]).to(device).view(1, 1, -1)
+                        dz0 = (
+                            torch.from_numpy(ep.macro_transitions[0].dz_tau).to(device).view(1, 1, -1)
+                            if ep.macro_transitions
+                            else torch.zeros_like(z0)
+                        )
+                        q0, _ = critic.forward_mean_std(fp.unsqueeze(0).to(device), z0, dz0)
+                        pred_q0 = float(q0.item())
+                        bdist = 0.0
+                        if elite_dz_shared is not None:
+                            s_dz, _ = batched_strategy_dist(fp.unsqueeze(0).to(device), strategy_spec, shared_z, r_k=args.r_k)
+                            d_el = torch.sqrt((s_dz.unsqueeze(1) - elite_dz_shared.unsqueeze(0)).pow(2).sum(dim=-1) + 1e-6)
+                            bdist = float(d_el.mean(dim=-1).min().item())
+                    cycle_rollouts.append((ep, fp, pred_q0, bdist))
+
+            # Snapshot pre-update Feasibility predictions on this cycle's visited commanded pairs (for Skill Frontier Yield)
+            pre_feas_preds: list[tuple[float, float]] = []
+            with torch.no_grad():
+                for ep, _, _, _ in cycle_rollouts:
+                    if ep.attempts:
+                        zs = torch.from_numpy(np.stack([a.z_start for a in ep.attempts])).to(device)
+                        zc = torch.from_numpy(np.stack([a.z_cmd for a in ep.attempts])).to(device)
+                        mu_pre, sig_pre = feas.predict_mean_std(zs, zc)
+                        pre_feas_preds.append((float(mu_pre.mean().item()), float(sig_pre.mean().item())))
+                    else:
+                        pre_feas_preds.append((0.0, 0.0))
+
+            # ---------------------------------------------------------------
+            # 2. MoP-JEPA Updates (Stage 0 full; Stage 1+ frozen or minimal slow rate)
+            # ---------------------------------------------------------------
+            wm_stats: dict[str, float] = {}
+            wm_steps = int(args.wm_stage0_steps) if stage == 0 else (0 if wm_frozen else int(args.jepa_slow_steps))
+            if wm_steps > 0 and not wm.is_frozen:
+                for _ in range(wm_steps):
+                    seq_b = buffer.sample_wm_sequences(args.wm_batch_size, args.wm_seq_len, np_rng, device=device)
+                    optimizers["wm"].zero_grad(set_to_none=True)
+                    wm_loss, wm_stats = compute_mop_jepa_loss(
+                        wm,
+                        seq_b["obs"],
+                        seq_b["act"],
+                        seq_b["rew"],
+                        seq_b["cont"],
+                        seq_b["is_first"],
+                    )
+                    wm_loss.backward()
+                    nn.utils.clip_grad_norm_(wm.trainable_parameters(), 5.0)
+                    optimizers["wm"].step()
+                    wm.sync_ema(tau=args.wm_ema_tau)
+
+            # ---------------------------------------------------------------
+            # 3. Skill Layer (pi_theta, f_psi, f_0): Fastest (2x-4x N_Q) on full long buffer
+            # ---------------------------------------------------------------
+            lift_stats: dict[str, float] = {}
+            skill_stats: dict[str, float] = {}
+            for _ in range(skill_steps):
+                hb = sample_hindsight_batch(
+                    buffer.episodes,
+                    args.skill_batch_size,
+                    k_max=args.k_max,
+                    gamma=args.gamma,
+                    num_negatives=args.skill_negatives,
+                    jitter_scale=args.skill_jitter,
+                    rng=np_rng,
+                    device=device,
+                )
+                if not args.no_action_lift:
+                    optimizers["lift"].zero_grad(set_to_none=True)
+                    l_loss, lift_stats = lift.bce_loss(hb["z_t"], hb["act_vec"], hb["z_pos"], hb["z_negs"])
+                    l_loss.backward()
+                    nn.utils.clip_grad_norm_(lift.parameters(), 5.0)
+                    optimizers["lift"].step()
+
+                optimizers["skill"].zero_grad(set_to_none=True)
+                s_loss, skill_stats = compute_skill_wgcsl_loss(
+                    skill,
+                    lift,
+                    hb,
+                    tau=args.lift_tau,
+                    w_max=args.lift_w_max,
+                    use_action_lift=(not args.no_action_lift),
+                )
+                s_loss.backward()
+                nn.utils.clip_grad_norm_(skill.parameters(), 5.0)
+                optimizers["skill"].step()
+
+            # ---------------------------------------------------------------
+            # 4. Feasibility Ensemble (d_hat_e): Baseline (N_Q) STRICTLY on real commanded attempts
+            # ---------------------------------------------------------------
+            feas_stats: dict[str, float] = {}
+            if len(buffer.get_recent_attempts()) >= 4:
+                for _ in range(n_q):
+                    fb = buffer.sample_commanded_attempts(
+                        args.feas_batch_size,
+                        np_rng,
+                        recency_episodes=args.feas_recency_episodes,
+                        device=device,
+                    )
+                    optimizers["feas"].zero_grad(set_to_none=True)
+                    f_loss, feas_stats = feas.loss(fb["z_start"], fb["z_cmd"], fb["arrival_dist"])
+                    f_loss.backward()
+                    nn.utils.clip_grad_norm_(feas.parameters(), 5.0)
+                    optimizers["feas"].step()
+
+            # Compute post-update Skill Frontier Yield & log per-profile telemetry
+            with torch.no_grad():
+                for idx_r, (ep, fp, pred_q0, bdist) in enumerate(cycle_rollouts):
+                    bt = elites.try_insert(
+                        ep.strategy_id,
+                        fp.detach().cpu().numpy(),
+                        ep.total_return,
+                        ep.dial_profile,
+                        cycle,
+                    )
+                    mu_pre, sig_pre = pre_feas_preds[idx_r]
+                    if ep.attempts:
+                        zs = torch.from_numpy(np.stack([a.z_start for a in ep.attempts])).to(device)
+                        zc = torch.from_numpy(np.stack([a.z_cmd for a in ep.attempts])).to(device)
+                        mu_post, sig_post = feas.predict_mean_std(zs, zc)
+                        mu_drop = mu_pre - float(mu_post.mean().item())
+                        sig_drop = sig_pre - float(sig_post.mean().item())
+                        arr_err = float(np.mean([a.arrival_dist for a in ep.attempts]))
+                    else:
+                        mu_drop, sig_drop, arr_err = 0.0, 0.0, 0.0
+                    telemetry.log_rollout(
+                        ep.dial_profile,
+                        ep_return=ep.total_return,
+                        disc_return=_discounted_return(ep.rew, args.gamma),
+                        breakthrough=bt,
+                        pred_q0=pred_q0,
+                        behavioral_dist=bdist,
+                        arrival_err=arr_err,
+                        frontier_mu_drop=mu_drop,
+                        frontier_sigma_drop=sig_drop,
+                    )
+
+            # ---------------------------------------------------------------
+            # 5. Strategy Critic (Q): Unfrozen in Stage 1+ (Baseline N_Q, recency window)
+            # ---------------------------------------------------------------
+            critic_stats: dict[str, float] = {}
+            if stage >= 1 and len(buffer.get_recent_macro_transitions()) >= 4:
+                for _ in range(n_q):
+                    cb = buffer.sample_macro_batch(
+                        args.critic_strategies_per_batch,
+                        args.critic_trans_per_strategy,
+                        np_rng,
+                        recency_episodes=args.critic_recency_episodes,
+                        device=device,
+                    )
+                    optimizers["critic"].zero_grad(set_to_none=True)
+                    q_loss, critic_stats = critic.td_loss(
+                        cb["flat_params"],
+                        cb["z_tau"],
+                        cb["dz_tau"],
+                        cb["r_k"],
+                        cb["z_next"],
+                        cb["done"],
+                        cb["steps_taken"],
+                        gamma=args.gamma,
+                    )
+                    q_loss.backward()
+                    nn.utils.clip_grad_norm_(critic.members.parameters(), 5.0)
+                    optimizers["critic"].step()
+                    critic.soft_update_target(tau=args.critic_target_tau)
+
+            # ---------------------------------------------------------------
+            # 6. Strategy Architect (A_phi): Unfrozen in Stage 2 (Slowest: 1-5 steps << N_Q)
+            # ---------------------------------------------------------------
+            arch_stats: dict[str, float] = {}
+            if stage >= 2:
+                elite_params_arch = elites.params_tensor(device=device)
+                for _ in range(arch_steps):
+                    z_arch = buffer.sample_recent_states(
+                        args.arch_states,
+                        np_rng,
+                        recency_episodes=args.critic_recency_episodes,
+                        device=device,
+                    )
+                    optimizers["architect"].zero_grad(set_to_none=True)
+                    a_loss, arch_stats = compute_architect_loss(
+                        architect,
+                        critic,
+                        feas,
+                        z_arch,
+                        elite_params=elite_params_arch,
+                        batch_per_profile=args.arch_batch_per_profile,
+                        r_k=args.r_k,
+                        sigma_q_clip=args.arch_sigma_q_clip,
+                        skill_weight_scale=args.arch_skill_scale,
+                        div_weight_scale=args.arch_div_scale,
+                    )
+                    a_loss.backward()
+                    nn.utils.clip_grad_norm_(architect.parameters(), 5.0)
+                    optimizers["architect"].step()
+
+            # ---------------------------------------------------------------
+            # 7. External Deterministic Evaluation & Atomic Full-State Checkpointing
+            # ---------------------------------------------------------------
+            eval_stats: dict[str, float] = {}
+            is_last_cycle = (cycle == int(args.total_cycles) - 1)
+            if (args.eval_every > 0 and ((cycle + 1) % int(args.eval_every) == 0 or is_last_cycle)):
+                # Evaluate best empirical elite (or Architect exploit sample in Stage 2 if no elite yet)
+                if elites.best is not None:
+                    eval_fp = torch.from_numpy(elites.best.flat_params)
+                else:
+                    eval_fp = architect.sample_strategies([DIAL_NAME_TO_PROFILE["exploit"].index], device=device)[0].cpu()
+                eval_stats = evaluate_phase1(
+                    eval_env,
+                    env_spec,
+                    wm,
+                    skill,
+                    eval_fp,
+                    strategy_spec,
+                    num_episodes=args.eval_episodes,
+                    macro_k=args.macro_k,
+                    r_k=args.r_k,
+                    gamma=args.gamma,
+                )
+                if eval_stats["eval_mean"] > best_eval_return:
+                    best_eval_return = eval_stats["eval_mean"]
+                    save_checkpoint_atomic(
+                        best_ckpt_path,
+                        build_checkpoint_payload(
+                            config=config_dict,
+                            cycle=cycle,
+                            total_env_steps=total_env_steps,
+                            stage=stage,
+                            wm_frozen=wm_frozen,
+                            best_eval_return=best_eval_return,
+                            wm=wm,
+                            skill=skill,
+                            lift=lift,
+                            feas=feas,
+                            critic=critic,
+                            architect=architect,
+                            optimizers=optimizers,
+                            buffer=buffer,
+                            elites=elites,
+                            telemetry=telemetry,
+                            np_rng=np_rng,
+                            train_env=train_env,
+                        ),
+                    )
+
+            cycle_dt = time.time() - c_t0
+            prof_summary = telemetry.summarize()
+            cycle_rets = [ep.total_return for ep, _, _, _ in cycle_rollouts]
+            rec = {
+                "cycle": int(cycle),
+                "stage": int(stage),
+                "total_env_steps": int(total_env_steps),
+                "episodes": int(buffer.num_episodes),
+                "wm_frozen": bool(wm_frozen),
+                "cycle_sec": round(cycle_dt, 3),
+                "cycle_ret_mean": float(np.mean(cycle_rets)) if cycle_rets else float("nan"),
+                "cycle_ret_max": float(np.max(cycle_rets)) if cycle_rets else float("nan"),
+                "best_elite_ret": float(elites.best.empirical_return) if elites.best else float("nan"),
+                "best_eval_return": float(best_eval_return) if best_eval_return > -1e18 else float("nan"),
+                "wm": wm_stats,
+                "lift": lift_stats,
+                "skill": skill_stats,
+                "feas": feas_stats,
+                "critic": critic_stats,
+                "architect": arch_stats,
+                "eval": eval_stats,
+                "profiles": prof_summary,
+            }
+            with open(metrics_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec) + "\n")
+            last_summary = rec
+
+            # Compact single-line progress summary
+            eval_str = (
+                f" | EVAL mean={eval_stats['eval_mean']:.1f} iqm={eval_stats['eval_iqm']:.1f}"
+                if eval_stats
+                else ""
+            )
+            print(
+                f"[c={cycle:03d} S{stage} steps={total_env_steps:7d} {cycle_dt:5.1f}s] "
+                f"ret={rec['cycle_ret_mean']:7.1f} elite={rec['best_elite_ret']:7.1f} | "
+                f"sk_l={skill_stats.get('skill_loss', 0.0):.3f} lift={lift_stats.get('lift_mean', 0.0):+.2f} "
+                f"arr={feas_stats.get('feas_true_mean', 0.0):.3f} "
+                f"q_td={critic_stats.get('q_td_mae', 0.0):.2f} "
+                f"J={arch_stats.get('arch_J', 0.0):.2f}{eval_str}",
+                flush=True,
+            )
+
+            # Save atomic full-state checkpoint on schedule or final cycle
+            if (args.ckpt_every > 0 and ((cycle + 1) % int(args.ckpt_every) == 0 or is_last_cycle)):
+                save_checkpoint_atomic(
+                    latest_ckpt_path,
+                    build_checkpoint_payload(
+                        config=config_dict,
+                        cycle=cycle,
+                        total_env_steps=total_env_steps,
+                        stage=stage,
+                        wm_frozen=wm_frozen,
+                        best_eval_return=best_eval_return,
+                        wm=wm,
+                        skill=skill,
+                        lift=lift,
+                        feas=feas,
+                        critic=critic,
+                        architect=architect,
+                        optimizers=optimizers,
+                        buffer=buffer,
+                        elites=elites,
+                        telemetry=telemetry,
+                        np_rng=np_rng,
+                        train_env=train_env,
+                    ),
+                )
+
+        summary_path = os.path.join(args.out_dir, "summary.json")
+        summary_out = {
+            "env": args.env,
+            "seed": args.seed,
+            "total_cycles": int(args.total_cycles),
+            "total_env_steps": int(total_env_steps),
+            "elapsed_sec": round(time.time() - t_start, 2),
+            "best_eval_return": float(best_eval_return) if best_eval_return > -1e18 else None,
+            "best_elite_return": float(elites.best.empirical_return) if elites.best else None,
+            "last_cycle": last_summary,
+        }
+        with open(summary_path, "w", encoding="utf-8") as f:
+            json.dump(summary_out, f, indent=2)
+        return summary_out
+    finally:
+        train_env.close()
+        eval_env.close()
+
+
+if __name__ == "__main__":
+    train_phase1()
