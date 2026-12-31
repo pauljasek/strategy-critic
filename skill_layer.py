@@ -241,6 +241,77 @@ class ContrastiveActionLift(nn.Module):
         """Return causal action lift A(z, a, z_pos) = f_psi(z, a, z_pos) - f_0(z, z_pos) -> [B]."""
         return self.score_f_psi(z, act_vec, z_pos) - self.score_f_0(z, z_pos)
 
+    def _pairwise_neg_l2(self, u: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        """Fast BLAS pairwise smooth negative-L2 matrix `[B, B]` between `u` and `v`."""
+        sq = (
+            u.pow(2).sum(dim=-1, keepdim=True)
+            + v.pow(2).sum(dim=-1).unsqueeze(0)
+            - 2.0 * (u @ v.t())
+        ).clamp(min=0.0)
+        return -torch.sqrt(sq + self.metric_eps)
+
+    def bce_loss_inbatch(
+        self,
+        z: torch.Tensor,
+        act_vec: torch.Tensor,
+        z_pos: torch.Tensor,
+        ep_ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        """Fast O(B) exact BCE loss using strictly cross-trajectory in-batch negatives.
+
+        Encodes each future state z_pos once through psi_1 and psi_0 (instead of B*K times),
+        and masks all negative pairs strictly to `ep_ids[i] != ep_ids[j]` so no same-trajectory
+        state is ever penalized as a negative. Both f_psi and f_0 share the exact same mask and
+        negative distribution q(z'), so q(z') and log K_i cancel identically in f_psi - f_0.
+        """
+        u_psi = self.phi_za(torch.cat([z, act_vec], dim=-1))
+        v_psi = self.psi_1(z_pos)
+        mat_psi = self._pairwise_neg_l2(u_psi, v_psi) + self.bias_psi  # [B, B]
+
+        u_0 = self.phi_z(z)
+        v_0 = self.psi_0(z_pos)
+        mat_0 = self._pairwise_neg_l2(u_0, v_0) + self.bias_0  # [B, B]
+
+        pos_psi = torch.diagonal(mat_psi)
+        pos_0 = torch.diagonal(mat_0)
+        neg_mask = ep_ids.unsqueeze(1) != ep_ids.unsqueeze(0)
+
+        # Fallback only if degenerate batch comes from a single trajectory
+        if not bool(neg_mask.any().item()):
+            B = z.shape[0]
+            neg_mask = ~torch.eye(B, device=z.device, dtype=torch.bool)
+
+        n_pos = float(pos_psi.numel())
+        n_neg = float(neg_mask.sum().item())
+        denom = max(1.0, n_pos + n_neg)
+
+        ones = torch.ones_like(pos_psi)
+        neg_psi = mat_psi[neg_mask]
+        neg_0 = mat_0[neg_mask]
+        zeros = torch.zeros_like(neg_psi)
+
+        loss_psi = (
+            F.binary_cross_entropy_with_logits(pos_psi, ones, reduction="sum")
+            + F.binary_cross_entropy_with_logits(neg_psi, zeros, reduction="sum")
+        ) / denom
+        loss_0 = (
+            F.binary_cross_entropy_with_logits(pos_0, ones, reduction="sum")
+            + F.binary_cross_entropy_with_logits(neg_0, zeros, reduction="sum")
+        ) / denom
+        total = loss_psi + loss_0
+
+        with torch.no_grad():
+            lift = pos_psi - pos_0
+            stats = {
+                "lift_loss_psi": float(loss_psi.item()),
+                "lift_loss_0": float(loss_0.item()),
+                "lift_mean": float(lift.mean().item()),
+                "lift_std": float(lift.std(unbiased=False).item()),
+                "lift_p10": float(torch.quantile(lift, 0.10).item()),
+                "lift_p90": float(torch.quantile(lift, 0.90).item()),
+            }
+        return total, stats
+
     def bce_loss(
         self,
         z: torch.Tensor,
@@ -248,8 +319,7 @@ class ContrastiveActionLift(nn.Module):
         z_pos: torch.Tensor,
         z_negs: torch.Tensor,
     ) -> tuple[torch.Tensor, dict[str, float]]:
-        """Train f_psi and f_0 with exact matched BCE over 1 positive + K cross-trajectory negatives."""
-        # Positive logits [B] and negative logits [B, K]
+        """Train f_psi and f_0 with exact matched BCE over 1 positive + K explicit cross-trajectory negatives."""
         pos_psi = self.score_f_psi(z, act_vec, z_pos)
         neg_psi = self.score_f_psi(z, act_vec, z_negs)
         all_psi = torch.cat([pos_psi.unsqueeze(1), neg_psi], dim=1)  # [B, 1 + K]
@@ -297,8 +367,9 @@ def sample_hindsight_batch(
     - O(1) storage overhead (pairs are generated dynamically from raw trajectories).
     - Future offset Delta in {1, ..., min(k_max, T - t)} sampled from truncated Geom(gamma).
     - Small distance-scaled Gaussian jitter z_tilde^+ = z_{t+Delta} + eps_jitter.
-    - Cross-trajectory negatives {z_j^-} drawn STRICTLY from other trajectories (never from
-      the anchor's own trajectory), provided >= 2 valid episodes exist.
+    - When `num_negatives > 0`, draws K explicit negatives strictly from other trajectories.
+      When `num_negatives == 0`, skips explicit negative materialization (for fast in-batch
+      cross-trajectory negatives via `ContrastiveActionLift.bce_loss_inbatch`).
     """
     valid = [e for e in episodes if e.length >= 1]
     if not valid:
@@ -308,57 +379,46 @@ def sample_hindsight_batch(
     d_z = valid[0].z.shape[1]
     d_act = valid[0].act_vec.shape[1]
     B = int(batch_size)
-    K = int(num_negatives)
+    K = max(0, int(num_negatives))
     k_cap = max(1, int(k_max))
 
-    # Precompute truncated geometric distribution weights for each possible max offset m in [1, k_cap]
-    geom_tables: dict[int, np.ndarray] = {}
-    for m in range(1, k_cap + 1):
-        w = np.array([gamma ** (d - 1) for d in range(1, m + 1)], dtype=np.float64)
-        w /= w.sum()
-        geom_tables[m] = w
-
     # Weight episode sampling proportionally to episode length so every timestep is uniform
-    lengths = np.array([e.length for e in valid], dtype=np.float64)
-    ep_probs = lengths / lengths.sum()
-    anchor_ep_idx = rng.choice(n_eps, size=B, p=ep_probs)
+    lengths = np.fromiter((e.length for e in valid), dtype=np.int64, count=n_eps)
+    cum_len = np.cumsum(lengths)
+    total_steps = int(cum_len[-1])
+    flat_idx = rng.integers(0, total_steps, size=B)
+    anchor_ep_idx = np.searchsorted(cum_len, flat_idx, side="right")
+    ep_starts = cum_len - lengths
+    ts = flat_idx - ep_starts[anchor_ep_idx]
+    ep_lens = lengths[anchor_ep_idx]
+    max_deltas = np.minimum(k_cap, ep_lens - ts)
 
-    z_t = np.zeros((B, d_z), dtype=np.float32)
-    z_pos = np.zeros((B, d_z), dtype=np.float32)
-    act_vec = np.zeros((B, d_act), dtype=np.float32)
-    act_raw_list = []
-    deltas = np.zeros(B, dtype=np.int64)
-    ep_ids = np.zeros(B, dtype=np.int64)
-    z_negs = np.zeros((B, K, d_z), dtype=np.float32)
+    # Vectorized analytic inverse-CDF sampling of truncated Geom(gamma) on {1, ..., max_delta}
+    u = rng.random(B)
+    if gamma < 1.0 - 1e-7:
+        g_pow = np.power(float(gamma), max_deltas.astype(np.float64))
+        deltas = np.floor(np.log(np.clip(1.0 - u * (1.0 - g_pow), 1e-12, 1.0)) / math.log(float(gamma))).astype(np.int64) + 1
+        deltas = np.clip(deltas, 1, max_deltas)
+    else:
+        deltas = np.floor(u * max_deltas).astype(np.int64) + 1
+        deltas = np.clip(deltas, 1, max_deltas)
+
+    z_t = np.empty((B, d_z), dtype=np.float32)
+    z_pos = np.empty((B, d_z), dtype=np.float32)
+    act_vec = np.empty((B, d_act), dtype=np.float32)
+    is_discrete_raw = valid[0].act_raw.ndim == 1
+    act_raw = np.empty((B,), dtype=np.int64) if is_discrete_raw else np.empty((B, d_act), dtype=np.float32)
+    ep_ids = np.empty(B, dtype=np.int64)
 
     for i in range(B):
-        ei = int(anchor_ep_idx[i])
-        ep = valid[ei]
-        T = ep.length
-        t = int(rng.integers(0, T))
-        max_delta = min(k_cap, T - t)
-        delta = int(rng.choice(np.arange(1, max_delta + 1), p=geom_tables[max_delta]))
-
+        ep = valid[int(anchor_ep_idx[i])]
+        t = int(ts[i])
+        d = int(deltas[i])
         z_t[i] = ep.z[t]
-        z_pos[i] = ep.z[t + delta]
+        z_pos[i] = ep.z[t + d]
         act_vec[i] = ep.act_vec[t]
-        act_raw_list.append(ep.act_raw[t])
-        deltas[i] = delta
+        act_raw[i] = ep.act_raw[t]
         ep_ids[i] = ep.episode_id
-
-        # Draw K negatives strictly from OTHER trajectories (never the anchor trajectory!)
-        if n_eps >= 2:
-            # Sample from all episodes excluding ei
-            neg_raw = rng.integers(0, n_eps - 1, size=K)
-            neg_eis = np.where(neg_raw >= ei, neg_raw + 1, neg_raw)
-        else:
-            # Fallback only when buffer has literally 1 episode (e.g. tiny unit test)
-            neg_eis = np.zeros(K, dtype=np.int64)
-
-        for j in range(K):
-            nep = valid[int(neg_eis[j])]
-            nt = int(rng.integers(1, nep.length + 1))  # future state z_{nt}
-            z_negs[i, j] = nep.z[nt]
 
     # Distance-scaled Gaussian jitter on z_pos -> z_pos_jittered
     dist = np.linalg.norm(z_pos - z_t, axis=-1, keepdims=True)
@@ -367,20 +427,34 @@ def sample_hindsight_batch(
     z_pos_jit = z_pos + sigma_jit.astype(np.float32) * noise
 
     gamma_pow = np.power(float(gamma), deltas.astype(np.float32)).astype(np.float32)
-    act_raw = np.stack(act_raw_list, axis=0)
 
     dev = torch.device(device)
-    return {
+    out: dict[str, torch.Tensor] = {
         "z_t": torch.from_numpy(z_t).to(dev),
         "z_pos": torch.from_numpy(z_pos).to(dev),
         "z_pos_jit": torch.from_numpy(z_pos_jit).to(dev),
-        "z_negs": torch.from_numpy(z_negs).to(dev),
         "act_vec": torch.from_numpy(act_vec).to(dev),
         "act_raw": torch.from_numpy(act_raw).to(dev),
         "delta": torch.from_numpy(deltas).to(dev),
         "gamma_pow": torch.from_numpy(gamma_pow).to(dev),
         "ep_ids": torch.from_numpy(ep_ids).to(dev),
     }
+
+    if K > 0:
+        z_negs = np.empty((B, K, d_z), dtype=np.float32)
+        if n_eps >= 2:
+            neg_raw = rng.integers(0, n_eps - 1, size=(B, K))
+            neg_eis = np.where(neg_raw >= anchor_ep_idx[:, None], neg_raw + 1, neg_raw)
+        else:
+            neg_eis = np.zeros((B, K), dtype=np.int64)
+        neg_lens = lengths[neg_eis]
+        neg_ts = (rng.random((B, K)) * neg_lens).astype(np.int64) + 1
+        for i in range(B):
+            for j in range(K):
+                z_negs[i, j] = valid[int(neg_eis[i, j])].z[int(neg_ts[i, j])]
+        out["z_negs"] = torch.from_numpy(z_negs).to(dev)
+
+    return out
 
 
 def compute_skill_wgcsl_loss(

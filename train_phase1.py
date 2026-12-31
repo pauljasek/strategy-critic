@@ -661,7 +661,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--r-max", type=float, default=4.0, help="Skill Layer clamped radius r_max")
     p.add_argument("--skill-hidden", type=int, default=128)
     p.add_argument("--skill-batch-size", type=int, default=128)
-    p.add_argument("--skill-negatives", type=int, default=16)
+    p.add_argument("--skill-negatives", type=int, default=0, help="0 = fast O(B) in-batch cross-trajectory negatives; >0 = K explicit negatives")
     p.add_argument("--skill-jitter", type=float, default=0.05)
     p.add_argument("--lift-tau", type=float, default=1.0, help="Action Lift temperature tau")
     p.add_argument("--lift-w-max", type=float, default=10.0, help="Action Lift weight clip w_max")
@@ -676,7 +676,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--strategy-hidden", type=int, default=32)
     p.add_argument("--strategy-max-row-norm", type=float, default=2.0)
     p.add_argument("--strategy-max-bias", type=float, default=1.0)
-    p.add_argument("--critic-members", type=int, default=5)
+    p.add_argument("--critic-members", type=int, default=3)
     p.add_argument("--critic-d-model", type=int, default=32)
     p.add_argument("--critic-layers", type=int, default=2)
     p.add_argument("--critic-heads", type=int, default=4)
@@ -701,20 +701,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--total-cycles", type=int, default=100)
     p.add_argument("--stage0-cycles", type=int, default=10, help="Seed & motor warmup cycles")
     p.add_argument("--stage1-cycles", type=int, default=10, help="Critic warmup cycles (A_phi frozen)")
-    p.add_argument("--seed-random-episodes", type=int, default=12, help="Initial random-action seed episodes before Stage 0")
-    p.add_argument("--rollouts-per-profile", type=int, default=1, help="Rollouts per dial profile in Stage 2 (5 profiles)")
-    p.add_argument("--n-q", type=int, default=16, help="Baseline Critic & Feasibility gradient steps per cycle (N_Q)")
+    p.add_argument("--seed-random-episodes", type=int, default=24, help="Initial random-action seed episodes before Stage 0")
+    p.add_argument("--rollouts-per-profile", type=int, default=6, help="Distinct policies per dial profile per cycle (x5 profiles = 30 policies)")
+    p.add_argument("--episodes-per-policy", type=int, default=1, help="Rollout episodes averaged per policy")
+    p.add_argument("--n-q", type=int, default=32, help="Baseline Critic & Feasibility gradient steps per cycle (N_Q)")
     p.add_argument("--skill-ratio", type=float, default=3.0, help="Skill Layer steps = int(skill_ratio * N_Q) (2x-4x)")
-    p.add_argument("--wm-stage0-steps", type=int, default=32, help="MoP-JEPA steps per Stage 0 cycle")
-    p.add_argument("--arch-steps", type=int, default=2, help="Architect steps per Critic refresh (1-5, << N_Q)")
+    p.add_argument("--wm-stage0-steps", type=int, default=40, help="MoP-JEPA steps per Stage 0 cycle")
+    p.add_argument("--arch-steps", type=int, default=3, help="Architect steps per Critic refresh (1-5, << N_Q)")
 
     # Replay Windows, Archive, Eval & Checkpointing
-    p.add_argument("--max-episodes", type=int, default=2000)
-    p.add_argument("--critic-recency-episodes", type=int, default=300)
-    p.add_argument("--feas-recency-episodes", type=int, default=300)
-    p.add_argument("--elite-archive-size", type=int, default=16)
-    p.add_argument("--telemetry-window", type=int, default=50)
-    p.add_argument("--eval-every", type=int, default=10)
+    p.add_argument("--max-episodes", type=int, default=4000)
+    p.add_argument("--critic-recency-episodes", type=int, default=600)
+    p.add_argument("--feas-recency-episodes", type=int, default=600)
+    p.add_argument("--elite-archive-size", type=int, default=24)
+    p.add_argument("--telemetry-window", type=int, default=100)
+    p.add_argument("--eval-every", type=int, default=5)
     p.add_argument("--eval-episodes", type=int, default=16)
     p.add_argument("--ckpt-every", type=int, default=5)
     p.add_argument("--resume-ckpt", type=str, default=None, help="Path to full-state checkpoint to resume exactly")
@@ -945,8 +946,10 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
     t_start = time.time()
 
     try:
+        eps_per_policy = max(1, int(getattr(args, "episodes_per_policy", 1)))
         for cycle in range(start_cycle, int(args.total_cycles)):
-            c_t0 = time.time()
+            c_t0 = time.perf_counter()
+            steps_before_cycle = total_env_steps
             if cycle < stage0_end:
                 stage = 0
             elif cycle < stage1_end:
@@ -963,64 +966,41 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
             # ---------------------------------------------------------------
             # 1. Collect Rollouts (Stage 0/1: random bounded MLPs; Stage 2: 5-profile Architect)
             # ---------------------------------------------------------------
-            cycle_rollouts: list[tuple[EpisodeTrajectory, torch.Tensor, float, float]] = []
-            # Pre-sample shared replay states for behavioral distance telemetry
-            shared_z = buffer.sample_recent_states(
-                min(32, max(8, args.arch_states)),
-                np_rng,
-                recency_episodes=args.critic_recency_episodes,
-                device=device,
-            )
-            elite_params_t = elites.params_tensor(device=device)
-            with torch.no_grad():
-                if elite_params_t is not None:
-                    e_z = shared_z.unsqueeze(0).expand(elite_params_t.shape[0], -1, -1)
-                    elite_dz_shared, _ = batched_strategy_dist(elite_params_t, strategy_spec, e_z, r_k=args.r_k)
-                else:
-                    elite_dz_shared = None
+            t_roll0 = time.perf_counter()
+            # Each entry: (episodes_for_policy, flat_params_cpu, strategy_id, dial_profile)
+            policy_groups: list[tuple[list[EpisodeTrajectory], torch.Tensor, int, str]] = []
 
             if stage < 2:
-                num_eps = max(1, int(args.rollouts_per_profile)) * len(DIAL_PROFILES)
-                for _ in range(num_eps):
+                num_policies = max(1, int(args.rollouts_per_profile)) * len(DIAL_PROFILES)
+                prof_name = "stage0_rand" if stage == 0 else "stage1_rand"
+                for _ in range(num_policies):
                     fp = sample_random_strategy_params(
                         strategy_spec,
                         rng=np_rng,
                         max_row_norm=args.strategy_max_row_norm,
                         max_bias=args.strategy_max_bias,
                     )
-                    prof_name = "stage0_rand" if stage == 0 else "stage1_rand"
                     sid = buffer.register_strategy(fp)
-                    ep = rollout_strategy_episode(
-                        train_env,
-                        env_spec,
-                        wm,
-                        skill,
-                        fp,
-                        strategy_spec,
-                        strategy_id=sid,
-                        macro_k=args.macro_k,
-                        r_k=args.r_k,
-                        gamma=args.gamma,
-                        dial_profile=prof_name,
-                        deterministic=False,
-                    )
-                    buffer.add_episode(ep)
-                    total_env_steps += ep.length
-                    with torch.no_grad():
-                        z0 = torch.from_numpy(ep.z[0]).to(device).view(1, 1, -1)
-                        dz0 = (
-                            torch.from_numpy(ep.macro_transitions[0].dz_tau).to(device).view(1, 1, -1)
-                            if ep.macro_transitions
-                            else torch.zeros_like(z0)
+                    eps_p: list[EpisodeTrajectory] = []
+                    for _ in range(eps_per_policy):
+                        ep = rollout_strategy_episode(
+                            train_env,
+                            env_spec,
+                            wm,
+                            skill,
+                            fp,
+                            strategy_spec,
+                            strategy_id=sid,
+                            macro_k=args.macro_k,
+                            r_k=args.r_k,
+                            gamma=args.gamma,
+                            dial_profile=prof_name,
+                            deterministic=False,
                         )
-                        q0, _ = critic.forward_mean_std(fp.unsqueeze(0).to(device), z0, dz0)
-                        pred_q0 = float(q0.item())
-                        bdist = 0.0
-                        if elite_dz_shared is not None:
-                            s_dz, _ = batched_strategy_dist(fp.unsqueeze(0).to(device), strategy_spec, shared_z, r_k=args.r_k)
-                            d_el = torch.sqrt((s_dz.unsqueeze(1) - elite_dz_shared.unsqueeze(0)).pow(2).sum(dim=-1) + 1e-6)
-                            bdist = float(d_el.mean(dim=-1).min().item())
-                    cycle_rollouts.append((ep, fp, pred_q0, bdist))
+                        buffer.add_episode(ep)
+                        total_env_steps += ep.length
+                        eps_p.append(ep)
+                    policy_groups.append((eps_p, fp, sid, prof_name))
             else:
                 # Stage 2: Fixed rollout split across the 5 Phase 1 dial profiles
                 dial_ids_cycle: list[int] = []
@@ -1034,53 +1014,79 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                     prof = DIAL_PROFILES[did]
                     fp = synth_params[bi].detach().cpu()
                     sid = buffer.register_strategy(fp)
-                    ep = rollout_strategy_episode(
-                        train_env,
-                        env_spec,
-                        wm,
-                        skill,
-                        fp,
-                        strategy_spec,
-                        strategy_id=sid,
-                        macro_k=args.macro_k,
-                        r_k=args.r_k,
-                        gamma=args.gamma,
-                        dial_profile=prof.name,
-                        deterministic=False,
-                    )
-                    buffer.add_episode(ep)
-                    total_env_steps += ep.length
-                    with torch.no_grad():
-                        z0 = torch.from_numpy(ep.z[0]).to(device).view(1, 1, -1)
-                        dz0 = (
-                            torch.from_numpy(ep.macro_transitions[0].dz_tau).to(device).view(1, 1, -1)
-                            if ep.macro_transitions
-                            else torch.zeros_like(z0)
+                    eps_p = []
+                    for _ in range(eps_per_policy):
+                        ep = rollout_strategy_episode(
+                            train_env,
+                            env_spec,
+                            wm,
+                            skill,
+                            fp,
+                            strategy_spec,
+                            strategy_id=sid,
+                            macro_k=args.macro_k,
+                            r_k=args.r_k,
+                            gamma=args.gamma,
+                            dial_profile=prof.name,
+                            deterministic=False,
                         )
-                        q0, _ = critic.forward_mean_std(fp.unsqueeze(0).to(device), z0, dz0)
-                        pred_q0 = float(q0.item())
-                        bdist = 0.0
-                        if elite_dz_shared is not None:
-                            s_dz, _ = batched_strategy_dist(fp.unsqueeze(0).to(device), strategy_spec, shared_z, r_k=args.r_k)
-                            d_el = torch.sqrt((s_dz.unsqueeze(1) - elite_dz_shared.unsqueeze(0)).pow(2).sum(dim=-1) + 1e-6)
-                            bdist = float(d_el.mean(dim=-1).min().item())
-                    cycle_rollouts.append((ep, fp, pred_q0, bdist))
+                        buffer.add_episode(ep)
+                        total_env_steps += ep.length
+                        eps_p.append(ep)
+                    policy_groups.append((eps_p, fp, sid, prof.name))
 
-            # Snapshot pre-update Feasibility predictions on this cycle's visited commanded pairs (for Skill Frontier Yield)
-            pre_feas_preds: list[tuple[float, float]] = []
+            # Vectorized pre-update telemetry pass across all policies in one batch
+            shared_z = buffer.sample_recent_states(
+                min(32, max(8, args.arch_states)),
+                np_rng,
+                recency_episodes=args.critic_recency_episodes,
+                device=device,
+            )
+            elite_params_t = elites.params_tensor(device=device)
+            all_fps = torch.stack([g[1] for g in policy_groups], dim=0).to(device)  # [B_p, P]
+            z0_list = []
+            dz0_list = []
+            for eps_p, _, _, _ in policy_groups:
+                ep0 = eps_p[0]
+                z0_list.append(torch.from_numpy(ep0.z[0]))
+                if ep0.macro_transitions:
+                    dz0_list.append(torch.from_numpy(ep0.macro_transitions[0].dz_tau))
+                else:
+                    dz0_list.append(torch.zeros_like(z0_list[-1]))
+            z0_b = torch.stack(z0_list, dim=0).unsqueeze(1).to(device)    # [B_p, 1, d_z]
+            dz0_b = torch.stack(dz0_list, dim=0).unsqueeze(1).to(device)  # [B_p, 1, d_z]
+
             with torch.no_grad():
-                for ep, _, _, _ in cycle_rollouts:
-                    if ep.attempts:
-                        zs = torch.from_numpy(np.stack([a.z_start for a in ep.attempts])).to(device)
-                        zc = torch.from_numpy(np.stack([a.z_cmd for a in ep.attempts])).to(device)
+                q0_b, _ = critic.forward_mean_std(all_fps, z0_b, dz0_b)  # [B_p, 1]
+                pred_q0_list = q0_b.squeeze(-1).cpu().tolist()
+                if elite_params_t is not None:
+                    e_z = shared_z.unsqueeze(0).expand(elite_params_t.shape[0], -1, -1)
+                    elite_dz_shared, _ = batched_strategy_dist(elite_params_t, strategy_spec, e_z, r_k=args.r_k)
+                    s_dz_all, _ = batched_strategy_dist(all_fps, strategy_spec, shared_z, r_k=args.r_k)
+                    d_el = torch.sqrt(
+                        (s_dz_all.unsqueeze(1) - elite_dz_shared.unsqueeze(0)).pow(2).sum(dim=-1) + 1e-6
+                    )  # [B_p, E, M]
+                    bdist_list = d_el.mean(dim=-1).min(dim=-1).values.cpu().tolist()
+                else:
+                    bdist_list = [0.0] * len(policy_groups)
+
+                # Snapshot pre-update Feasibility predictions on visited commanded pairs (for Skill Frontier Yield)
+                pre_feas_preds: list[tuple[float, float]] = []
+                for eps_p, _, _, _ in policy_groups:
+                    atts = [a for ep in eps_p for a in ep.attempts]
+                    if atts:
+                        zs = torch.from_numpy(np.stack([a.z_start for a in atts])).to(device)
+                        zc = torch.from_numpy(np.stack([a.z_cmd for a in atts])).to(device)
                         mu_pre, sig_pre = feas.predict_mean_std(zs, zc)
                         pre_feas_preds.append((float(mu_pre.mean().item()), float(sig_pre.mean().item())))
                     else:
                         pre_feas_preds.append((0.0, 0.0))
+            t_rollout = time.perf_counter() - t_roll0
 
             # ---------------------------------------------------------------
             # 2. MoP-JEPA Updates (Stage 0 full; Stage 1+ frozen or minimal slow rate)
             # ---------------------------------------------------------------
+            t_wm0 = time.perf_counter()
             wm_stats: dict[str, float] = {}
             wm_steps = int(args.wm_stage0_steps) if stage == 0 else (0 if wm_frozen else int(args.jepa_slow_steps))
             if wm_steps > 0 and not wm.is_frozen:
@@ -1099,26 +1105,36 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                     nn.utils.clip_grad_norm_(wm.trainable_parameters(), 5.0)
                     optimizers["wm"].step()
                     wm.sync_ema(tau=args.wm_ema_tau)
+            t_wm = time.perf_counter() - t_wm0
 
             # ---------------------------------------------------------------
             # 3. Skill Layer (pi_theta, f_psi, f_0): Fastest (2x-4x N_Q) on full long buffer
             # ---------------------------------------------------------------
+            t_skill0 = time.perf_counter()
             lift_stats: dict[str, float] = {}
             skill_stats: dict[str, float] = {}
+            use_inbatch_lift = int(args.skill_negatives) <= 0
             for _ in range(skill_steps):
                 hb = sample_hindsight_batch(
                     buffer.episodes,
                     args.skill_batch_size,
                     k_max=args.k_max,
                     gamma=args.gamma,
-                    num_negatives=args.skill_negatives,
+                    num_negatives=0 if use_inbatch_lift else int(args.skill_negatives),
                     jitter_scale=args.skill_jitter,
                     rng=np_rng,
                     device=device,
                 )
                 if not args.no_action_lift:
                     optimizers["lift"].zero_grad(set_to_none=True)
-                    l_loss, lift_stats = lift.bce_loss(hb["z_t"], hb["act_vec"], hb["z_pos"], hb["z_negs"])
+                    if use_inbatch_lift:
+                        l_loss, lift_stats = lift.bce_loss_inbatch(
+                            hb["z_t"], hb["act_vec"], hb["z_pos"], hb["ep_ids"]
+                        )
+                    else:
+                        l_loss, lift_stats = lift.bce_loss(
+                            hb["z_t"], hb["act_vec"], hb["z_pos"], hb["z_negs"]
+                        )
                     l_loss.backward()
                     nn.utils.clip_grad_norm_(lift.parameters(), 5.0)
                     optimizers["lift"].step()
@@ -1135,10 +1151,12 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                 s_loss.backward()
                 nn.utils.clip_grad_norm_(skill.parameters(), 5.0)
                 optimizers["skill"].step()
+            t_skill = time.perf_counter() - t_skill0
 
             # ---------------------------------------------------------------
             # 4. Feasibility Ensemble (d_hat_e): Baseline (N_Q) STRICTLY on real commanded attempts
             # ---------------------------------------------------------------
+            t_feas0 = time.perf_counter()
             feas_stats: dict[str, float] = {}
             if len(buffer.get_recent_attempts()) >= 4:
                 for _ in range(n_q):
@@ -1156,39 +1174,44 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
 
             # Compute post-update Skill Frontier Yield & log per-profile telemetry
             with torch.no_grad():
-                for idx_r, (ep, fp, pred_q0, bdist) in enumerate(cycle_rollouts):
+                for idx_r, (eps_p, fp, sid, prof_name) in enumerate(policy_groups):
+                    mean_ret = float(np.mean([ep.total_return for ep in eps_p]))
+                    mean_disc = float(np.mean([_discounted_return(ep.rew, args.gamma) for ep in eps_p]))
                     bt = elites.try_insert(
-                        ep.strategy_id,
+                        sid,
                         fp.detach().cpu().numpy(),
-                        ep.total_return,
-                        ep.dial_profile,
+                        mean_ret,
+                        prof_name,
                         cycle,
                     )
                     mu_pre, sig_pre = pre_feas_preds[idx_r]
-                    if ep.attempts:
-                        zs = torch.from_numpy(np.stack([a.z_start for a in ep.attempts])).to(device)
-                        zc = torch.from_numpy(np.stack([a.z_cmd for a in ep.attempts])).to(device)
+                    atts = [a for ep in eps_p for a in ep.attempts]
+                    if atts:
+                        zs = torch.from_numpy(np.stack([a.z_start for a in atts])).to(device)
+                        zc = torch.from_numpy(np.stack([a.z_cmd for a in atts])).to(device)
                         mu_post, sig_post = feas.predict_mean_std(zs, zc)
                         mu_drop = mu_pre - float(mu_post.mean().item())
                         sig_drop = sig_pre - float(sig_post.mean().item())
-                        arr_err = float(np.mean([a.arrival_dist for a in ep.attempts]))
+                        arr_err = float(np.mean([a.arrival_dist for a in atts]))
                     else:
                         mu_drop, sig_drop, arr_err = 0.0, 0.0, 0.0
                     telemetry.log_rollout(
-                        ep.dial_profile,
-                        ep_return=ep.total_return,
-                        disc_return=_discounted_return(ep.rew, args.gamma),
+                        prof_name,
+                        ep_return=mean_ret,
+                        disc_return=mean_disc,
                         breakthrough=bt,
-                        pred_q0=pred_q0,
-                        behavioral_dist=bdist,
+                        pred_q0=float(pred_q0_list[idx_r]),
+                        behavioral_dist=float(bdist_list[idx_r]),
                         arrival_err=arr_err,
                         frontier_mu_drop=mu_drop,
                         frontier_sigma_drop=sig_drop,
                     )
+            t_feas = time.perf_counter() - t_feas0
 
             # ---------------------------------------------------------------
             # 5. Strategy Critic (Q): Unfrozen in Stage 1+ (Baseline N_Q, recency window)
             # ---------------------------------------------------------------
+            t_critic0 = time.perf_counter()
             critic_stats: dict[str, float] = {}
             if stage >= 1 and len(buffer.get_recent_macro_transitions()) >= 4:
                 for _ in range(n_q):
@@ -1214,10 +1237,12 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                     nn.utils.clip_grad_norm_(critic.members.parameters(), 5.0)
                     optimizers["critic"].step()
                     critic.soft_update_target(tau=args.critic_target_tau)
+            t_critic = time.perf_counter() - t_critic0
 
             # ---------------------------------------------------------------
             # 6. Strategy Architect (A_phi): Unfrozen in Stage 2 (Slowest: 1-5 steps << N_Q)
             # ---------------------------------------------------------------
+            t_arch0 = time.perf_counter()
             arch_stats: dict[str, float] = {}
             if stage >= 2:
                 elite_params_arch = elites.params_tensor(device=device)
@@ -1244,14 +1269,15 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                     a_loss.backward()
                     nn.utils.clip_grad_norm_(architect.parameters(), 5.0)
                     optimizers["architect"].step()
+            t_arch = time.perf_counter() - t_arch0
 
             # ---------------------------------------------------------------
             # 7. External Deterministic Evaluation & Atomic Full-State Checkpointing
             # ---------------------------------------------------------------
+            t_eval0 = time.perf_counter()
             eval_stats: dict[str, float] = {}
             is_last_cycle = (cycle == int(args.total_cycles) - 1)
             if (args.eval_every > 0 and ((cycle + 1) % int(args.eval_every) == 0 or is_last_cycle)):
-                # Evaluate best empirical elite (or Architect exploit sample in Stage 2 if no elite yet)
                 if elites.best is not None:
                     eval_fp = torch.from_numpy(elites.best.flat_params)
                 else:
@@ -1293,51 +1319,9 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                             train_env=train_env,
                         ),
                     )
+            t_eval = time.perf_counter() - t_eval0
 
-            cycle_dt = time.time() - c_t0
-            prof_summary = telemetry.summarize()
-            cycle_rets = [ep.total_return for ep, _, _, _ in cycle_rollouts]
-            rec = {
-                "cycle": int(cycle),
-                "stage": int(stage),
-                "total_env_steps": int(total_env_steps),
-                "episodes": int(buffer.num_episodes),
-                "wm_frozen": bool(wm_frozen),
-                "cycle_sec": round(cycle_dt, 3),
-                "cycle_ret_mean": float(np.mean(cycle_rets)) if cycle_rets else float("nan"),
-                "cycle_ret_max": float(np.max(cycle_rets)) if cycle_rets else float("nan"),
-                "best_elite_ret": float(elites.best.empirical_return) if elites.best else float("nan"),
-                "best_eval_return": float(best_eval_return) if best_eval_return > -1e18 else float("nan"),
-                "wm": wm_stats,
-                "lift": lift_stats,
-                "skill": skill_stats,
-                "feas": feas_stats,
-                "critic": critic_stats,
-                "architect": arch_stats,
-                "eval": eval_stats,
-                "profiles": prof_summary,
-            }
-            with open(metrics_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(rec) + "\n")
-            last_summary = rec
-
-            # Compact single-line progress summary
-            eval_str = (
-                f" | EVAL mean={eval_stats['eval_mean']:.1f} iqm={eval_stats['eval_iqm']:.1f}"
-                if eval_stats
-                else ""
-            )
-            print(
-                f"[c={cycle:03d} S{stage} steps={total_env_steps:7d} {cycle_dt:5.1f}s] "
-                f"ret={rec['cycle_ret_mean']:7.1f} elite={rec['best_elite_ret']:7.1f} | "
-                f"sk_l={skill_stats.get('skill_loss', 0.0):.3f} lift={lift_stats.get('lift_mean', 0.0):+.2f} "
-                f"arr={feas_stats.get('feas_true_mean', 0.0):.3f} "
-                f"q_td={critic_stats.get('q_td_mae', 0.0):.2f} "
-                f"J={arch_stats.get('arch_J', 0.0):.2f}{eval_str}",
-                flush=True,
-            )
-
-            # Save atomic full-state checkpoint on schedule or final cycle
+            t_ckpt0 = time.perf_counter()
             if (args.ckpt_every > 0 and ((cycle + 1) % int(args.ckpt_every) == 0 or is_last_cycle)):
                 save_checkpoint_atomic(
                     latest_ckpt_path,
@@ -1362,6 +1346,66 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                         train_env=train_env,
                     ),
                 )
+            t_ckpt = time.perf_counter() - t_ckpt0
+
+            cycle_dt = time.perf_counter() - c_t0
+            cycle_env_steps = total_env_steps - steps_before_cycle
+            timing = {
+                "rollout": round(t_rollout, 3),
+                "wm": round(t_wm, 3),
+                "skill": round(t_skill, 3),
+                "feas": round(t_feas, 3),
+                "critic": round(t_critic, 3),
+                "arch": round(t_arch, 3),
+                "eval": round(t_eval, 3),
+                "ckpt": round(t_ckpt, 3),
+                "cycle_env_steps": int(cycle_env_steps),
+                "steps_per_sec": round(cycle_env_steps / max(cycle_dt, 1e-6), 1),
+            }
+            prof_summary = telemetry.summarize()
+            cycle_rets = [float(np.mean([ep.total_return for ep in g[0]])) for g in policy_groups]
+            rec = {
+                "cycle": int(cycle),
+                "stage": int(stage),
+                "total_env_steps": int(total_env_steps),
+                "episodes": int(buffer.num_episodes),
+                "policies_per_cycle": len(policy_groups),
+                "wm_frozen": bool(wm_frozen),
+                "cycle_sec": round(cycle_dt, 3),
+                "timing": timing,
+                "cycle_ret_mean": float(np.mean(cycle_rets)) if cycle_rets else float("nan"),
+                "cycle_ret_max": float(np.max(cycle_rets)) if cycle_rets else float("nan"),
+                "best_elite_ret": float(elites.best.empirical_return) if elites.best else float("nan"),
+                "best_eval_return": float(best_eval_return) if best_eval_return > -1e18 else float("nan"),
+                "wm": wm_stats,
+                "lift": lift_stats,
+                "skill": skill_stats,
+                "feas": feas_stats,
+                "critic": critic_stats,
+                "architect": arch_stats,
+                "eval": eval_stats,
+                "profiles": prof_summary,
+            }
+            with open(metrics_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec) + "\n")
+            last_summary = rec
+
+            # Compact single-line progress + timing profile summary
+            eval_str = (
+                f" | EVAL mean={eval_stats['eval_mean']:.1f} iqm={eval_stats['eval_iqm']:.1f}"
+                if eval_stats
+                else ""
+            )
+            print(
+                f"[c={cycle:03d} S{stage} steps={total_env_steps:7d} {cycle_dt:5.1f}s "
+                f"(r={t_rollout:.1f} w={t_wm:.1f} s={t_skill:.1f} q={t_critic:.1f} a={t_arch:.1f})] "
+                f"ret={rec['cycle_ret_mean']:7.1f} elite={rec['best_elite_ret']:7.1f} | "
+                f"sk_l={skill_stats.get('skill_loss', 0.0):.3f} lift={lift_stats.get('lift_mean', 0.0):+.2f} "
+                f"arr={feas_stats.get('feas_true_mean', 0.0):.3f} "
+                f"q_td={critic_stats.get('q_td_mae', 0.0):.2f} "
+                f"J={arch_stats.get('arch_J', 0.0):.2f}{eval_str}",
+                flush=True,
+            )
 
         summary_path = os.path.join(args.out_dir, "summary.json")
         summary_out = {

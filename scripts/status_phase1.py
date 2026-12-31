@@ -36,11 +36,21 @@ def summarize_run(run_dir: str) -> None:
 
     print(
         f"=== {run_dir} | c={last['cycle']} S{last['stage']} steps={last['total_env_steps']} "
-        f"med={sec_med:.1f}s/c | bestEval={best_eval:.1f} "
+        f"pol/c={last.get('policies_per_cycle', '?')} med={sec_med:.1f}s/c | bestEval={best_eval:.1f} "
         f"lastEval={last_eval.get('eval_mean', float('nan')):.1f} "
         f"iqm={last_eval.get('eval_iqm', float('nan')):.1f} "
         f"elite={last.get('best_elite_ret', float('nan')):.1f} ==="
     )
+    timed = [r["timing"] for r in rows if r.get("timing")]
+    if timed:
+        def _med(k: str) -> float:
+            vals = sorted(t.get(k, 0.0) for t in timed)
+            return vals[len(vals) // 2]
+        print(
+            f"  timing(med s): roll={_med('rollout'):.2f} wm={_med('wm'):.2f} skill={_med('skill'):.2f} "
+            f"feas={_med('feas'):.2f} critic={_med('critic'):.2f} arch={_med('arch'):.2f} "
+            f"eval={_med('eval'):.2f} ckpt={_med('ckpt'):.2f} | steps/s={_med('steps_per_sec'):.0f}"
+        )
     print(
         f"  skill_loss={last.get('skill', {}).get('skill_loss', float('nan')):.3f} "
         f"lift_mean={last.get('lift', {}).get('lift_mean', float('nan')):+.3f} "
