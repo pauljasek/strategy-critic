@@ -406,6 +406,51 @@ class MoPJEPAWorldModel(nn.Module):
         c_hat = torch.sigmoid(self.cont_head(torch.cat([e_next, d_t], dim=-1))).squeeze(-1)
         return e_next, h_next, z_next, c_hat
 
+    def imagine_step_full(
+        self,
+        e_t: torch.Tensor,
+        h_t: torch.Tensor,
+        z_t: torch.Tensor,
+        a_t: torch.Tensor,
+        *,
+        mode_sampling: str = "soft",
+        detach_gru_action: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Full imagined step returning `(e_next, h_next, z_next, r_hat, c_hat, wm_unc)`.
+
+        `wm_unc` is the differentiable RMS disagreement across the K MoP-JEPA predictors
+        (World-Model Curiosity signal sigma_WM).
+        """
+        d_t = self.dyn_mlp(torch.cat([z_t, a_t], dim=-1))
+        e_modes, r_logits = self.predict_modes(e_t, d_t)  # [B, K, d_e], [B, K]
+        probs = F.softmax(r_logits, dim=-1)
+
+        if mode_sampling == "categorical":
+            idx = torch.multinomial(probs, num_samples=1).squeeze(-1)
+            e_next = e_modes[torch.arange(e_t.shape[0], device=e_t.device), idx]
+        elif mode_sampling == "argmax":
+            idx = r_logits.argmax(dim=-1)
+            e_next = e_modes[torch.arange(e_t.shape[0], device=e_t.device), idx]
+        elif mode_sampling == "soft":
+            e_next = (e_modes * probs.unsqueeze(-1)).sum(dim=-2)
+        else:
+            raise ValueError(f"Unsupported mode_sampling '{mode_sampling}'.")
+
+        # Predictor epistemic disagreement across the K MoP heads
+        if e_modes.shape[-2] > 1:
+            wm_unc = torch.sqrt(e_modes.var(dim=-2, unbiased=False).sum(dim=-1) + 1e-6)
+        else:
+            wm_unc = torch.zeros(e_t.shape[0], device=e_t.device, dtype=e_t.dtype)
+
+        a_for_gru = a_t.detach() if detach_gru_action else a_t
+        h_next = self.gru_ema(torch.cat([e_next, a_for_gru], dim=-1), h_t)
+        m_next = torch.tanh(self.m_proj_ema(h_next))
+        z_next = torch.cat([e_next, m_next], dim=-1)
+        rh_in = torch.cat([e_next, d_t], dim=-1)
+        r_hat = self.rew_head(rh_in).squeeze(-1)
+        c_hat = torch.sigmoid(self.cont_head(rh_in)).squeeze(-1)
+        return e_next, h_next, z_next, r_hat, c_hat, wm_unc
+
 
 def _gru_warm_mask(is_first: torch.Tensor, warmup: int = 4) -> torch.Tensor:
     B, T = is_first.shape
@@ -921,4 +966,147 @@ class Phase1ReplayBuffer:
             "z_next": torch.from_numpy(z_next).to(dev),
             "done": torch.from_numpy(done).to(dev),
             "steps_taken": torch.from_numpy(steps_taken).to(dev),
+        }
+
+    def sample_flat_macro_transitions(
+        self,
+        batch_size: int,
+        rng: np.random.Generator,
+        *,
+        recency_episodes: int | None = None,
+        device: torch.device | str = "cpu",
+    ) -> dict[str, torch.Tensor]:
+        """Sample flat real k-step MacroTransitions for training the Jumpy Macro Predictor."""
+        transitions = self.get_recent_macro_transitions(recency_episodes=recency_episodes)
+        if not transitions:
+            raise RuntimeError("No macro transitions stored yet.")
+        idx = rng.integers(0, len(transitions), size=int(batch_size))
+        z_tau = np.stack([transitions[int(i)].z_tau for i in idx], axis=0)
+        dz_tau = np.stack([transitions[int(i)].dz_tau for i in idx], axis=0)
+        z_next = np.stack([transitions[int(i)].z_next for i in idx], axis=0)
+        r_k = np.array([transitions[int(i)].r_k for i in idx], dtype=np.float32)
+        done = np.array([transitions[int(i)].done for i in idx], dtype=np.float32)
+        steps_taken = np.array([float(transitions[int(i)].steps_taken) for i in idx], dtype=np.float32)
+        dev = torch.device(device)
+        return {
+            "z_tau": torch.from_numpy(z_tau).to(dev),
+            "dz_tau": torch.from_numpy(dz_tau).to(dev),
+            "z_next": torch.from_numpy(z_next).to(dev),
+            "r_k": torch.from_numpy(r_k).to(dev),
+            "done": torch.from_numpy(done).to(dev),
+            "steps_taken": torch.from_numpy(steps_taken).to(dev),
+        }
+
+    def sample_crash_rewind_states(
+        self,
+        num_states: int,
+        rng: np.random.Generator,
+        *,
+        rewind_window: int = 16,
+        crash_frac: float = 0.35,
+        recency_episodes: int | None = None,
+        device: torch.device | str = "cpu",
+    ) -> torch.Tensor:
+        """Mix replay states with Crash-Rewound states shortly before real failures (`ep.done[-1] > 0.5`).
+
+        Enables imagined branching shortly before real crashes to test alternative recovery paths.
+        Falls back cleanly to uniform recent states if no terminated episodes exist yet.
+        """
+        win = self.episodes[-int(recency_episodes) :] if recency_episodes else self.episodes
+        if not win:
+            raise RuntimeError("No episodes in replay buffer.")
+        crash_eps = [e for e in win if e.length >= 2 and float(e.done[-1]) > 0.5]
+        n_crash = int(round(int(num_states) * float(crash_frac))) if crash_eps else 0
+        n_uniform = int(num_states) - n_crash
+
+        d_z = win[0].z.shape[1]
+        parts: list[np.ndarray] = []
+        if n_uniform > 0:
+            u_out = np.empty((n_uniform, d_z), dtype=np.float32)
+            ep_idx = rng.integers(0, len(win), size=n_uniform)
+            for i, ei in enumerate(ep_idx):
+                ep = win[int(ei)]
+                u_out[i] = ep.z[int(rng.integers(0, ep.length))]
+            parts.append(u_out)
+
+        if n_crash > 0:
+            c_out = np.empty((n_crash, d_z), dtype=np.float32)
+            ep_idx = rng.integers(0, len(crash_eps), size=n_crash)
+            w_rew = max(2, int(rewind_window))
+            for i, ei in enumerate(ep_idx):
+                ep = crash_eps[int(ei)]
+                lo = max(0, ep.length - w_rew)
+                hi = max(lo + 1, ep.length - 1)
+                t = int(rng.integers(lo, hi))
+                c_out[i] = ep.z[t]
+            parts.append(c_out)
+
+        out = np.concatenate(parts, axis=0) if len(parts) > 1 else parts[0]
+        return torch.from_numpy(out).to(torch.device(device))
+
+    def sample_crash_rewind_sequences(
+        self,
+        batch_size: int,
+        seq_len: int,
+        rng: np.random.Generator,
+        *,
+        rewind_window: int = 16,
+        crash_frac: float = 0.35,
+        device: torch.device | str = "cpu",
+    ) -> dict[str, torch.Tensor]:
+        """Sample sequence prefixes whose end states include `crash_frac` pre-crash rewind anchors."""
+        valid = [e for e in self.episodes if e.length >= 2]
+        if not valid:
+            raise RuntimeError("No valid episodes for sequence sampling.")
+        crash_eps = [e for e in valid if float(e.done[-1]) > 0.5]
+        n_crash = int(round(int(batch_size) * float(crash_frac))) if crash_eps else 0
+        n_uniform = int(batch_size) - n_crash
+
+        if n_crash <= 0:
+            return self.sample_wm_sequences(batch_size, seq_len, rng, device=device)
+
+        base = self.sample_wm_sequences(max(1, n_uniform), seq_len, rng, device="cpu") if n_uniform > 0 else None
+        d_obs = valid[0].obs.shape[1]
+        d_act = valid[0].act_vec.shape[1]
+        L = int(seq_len)
+        obs_c = np.zeros((n_crash, L, d_obs), dtype=np.float32)
+        act_c = np.zeros((n_crash, L, d_act), dtype=np.float32)
+        rew_c = np.zeros((n_crash, L), dtype=np.float32)
+        cont_c = np.ones((n_crash, L), dtype=np.float32)
+        first_c = np.zeros((n_crash, L), dtype=np.float32)
+
+        w_rew = max(2, int(rewind_window))
+        ep_idx = rng.integers(0, len(crash_eps), size=n_crash)
+        for i, ei in enumerate(ep_idx):
+            ep = crash_eps[int(ei)]
+            T = ep.length
+            lo = max(0, T - w_rew)
+            hi = max(lo + 1, T - 1)
+            end_t = int(rng.integers(lo, hi))  # anchor step shortly before crash
+            start = max(0, end_t - L + 1)
+            take = end_t - start + 1
+            pad = L - take
+            obs_c[i, pad:] = ep.obs[start : end_t + 1]
+            act_c[i, pad:] = ep.act_vec[start : end_t + 1]
+            rew_c[i, pad:] = ep.rew[start : end_t + 1]
+            cont_c[i, pad:] = 1.0 - ep.done[start : end_t + 1]
+            first_c[i, pad] = 1.0
+            if pad > 0:
+                first_c[i, :pad] = 1.0
+
+        dev = torch.device(device)
+        if base is None:
+            return {
+                "obs": torch.from_numpy(obs_c).to(dev),
+                "act": torch.from_numpy(act_c).to(dev),
+                "rew": torch.from_numpy(rew_c).to(dev),
+                "cont": torch.from_numpy(cont_c).to(dev),
+                "is_first": torch.from_numpy(first_c).to(dev),
+            }
+        return {
+            "obs": torch.cat([base["obs"], torch.from_numpy(obs_c)], dim=0).to(dev),
+            "act": torch.cat([base["act"], torch.from_numpy(act_c)], dim=0).to(dev),
+            "rew": torch.cat([base["rew"], torch.from_numpy(rew_c)], dim=0).to(dev),
+            "cont": torch.cat([base["cont"], torch.from_numpy(cont_c)], dim=0).to(dev),
+            "is_first": torch.cat([base["is_first"], torch.from_numpy(first_c)], dim=0).to(dev),
         }

@@ -60,6 +60,13 @@ def summarize_run(run_dir: str) -> None:
             + (f" bp={imag['imag_bp_loss']:.3f}" if "imag_bp_loss" in imag else "")
             + ")"
         )
+    jumpy = last.get("jumpy", {})
+    if jumpy:
+        imag_str += (
+            f" | jumpy(z_l2={jumpy.get('jumpy_z_l2', float('nan')):.2f} "
+            f"r_mae={jumpy.get('jumpy_r_mae', float('nan')):.2f} "
+            f"sig={jumpy.get('jumpy_sigma_wm', float('nan')):.2f})"
+        )
     print(
         f"  skill_loss={last.get('skill', {}).get('skill_loss', float('nan')):.3f} "
         f"lift_mean={last.get('lift', {}).get('lift_mean', float('nan')):+.3f} "

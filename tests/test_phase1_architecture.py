@@ -551,3 +551,153 @@ def test_mop_jepa_skill_imagination_hindsight_and_backprop_hard_boundary():
     assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in skill.parameters())
     assert all(p.grad is None for p in wm.parameters()), "Imagined backprop leaked gradient into wm!"
 
+
+def test_jumpy_rehearsal_coverage_screening_and_curiosity():
+    """Verify JumpyMacroPredictor, Strategy Rehearsal, Trajectory-Level Diversity (permutation-safe),
+    World-Model Curiosity (sigma_WM), Candidate Screening, and Critic Weight Coverage."""
+    from wm_acceleration import (
+        JumpyMacroPredictor,
+        compute_architect_rehearsal_loss,
+        compute_critic_weight_coverage_loss,
+        compute_trajectory_diversity,
+        screen_strategy_candidates,
+    )
+
+    torch.manual_seed(17)
+    d_z = 12
+    spec = build_strategy_spec(d_z=d_z, hidden_dim=16)
+    jumpy = JumpyMacroPredictor(d_z=d_z, num_members=3, hidden_dim=32, r_max=6.0)
+    critic = Phase1StrategyCriticEnsemble(
+        graph_spec=spec, d_z=d_z, num_members=2, d_model=16, num_layers=1, num_heads=2, q_hidden_dim=32
+    )
+    feas = FeasibilityEnsemble(d_z=d_z, num_members=2, hidden_dim=32, r_max=6.0)
+    arch = StrategyArchitect(graph_spec=spec, seed_dim=16, hidden_dim=64)
+
+    # 1. JumpyMacroPredictor loss & gradient
+    z_tau = torch.randn(16, d_z)
+    dz_tau = torch.randn(16, d_z)
+    z_next = z_tau + 0.3 * dz_tau
+    r_k = torch.randn(16)
+    done = torch.zeros(16)
+    j_loss, j_st = jumpy.loss(z_tau, dz_tau, z_next, r_k, done)
+    assert torch.isfinite(j_loss) and "jumpy_sigma_wm" in j_st
+    j_loss.backward()
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in jumpy.parameters())
+
+    # 2. Trajectory-Level Diversity is invariant to raw weight permutation (zero permutation cheating!)
+    fp = sample_random_strategy_params(spec)
+    fp_perm = _permute_strategy_hidden(fp, spec, 1, torch.randperm(16))
+    z_st = torch.randn(6, d_z)
+    with torch.no_grad():
+        from wm_acceleration import rehearse_strategies_jumpy
+
+        r1 = rehearse_strategies_jumpy(fp.unsqueeze(0), spec, jumpy, critic, z_st, horizon=2)
+        r2 = rehearse_strategies_jumpy(fp_perm.unsqueeze(0), spec, jumpy, critic, z_st, horizon=2)
+        div_cheat = compute_trajectory_diversity(r2["z_traj"], r1["z_traj"], r_k=4.0)
+    assert float(div_cheat.item()) < 1e-3, f"Trajectory diversity cheated by permutation: {div_cheat.item()}"
+
+    # 3. Architect Rehearsal + Traj Diversity + WM Curiosity flows grads ONLY to Architect
+    for mod in (jumpy, critic, feas):
+        for p in mod.parameters():
+            p.grad = None
+    for p in arch.parameters():
+        p.grad = None
+    a_loss, a_st = compute_architect_rehearsal_loss(
+        arch,
+        jumpy,
+        critic,
+        feas,
+        z_st,
+        elite_params=fp.unsqueeze(0),
+        batch_per_profile=1,
+        horizon=2,
+        wm_curiosity_scale=0.3,
+        use_traj_diversity=True,
+    )
+    assert torch.isfinite(a_loss) and "arch_sigma_wm" in a_st
+    a_loss.backward()
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in arch.parameters())
+    assert all(p.grad is None for p in jumpy.parameters())
+    assert all(p.grad is None for p in critic.parameters())
+    assert all(p.grad is None for p in feas.parameters())
+
+    # 4. Candidate Screening returns exact requested count & dial IDs
+    sel_fp, sel_dials = screen_strategy_candidates(
+        arch, jumpy, critic, feas, z_st, rollouts_per_profile=2, candidate_mult=3, elite_params=fp.unsqueeze(0)
+    )
+    assert sel_fp.shape == (10, spec.total_params) and len(sel_dials) == 10
+
+    # 5. Critic Weight Coverage loss flows grads into Critic members ONLY
+    for p in critic.parameters():
+        p.grad = None
+    cov_loss, cov_st = compute_critic_weight_coverage_loss(
+        critic, jumpy, arch, z_st, num_strategies=4, horizon=2, elite_params=fp.unsqueeze(0)
+    )
+    assert torch.isfinite(cov_loss) and "cov_q_loss" in cov_st
+    cov_loss.backward()
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in critic.members.parameters())
+    assert all(p.grad is None for p in jumpy.parameters())
+
+
+def test_phase1_jumpy_rehearsal_bit_exact_resume(tmp_path):
+    """Verify bit-exact full-state checkpoint resume when Jumpy Rehearsal + Screening + Coverage are ON."""
+    dir_full = str(tmp_path / "j_full")
+    dir_part = str(tmp_path / "j_part")
+    base_args = [
+        "--env", "CartPole-v1",
+        "--max-episode-steps", "30",
+        "--seed", "19",
+        "--d-e", "12",
+        "--d-m", "4",
+        "--d-h", "24",
+        "--n-modes", "2",
+        "--wm-seq-len", "8",
+        "--wm-batch-size", "4",
+        "--macro-k", "4",
+        "--k-max", "6",
+        "--skill-hidden", "24",
+        "--skill-batch-size", "16",
+        "--feas-members", "2",
+        "--feas-batch-size", "8",
+        "--strategy-hidden", "12",
+        "--critic-members", "2",
+        "--critic-d-model", "16",
+        "--critic-layers", "1",
+        "--critic-heads", "2",
+        "--critic-q-hidden", "24",
+        "--critic-strategies-per-batch", "2",
+        "--critic-trans-per-strategy", "4",
+        "--arch-seed-dim", "12",
+        "--arch-hidden", "32",
+        "--arch-states", "6",
+        "--arch-batch-per-profile", "1",
+        "--seed-random-episodes", "3",
+        "--stage0-cycles", "1",
+        "--stage1-cycles", "1",
+        "--rollouts-per-profile", "1",
+        "--n-q", "2",
+        "--skill-ratio", "2.0",
+        "--wm-stage0-steps", "2",
+        "--arch-steps", "1",
+        "--wm-rehearsal-horizon", "2",
+        "--screen-candidates-mult", "2",
+        "--critic-coverage-weight", "0.2",
+        "--wm-curiosity-scale", "0.2",
+        "--eval-every", "4",
+        "--eval-episodes", "2",
+        "--ckpt-every", "2",
+    ]
+    s_full = train_phase1(base_args + ["--total-cycles", "4", "--out-dir", dir_full])
+    train_phase1(base_args + ["--total-cycles", "2", "--out-dir", dir_part])
+    s_res = train_phase1(
+        ["--resume-ckpt", os.path.join(dir_part, "latest.pt"), "--total-cycles", "4", "--out-dir", dir_part, "--eval-every", "4", "--ckpt-every", "2"]
+    )
+    assert s_full["total_env_steps"] == s_res["total_env_steps"]
+    assert s_full["best_eval_return"] == pytest.approx(s_res["best_eval_return"], abs=1e-5)
+    ck_a = torch.load(os.path.join(dir_full, "latest.pt"), map_location="cpu", weights_only=False)
+    ck_b = torch.load(os.path.join(dir_part, "latest.pt"), map_location="cpu", weights_only=False)
+    assert "jumpy" in ck_a["models"] and "jumpy" in ck_b["models"]
+    for k in ck_a["models"]["jumpy"]:
+        assert torch.allclose(ck_a["models"]["jumpy"][k].float(), ck_b["models"]["jumpy"][k].float(), atol=1e-5)
+
+

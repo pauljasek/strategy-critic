@@ -71,6 +71,12 @@ from skill_layer import (
     rollout_imagined_skill_branches,
     sample_hindsight_batch,
 )
+from wm_acceleration import (
+    JumpyMacroPredictor,
+    compute_architect_rehearsal_loss,
+    compute_critic_weight_coverage_loss,
+    screen_strategy_candidates,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -469,6 +475,7 @@ def build_checkpoint_payload(
     feas: FeasibilityEnsemble,
     critic: Phase1StrategyCriticEnsemble,
     architect: StrategyArchitect,
+    jumpy: JumpyMacroPredictor | None = None,
     optimizers: dict[str, torch.optim.Optimizer],
     buffer: Phase1ReplayBuffer,
     elites: EliteArchive,
@@ -476,6 +483,16 @@ def build_checkpoint_payload(
     np_rng: np.random.Generator,
     train_env,
 ) -> dict[str, Any]:
+    models_sd: dict[str, Any] = {
+        "wm": wm.state_dict(),
+        "skill": skill.state_dict(),
+        "lift": lift.state_dict(),
+        "feas": feas.state_dict(),
+        "critic": critic.state_dict(),
+        "architect": architect.state_dict(),
+    }
+    if jumpy is not None:
+        models_sd["jumpy"] = jumpy.state_dict()
     return {
         "format_version": 1,
         "config": dict(config),
@@ -486,14 +503,7 @@ def build_checkpoint_payload(
         "best_eval_return": float(best_eval_return),
         "last_wm_dyn": float(last_wm_dyn),
         "r_k_calibrated": bool(r_k_calibrated),
-        "models": {
-            "wm": wm.state_dict(),
-            "skill": skill.state_dict(),
-            "lift": lift.state_dict(),
-            "feas": feas.state_dict(),
-            "critic": critic.state_dict(),
-            "architect": architect.state_dict(),
-        },
+        "models": models_sd,
         "optimizers": {k: opt.state_dict() for k, opt in optimizers.items()},
         "buffer": {
             "max_episodes": buffer.max_episodes,
@@ -524,6 +534,7 @@ def restore_checkpoint_payload(
     feas: FeasibilityEnsemble,
     critic: Phase1StrategyCriticEnsemble,
     architect: StrategyArchitect,
+    jumpy: JumpyMacroPredictor | None = None,
     optimizers: dict[str, torch.optim.Optimizer],
     buffer: Phase1ReplayBuffer,
     elites: EliteArchive,
@@ -539,6 +550,8 @@ def restore_checkpoint_payload(
     feas.load_state_dict(ckpt["models"]["feas"])
     critic.load_state_dict(ckpt["models"]["critic"])
     architect.load_state_dict(ckpt["models"]["architect"])
+    if jumpy is not None and "jumpy" in ckpt["models"]:
+        jumpy.load_state_dict(ckpt["models"]["jumpy"])
 
     for k, opt in optimizers.items():
         if k in ckpt["optimizers"]:
@@ -720,6 +733,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--arch-skill-scale", type=float, default=0.5, help="Q-scale-normalized skill dial weight")
     p.add_argument("--arch-div-scale", type=float, default=0.5, help="Q-scale-normalized output-space diversity dial weight")
 
+    # General World-Model (MoP-JEPA / Jumpy Macro) Accelerations (all 1-flag ablatable, default OFF)
+    p.add_argument("--wm-rehearsal-horizon", type=int, default=0, help="Jumpy macro rehearsal horizon H for Architect (0 = single-step Q)")
+    p.add_argument("--screen-candidates-mult", type=int, default=1, help="Rehearsal candidate screening multiplier per profile (1 = off)")
+    p.add_argument("--critic-coverage-weight", type=float, default=0.0, help="Auxiliary Critic Q weight-coverage imagined TD weight (0 = off)")
+    p.add_argument("--critic-coverage-every", type=int, default=4, help="Run Critic weight-coverage auxiliary step every N critic steps")
+    p.add_argument("--wm-curiosity-scale", type=float, default=0.0, help="World-Model Curiosity (sigma_WM) scale for exploratory profiles (0 = off)")
+    p.add_argument("--traj-diversity", action="store_true", default=True, help="Use trajectory-level diversity over imagined z_{1:H} during rehearsal")
+    p.add_argument("--no-traj-diversity", action="store_false", dest="traj_diversity")
+    p.add_argument("--jumpy-members", type=int, default=3)
+    p.add_argument("--jumpy-lr", type=float, default=5e-4)
+    p.add_argument("--jumpy-batch-size", type=int, default=128)
+
     # Staged Warmup & Cadence Ratios
     p.add_argument("--total-cycles", type=int, default=100)
     p.add_argument("--stage0-cycles", type=int, default=10, help="Seed & motor warmup cycles")
@@ -861,6 +886,23 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
         max_bias=args.strategy_max_bias,
     ).to(device)
 
+    use_jumpy = (
+        int(getattr(args, "wm_rehearsal_horizon", 0)) > 0
+        or int(getattr(args, "screen_candidates_mult", 1)) > 1
+        or float(getattr(args, "critic_coverage_weight", 0.0)) > 0.0
+        or float(getattr(args, "wm_curiosity_scale", 0.0)) > 0.0
+    )
+    jumpy: JumpyMacroPredictor | None = (
+        JumpyMacroPredictor(
+            d_z=d_z,
+            num_members=int(getattr(args, "jumpy_members", 3)),
+            hidden_dim=args.skill_hidden,
+            r_max=args.r_max,
+        ).to(device)
+        if use_jumpy
+        else None
+    )
+
     optimizers: dict[str, torch.optim.Optimizer] = {
         "wm": torch.optim.Adam(wm.trainable_parameters(), lr=args.wm_lr),
         "skill": torch.optim.Adam(skill.parameters(), lr=args.skill_lr),
@@ -869,6 +911,10 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
         "critic": torch.optim.Adam(critic.members.parameters(), lr=args.critic_lr),
         "architect": torch.optim.Adam(architect.parameters(), lr=args.arch_lr),
     }
+    if jumpy is not None:
+        optimizers["jumpy"] = torch.optim.Adam(
+            jumpy.parameters(), lr=float(getattr(args, "jumpy_lr", 5e-4))
+        )
 
     buffer = Phase1ReplayBuffer(
         max_episodes=args.max_episodes,
@@ -894,6 +940,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
             feas=feas,
             critic=critic,
             architect=architect,
+            jumpy=jumpy,
             optimizers=optimizers,
             buffer=buffer,
             elites=elites,
@@ -1009,6 +1056,8 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                     critic.r_k = args.r_k
                     skill.r_max = args.r_max
                     feas.r_max = args.r_max
+                    if jumpy is not None:
+                        jumpy.r_max = args.r_max
                     print(
                         f"[Phase1] Auto-calibrated r_k={args.r_k:.2f}, r_max={args.r_max:.2f} "
                         f"(from real {k_step}-step latent p90 over {len(dk_all)} transitions)",
@@ -1056,12 +1105,40 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                     policy_groups.append((eps_p, fp, sid, prof_name))
             else:
                 # Stage 2: Fixed rollout split across the 5 Phase 1 dial profiles
-                dial_ids_cycle: list[int] = []
-                for prof in DIAL_PROFILES:
-                    for _ in range(max(1, int(args.rollouts_per_profile))):
-                        dial_ids_cycle.append(prof.index)
-                with torch.no_grad():
-                    synth_params = architect.sample_strategies(dial_ids_cycle, device=device)  # [B, P]
+                screen_mult = int(getattr(args, "screen_candidates_mult", 1))
+                if jumpy is not None and screen_mult > 1:
+                    z_scr = buffer.sample_recent_states(
+                        min(24, max(8, args.arch_states)),
+                        np_rng,
+                        recency_episodes=args.critic_recency_episodes,
+                        device=device,
+                    )
+                    synth_params, dial_ids_cycle = screen_strategy_candidates(
+                        architect,
+                        jumpy,
+                        critic,
+                        feas,
+                        z_scr,
+                        rollouts_per_profile=max(1, int(args.rollouts_per_profile)),
+                        candidate_mult=screen_mult,
+                        elite_params=elites.params_tensor(device=device),
+                        horizon=max(1, int(getattr(args, "wm_rehearsal_horizon", 2))),
+                        macro_k=args.macro_k,
+                        r_k=args.r_k,
+                        gamma=args.gamma,
+                        sigma_q_clip=args.arch_sigma_q_clip,
+                        skill_weight_scale=args.arch_skill_scale,
+                        div_weight_scale=args.arch_div_scale,
+                        wm_curiosity_scale=float(getattr(args, "wm_curiosity_scale", 0.0)),
+                        use_traj_diversity=bool(getattr(args, "traj_diversity", True)),
+                    )
+                else:
+                    dial_ids_cycle = []
+                    for prof in DIAL_PROFILES:
+                        for _ in range(max(1, int(args.rollouts_per_profile))):
+                            dial_ids_cycle.append(prof.index)
+                    with torch.no_grad():
+                        synth_params = architect.sample_strategies(dial_ids_cycle, device=device)  # [B, P]
 
                 for bi, did in enumerate(dial_ids_cycle):
                     prof = DIAL_PROFILES[did]
@@ -1338,12 +1415,37 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
             t_feas = time.perf_counter() - t_feas0
 
             # ---------------------------------------------------------------
+            # 4b. Optional Jumpy Macro Predictor: trained STRICTLY on real MacroTransitions
+            # ---------------------------------------------------------------
+            jumpy_stats: dict[str, float] = {}
+            if jumpy is not None and len(buffer.get_recent_macro_transitions()) >= 8:
+                j_bs = int(getattr(args, "jumpy_batch_size", 128))
+                for _ in range(n_q):
+                    jb = buffer.sample_flat_macro_transitions(
+                        j_bs,
+                        np_rng,
+                        recency_episodes=args.critic_recency_episodes,
+                        device=device,
+                    )
+                    optimizers["jumpy"].zero_grad(set_to_none=True)
+                    j_loss, jumpy_stats = jumpy.loss(
+                        jb["z_tau"], jb["dz_tau"], jb["z_next"], jb["r_k"], jb["done"]
+                    )
+                    j_loss.backward()
+                    nn.utils.clip_grad_norm_(jumpy.parameters(), 5.0)
+                    optimizers["jumpy"].step()
+
+            # ---------------------------------------------------------------
             # 5. Strategy Critic (Q): Unfrozen in Stage 1+ (Baseline N_Q, recency window)
+            #    Optional Critic Weight Coverage mixes varied imagined MLPs WITH real replay
             # ---------------------------------------------------------------
             t_critic0 = time.perf_counter()
             critic_stats: dict[str, float] = {}
+            cov_w = float(getattr(args, "critic_coverage_weight", 0.0))
+            cov_every = max(1, int(getattr(args, "critic_coverage_every", 4)))
             if stage >= 1 and len(buffer.get_recent_macro_transitions()) >= 4:
-                for _ in range(n_q):
+                elite_params_cov = elites.params_tensor(device=device) if (jumpy is not None and cov_w > 0.0) else None
+                for q_step in range(n_q):
                     cb = buffer.sample_macro_batch(
                         args.critic_strategies_per_batch,
                         args.critic_trans_per_strategy,
@@ -1362,6 +1464,30 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                         cb["steps_taken"],
                         gamma=args.gamma,
                     )
+                    if jumpy is not None and cov_w > 0.0 and (q_step % cov_every == 0):
+                        z_cov = buffer.sample_recent_states(
+                            max(4, args.critic_trans_per_strategy // 2),
+                            np_rng,
+                            recency_episodes=args.critic_recency_episodes,
+                            device=device,
+                        )
+                        cov_loss, cov_st = compute_critic_weight_coverage_loss(
+                            critic,
+                            jumpy,
+                            architect,
+                            z_cov,
+                            num_strategies=args.critic_strategies_per_batch,
+                            horizon=max(1, int(getattr(args, "wm_rehearsal_horizon", 2))),
+                            macro_k=args.macro_k,
+                            r_k=args.r_k,
+                            gamma=args.gamma,
+                            elite_params=elite_params_cov,
+                            max_row_norm=args.strategy_max_row_norm,
+                            max_bias=args.strategy_max_bias,
+                            rng=np_rng,
+                        )
+                        q_loss = q_loss + cov_w * cov_loss
+                        critic_stats.update(cov_st)
                     q_loss.backward()
                     nn.utils.clip_grad_norm_(critic.members.parameters(), 5.0)
                     optimizers["critic"].step()
@@ -1373,6 +1499,8 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
             # ---------------------------------------------------------------
             t_arch0 = time.perf_counter()
             arch_stats: dict[str, float] = {}
+            reh_h = int(getattr(args, "wm_rehearsal_horizon", 0))
+            wm_cur_scale = float(getattr(args, "wm_curiosity_scale", 0.0))
             if stage >= 2:
                 elite_params_arch = elites.params_tensor(device=device)
                 for _ in range(arch_steps):
@@ -1383,18 +1511,38 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                         device=device,
                     )
                     optimizers["architect"].zero_grad(set_to_none=True)
-                    a_loss, arch_stats = compute_architect_loss(
-                        architect,
-                        critic,
-                        feas,
-                        z_arch,
-                        elite_params=elite_params_arch,
-                        batch_per_profile=args.arch_batch_per_profile,
-                        r_k=args.r_k,
-                        sigma_q_clip=args.arch_sigma_q_clip,
-                        skill_weight_scale=args.arch_skill_scale,
-                        div_weight_scale=args.arch_div_scale,
-                    )
+                    if jumpy is not None and (reh_h > 0 or wm_cur_scale > 0.0):
+                        a_loss, arch_stats = compute_architect_rehearsal_loss(
+                            architect,
+                            jumpy,
+                            critic,
+                            feas,
+                            z_arch,
+                            elite_params=elite_params_arch,
+                            batch_per_profile=args.arch_batch_per_profile,
+                            horizon=max(1, reh_h),
+                            macro_k=args.macro_k,
+                            r_k=args.r_k,
+                            gamma=args.gamma,
+                            sigma_q_clip=args.arch_sigma_q_clip,
+                            skill_weight_scale=args.arch_skill_scale,
+                            div_weight_scale=args.arch_div_scale,
+                            wm_curiosity_scale=wm_cur_scale,
+                            use_traj_diversity=bool(getattr(args, "traj_diversity", True)),
+                        )
+                    else:
+                        a_loss, arch_stats = compute_architect_loss(
+                            architect,
+                            critic,
+                            feas,
+                            z_arch,
+                            elite_params=elite_params_arch,
+                            batch_per_profile=args.arch_batch_per_profile,
+                            r_k=args.r_k,
+                            sigma_q_clip=args.arch_sigma_q_clip,
+                            skill_weight_scale=args.arch_skill_scale,
+                            div_weight_scale=args.arch_div_scale,
+                        )
                     a_loss.backward()
                     nn.utils.clip_grad_norm_(architect.parameters(), 5.0)
                     optimizers["architect"].step()
@@ -1442,6 +1590,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                             feas=feas,
                             critic=critic,
                             architect=architect,
+                            jumpy=jumpy,
                             optimizers=optimizers,
                             buffer=buffer,
                             elites=elites,
@@ -1471,6 +1620,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                         feas=feas,
                         critic=critic,
                         architect=architect,
+                        jumpy=jumpy,
                         optimizers=optimizers,
                         buffer=buffer,
                         elites=elites,
@@ -1511,6 +1661,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                 "best_elite_ret": float(elites.best.empirical_return) if elites.best else float("nan"),
                 "best_eval_return": float(best_eval_return) if best_eval_return > -1e18 else float("nan"),
                 "wm": wm_stats,
+                "jumpy": jumpy_stats,
                 "lift": lift_stats,
                 "skill": skill_stats,
                 "imag": imag_stats,
