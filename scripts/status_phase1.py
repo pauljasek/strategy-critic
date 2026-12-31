@@ -34,12 +34,25 @@ def summarize_run(run_dir: str) -> None:
     best_eval = last.get("best_eval_return", float("nan"))
     sec_med = sorted(r.get("cycle_sec", 0.0) for r in rows)[len(rows) // 2]
 
+    gen_str = ""
+    if "eval_gen_mean" in last_eval:
+        gen_str = (
+            f" gen={last_eval['eval_gen_mean']:.1f}±{last_eval.get('eval_gen_pol_std', float('nan')):.1f}"
+        )
+    dial_str = f"({last_eval['eval_selected_dial']})" if "eval_selected_dial" in last_eval else ""
+    elite_v = last.get("best_elite_ret", float("nan"))
+    tail_str = (
+        f"elite={elite_v:.1f}"
+        if (isinstance(elite_v, (int, float)) and elite_v == elite_v)
+        else f"maxRet={last.get('cycle_ret_max', float('nan')):.1f}"
+    )
+
     print(
         f"=== {run_dir} | c={last['cycle']} S{last['stage']} steps={last['total_env_steps']} "
         f"pol/c={last.get('policies_per_cycle', '?')} med={sec_med:.1f}s/c | bestEval={best_eval:.1f} "
-        f"lastEval={last_eval.get('eval_mean', float('nan')):.1f} "
-        f"iqm={last_eval.get('eval_iqm', float('nan')):.1f} "
-        f"elite={last.get('best_elite_ret', float('nan')):.1f} ==="
+        f"lastEval={last_eval.get('eval_mean', float('nan')):.1f}{dial_str} "
+        f"iqm={last_eval.get('eval_iqm', float('nan')):.1f}{gen_str} "
+        f"{tail_str} ==="
     )
     timed = [r["timing"] for r in rows if r.get("timing")]
     if timed:
@@ -62,10 +75,14 @@ def summarize_run(run_dir: str) -> None:
         )
     jumpy = last.get("jumpy", {})
     if jumpy:
+        tr_s = ""
+        if "jumpy_trusted" in jumpy:
+            tr_s = " trust=ON" if jumpy["jumpy_trusted"] > 0.5 else " trust=OFF"
+        rrel_s = f" r_rel={jumpy['jumpy_r_rel_err']:.2f}" if "jumpy_r_rel_err" in jumpy else ""
         imag_str += (
             f" | jumpy(z_l2={jumpy.get('jumpy_z_l2', float('nan')):.2f} "
-            f"r_mae={jumpy.get('jumpy_r_mae', float('nan')):.2f} "
-            f"sig={jumpy.get('jumpy_sigma_wm', float('nan')):.2f})"
+            f"r_mae={jumpy.get('jumpy_r_mae', float('nan')):.2f}{rrel_s} "
+            f"sig={jumpy.get('jumpy_sigma_wm', float('nan')):.2f}{tr_s})"
         )
     print(
         f"  skill_loss={last.get('skill', {}).get('skill_loss', float('nan')):.3f} "

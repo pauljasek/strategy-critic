@@ -783,8 +783,16 @@ class Phase1ReplayBuffer:
         seq_len: int,
         rng: np.random.Generator,
         device: torch.device | str = "cpu",
+        *,
+        recency_episodes: int | None = None,
+        recency_frac: float = 0.5,
     ) -> dict[str, torch.Tensor]:
-        """Sample fixed-length sequence chunks for MoP-JEPA updates."""
+        """Sample fixed-length sequence chunks for MoP-JEPA updates.
+
+        When `recency_episodes` is provided and the buffer has grown beyond it, mixes
+        `recency_frac` sequences from recent episodes (so MoP-JEPA stays accurate on newly
+        discovered good states) with `1 - recency_frac` from full replay (preventing forgetting).
+        """
         valid_eps = [e for e in self.episodes if e.length >= 2]
         if not valid_eps:
             raise RuntimeError("Replay buffer has no episodes with length >= 2 for MoP-JEPA sampling.")
@@ -799,7 +807,16 @@ class Phase1ReplayBuffer:
         cont_b = np.ones((batch_size, L), dtype=np.float32)
         is_first_b = np.zeros((batch_size, L), dtype=np.float32)
 
-        ep_indices = rng.integers(0, len(valid_eps), size=batch_size)
+        n_valid = len(valid_eps)
+        if recency_episodes is not None and int(recency_episodes) > 0 and n_valid > int(recency_episodes) and recency_frac > 0.0:
+            n_rec = int(round(batch_size * float(np.clip(recency_frac, 0.0, 1.0))))
+            n_all = batch_size - n_rec
+            rec_start = n_valid - int(recency_episodes)
+            idx_rec = rng.integers(rec_start, n_valid, size=n_rec) if n_rec > 0 else np.empty(0, dtype=np.int64)
+            idx_all = rng.integers(0, n_valid, size=n_all) if n_all > 0 else np.empty(0, dtype=np.int64)
+            ep_indices = np.concatenate([idx_rec, idx_all], axis=0)
+        else:
+            ep_indices = rng.integers(0, n_valid, size=batch_size)
         for i, ei in enumerate(ep_indices):
             ep = valid_eps[int(ei)]
             T = ep.length

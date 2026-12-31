@@ -468,6 +468,8 @@ def build_checkpoint_payload(
     wm_frozen: bool,
     best_eval_return: float,
     last_wm_dyn: float = float("inf"),
+    last_jumpy_r_rel: float = float("inf"),
+    last_jumpy_z_rel: float = float("inf"),
     r_k_calibrated: bool = False,
     wm: MoPJEPAWorldModel,
     skill: SkillController,
@@ -502,6 +504,8 @@ def build_checkpoint_payload(
         "wm_frozen": bool(wm_frozen),
         "best_eval_return": float(best_eval_return),
         "last_wm_dyn": float(last_wm_dyn),
+        "last_jumpy_r_rel": float(last_jumpy_r_rel),
+        "last_jumpy_z_rel": float(last_jumpy_z_rel),
         "r_k_calibrated": bool(r_k_calibrated),
         "models": models_sd,
         "optimizers": {k: opt.state_dict() for k, opt in optimizers.items()},
@@ -582,6 +586,8 @@ def restore_checkpoint_payload(
         "wm_frozen": bool(ckpt.get("wm_frozen", False)),
         "best_eval_return": float(ckpt["best_eval_return"]),
         "last_wm_dyn": float(ckpt.get("last_wm_dyn", float("inf"))),
+        "last_jumpy_r_rel": float(ckpt.get("last_jumpy_r_rel", float("inf"))),
+        "last_jumpy_z_rel": float(ckpt.get("last_jumpy_z_rel", float("inf"))),
         "r_k_calibrated": bool(ckpt.get("r_k_calibrated", False)),
     }
 
@@ -643,6 +649,146 @@ def evaluate_phase1(
     }
 
 
+@torch.no_grad()
+def evaluate_phase1_fresh(
+    eval_env,
+    env_spec: dict[str, Any],
+    wm: MoPJEPAWorldModel,
+    skill: SkillController,
+    critic: Phase1StrategyCriticEnsemble,
+    feas: FeasibilityEnsemble,
+    architect: StrategyArchitect,
+    buffer: Phase1ReplayBuffer,
+    strategy_spec,
+    *,
+    cycle: int = 0,
+    num_episodes: int = 16,
+    eval_candidates: int = 16,
+    eval_skill_pen: float = 0.5,
+    eval_gen_policies: int = 4,
+    eval_gen_episodes: int = 4,
+    eval_gen_dial: str = "exploit",
+    recency_episodes: int = 600,
+    arch_states: int = 32,
+    base_seed: int = 10000,
+    macro_k: int = 8,
+    r_k: float = 2.0,
+    gamma: float = 0.99,
+    device: torch.device | str = "cpu",
+) -> dict[str, Any]:
+    """Option A fresh Architect evaluation (zero EliteArchive dependency, isolated RNG).
+
+    1. Primary deployment eval (`eval_mean`, used for `best.pt`):
+       Synthesize `eval_candidates` fresh policies (50% `exploit`, 50% `safe-feasible`),
+       pick top-1 via conservative Critic + Feasibility score on recent replay states,
+       and evaluate that policy for `num_episodes` fixed-seed deterministic episodes.
+    2. Secondary generator consistency check (`eval_gen_*`):
+       Evaluate `eval_gen_policies` fresh `eval_gen_dial` policies x `eval_gen_episodes`
+       episodes each (default 4 x 4 = 16 eps) to track raw Architect quality & `pol_std`.
+    """
+    dev = torch.device(device)
+    eval_seed = int(base_seed + (cycle + 1) * 997)
+    gen_rng = torch.Generator(device=dev).manual_seed(eval_seed)
+    np_eval_rng = np.random.default_rng(eval_seed)
+
+    k_cand = max(2, int(eval_candidates))
+    n_exp = k_cand // 2
+    n_safe = k_cand - n_exp
+    exp_id = DIAL_NAME_TO_PROFILE["exploit"].index
+    safe_id = DIAL_NAME_TO_PROFILE["safe-feasible"].index
+    cand_dials = [exp_id] * n_exp + [safe_id] * n_safe
+    cands = architect.sample_strategies(cand_dials, device=dev, rng=gen_rng)  # [K, P]
+
+    if buffer.num_episodes > 0 and k_cand > 1:
+        z_eval = buffer.sample_recent_states(
+            min(32, max(8, int(arch_states))),
+            np_eval_rng,
+            recency_episodes=recency_episodes,
+            device=dev,
+        )
+        M = z_eval.shape[0]
+        z_rep = z_eval.unsqueeze(0).expand(k_cand, M, -1)
+        mu_dz, _ = batched_strategy_dist(cands, strategy_spec, z_rep, r_k=r_k)
+        q_mean, q_std = critic.forward_mean_std(cands, z_rep, mu_dz, use_target=False)
+        q_m = q_mean.mean(dim=-1)
+        q_s = q_std.mean(dim=-1)
+        score = q_m - 0.25 * q_s
+        if float(eval_skill_pen) != 0.0:
+            z_flat = z_rep.reshape(k_cand * M, -1)
+            dz_flat = mu_dz.reshape(k_cand * M, -1)
+            mu_f, _ = feas.predict_mean_std(z_flat, z_flat + dz_flat)
+            mu_skill = mu_f.view(k_cand, M).mean(dim=-1) / max(float(r_k), 1e-3)
+            q_scale = torch.clamp(
+                q_m.std(unbiased=False),
+                min=max(0.1 * float(q_m.abs().mean().item()), 1.0),
+            )
+            score = score - float(eval_skill_pen) * q_scale * mu_skill
+        best_idx = int(torch.argmax(score).item())
+    else:
+        best_idx = 0
+
+    best_fp = cands[best_idx].detach().cpu()
+    selected_dial = "exploit" if best_idx < n_exp else "safe-feasible"
+
+    stats: dict[str, Any] = evaluate_phase1(
+        eval_env,
+        env_spec,
+        wm,
+        skill,
+        best_fp,
+        strategy_spec,
+        num_episodes=num_episodes,
+        base_seed=base_seed,
+        macro_k=macro_k,
+        r_k=r_k,
+        gamma=gamma,
+    )
+    stats["eval_selected_dial"] = selected_dial
+
+    n_gen_pol = int(eval_gen_policies)
+    n_gen_ep = int(eval_gen_episodes)
+    if n_gen_pol > 0 and n_gen_ep > 0:
+        gen_did = DIAL_NAME_TO_PROFILE.get(eval_gen_dial, DIAL_NAME_TO_PROFILE["exploit"]).index
+        gen_fps = architect.sample_strategies([gen_did] * n_gen_pol, device=dev, rng=gen_rng).detach().cpu()
+        per_pol_means: list[float] = []
+        all_gen_rets: list[float] = []
+        ep_idx = 0
+        for pi in range(n_gen_pol):
+            p_rets: list[float] = []
+            for _ in range(n_gen_ep):
+                ep = rollout_strategy_episode(
+                    eval_env,
+                    env_spec,
+                    wm,
+                    skill,
+                    gen_fps[pi],
+                    strategy_spec,
+                    strategy_id=-1,
+                    macro_k=macro_k,
+                    r_k=r_k,
+                    gamma=gamma,
+                    dial_profile="eval_gen",
+                    deterministic=True,
+                    eval_seed=int(base_seed + ep_idx),
+                )
+                p_rets.append(ep.total_return)
+                all_gen_rets.append(ep.total_return)
+                ep_idx += 1
+            per_pol_means.append(float(np.mean(p_rets)))
+        g_rets = np.asarray(all_gen_rets, dtype=np.float64)
+        gs = np.sort(g_rets)
+        gq1 = len(gs) // 4
+        gq3 = max(gq1 + 1, len(gs) - gq1)
+        stats["eval_gen_mean"] = float(g_rets.mean())
+        stats["eval_gen_iqm"] = float(gs[gq1:gq3].mean())
+        stats["eval_gen_std"] = float(g_rets.std(ddof=0))
+        stats["eval_gen_pol_std"] = float(np.std(per_pol_means))
+        stats["eval_gen_pol_min"] = float(np.min(per_pol_means))
+        stats["eval_gen_pol_max"] = float(np.max(per_pol_means))
+
+    return stats
+
+
 # ---------------------------------------------------------------------------
 # CLI & Main Staged Training Loop
 # ---------------------------------------------------------------------------
@@ -672,9 +818,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--wm-batch-size", type=int, default=32)
     p.add_argument("--wm-lr", type=float, default=3e-4)
     p.add_argument("--wm-ema-tau", type=float, default=0.995)
-    p.add_argument("--freeze-jepa-after-stage0", action="store_true", default=True)
+    p.add_argument("--freeze-jepa-after-stage0", action="store_true", default=False, help="Freeze MoP-JEPA after Stage 0 (default: OFF so WM adapts to newly discovered good states)")
     p.add_argument("--no-freeze-jepa-after-stage0", action="store_false", dest="freeze_jepa_after_stage0")
-    p.add_argument("--jepa-slow-steps", type=int, default=2, help="Slow MoP-JEPA steps per cycle if not frozen")
+    p.add_argument("--jepa-slow-steps", type=int, default=8, help="Slow MoP-JEPA steps per cycle after Stage 0")
+    p.add_argument("--wm-recency-frac", type=float, default=0.5, help="Fraction of MoP-JEPA batch sampled from recent episodes (balances new good states vs old replay)")
 
     # Node 1: Skill Layer & Feasibility Ensemble
     p.add_argument("--macro-k", type=int, default=8, help="Macro planning horizon k")
@@ -735,6 +882,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     # General World-Model (MoP-JEPA / Jumpy Macro) Accelerations (all 1-flag ablatable, default OFF)
     p.add_argument("--wm-rehearsal-horizon", type=int, default=0, help="Jumpy macro rehearsal horizon H for Architect (0 = single-step Q)")
+    p.add_argument("--wm-rehearsal-r-rel-thresh", type=float, default=0.35, help="Max dimensionless jumpy reward error r_mae/r_scale before exploiting jumpy (<=0 = no gate)")
+    p.add_argument("--wm-rehearsal-z-rel-thresh", type=float, default=0.65, help="Max dimensionless jumpy state error z_l2/step_norm before exploiting jumpy (<=0 = no gate)")
+    p.add_argument("--wm-rehearsal-min-stage2-cycles", type=int, default=5, help="Min real Stage-2 cycles before activating jumpy rehearsal/screening/coverage")
     p.add_argument("--screen-candidates-mult", type=int, default=1, help="Rehearsal candidate screening multiplier per profile (1 = off)")
     p.add_argument("--critic-coverage-weight", type=float, default=0.0, help="Auxiliary Critic Q weight-coverage imagined TD weight (0 = off)")
     p.add_argument("--critic-coverage-every", type=int, default=4, help="Run Critic weight-coverage auxiliary step every N critic steps")
@@ -747,6 +897,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     # Staged Warmup & Cadence Ratios
     p.add_argument("--total-cycles", type=int, default=100)
+    p.add_argument("--target-env-steps", type=int, default=0, help="Optional real env-step budget (0 = use --total-cycles only)")
     p.add_argument("--stage0-cycles", type=int, default=10, help="Seed & motor warmup cycles")
     p.add_argument("--stage1-cycles", type=int, default=10, help="Critic warmup cycles (A_phi frozen)")
     p.add_argument("--seed-random-episodes", type=int, default=24, help="Initial random-action seed episodes before Stage 0")
@@ -761,10 +912,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-episodes", type=int, default=4000)
     p.add_argument("--critic-recency-episodes", type=int, default=600)
     p.add_argument("--feas-recency-episodes", type=int, default=600)
+    p.add_argument("--use-elite-archive", action="store_true", default=False, help="Maintain EliteArchive for repulsion/eval (default: OFF, pure fresh Architect)")
+    p.add_argument("--no-elite-archive", action="store_false", dest="use_elite_archive")
     p.add_argument("--elite-archive-size", type=int, default=24)
     p.add_argument("--telemetry-window", type=int, default=100)
     p.add_argument("--eval-every", type=int, default=5)
     p.add_argument("--eval-episodes", type=int, default=16)
+    p.add_argument("--eval-mode", type=str, default="fresh", choices=["fresh", "elite"], help="Eval policy source: fresh Architect (Option A) or legacy elites.best")
+    p.add_argument("--eval-candidates", type=int, default=16, help="Fresh Architect candidates (50% exploit / 50% safe-feasible) Critic-screened for primary eval")
+    p.add_argument("--eval-skill-pen", type=float, default=0.5, help="Feasibility penalty weight used when Critic-screening fresh eval candidates")
+    p.add_argument("--eval-gen-policies", type=int, default=4, help="Number of fresh Architect policies for secondary generator consistency eval (0 = off)")
+    p.add_argument("--eval-gen-episodes", type=int, default=4, help="Deterministic episodes per policy in secondary generator eval")
+    p.add_argument("--eval-gen-dial", type=str, default="exploit", help="Dial profile for secondary generator consistency eval")
     p.add_argument("--ckpt-every", type=int, default=5)
     p.add_argument("--resume-ckpt", type=str, default=None, help="Path to full-state checkpoint to resume exactly")
     return p
@@ -788,9 +947,10 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
     if args.resume_ckpt is not None:
         loaded_ckpt = torch.load(args.resume_ckpt, map_location=args.device, weights_only=False)
         saved_cfg = dict(loaded_ckpt["config"])
-        # Allow extending total_cycles, out_dir, ckpt_every, eval_every, device, threads on resume
+        # Allow extending total_cycles, target_env_steps, out_dir, ckpt_every, eval_every, device, threads on resume
         keep_overrides = {
             "total_cycles": args.total_cycles,
+            "target_env_steps": args.target_env_steps,
             "out_dir": args.out_dir,
             "ckpt_every": args.ckpt_every,
             "eval_every": args.eval_every,
@@ -929,6 +1089,8 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
     wm_frozen = False
     best_eval_return = -float("inf")
     last_wm_dyn = float("inf")
+    last_jumpy_r_rel = float("inf")
+    last_jumpy_z_rel = float("inf")
     r_k_calibrated = False
 
     if loaded_ckpt is not None:
@@ -953,6 +1115,8 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
         wm_frozen = restored["wm_frozen"]
         best_eval_return = restored["best_eval_return"]
         last_wm_dyn = restored["last_wm_dyn"]
+        last_jumpy_r_rel = restored["last_jumpy_r_rel"]
+        last_jumpy_z_rel = restored["last_jumpy_z_rel"]
         r_k_calibrated = restored["r_k_calibrated"]
         print(
             f"[Phase1] Resumed from {args.resume_ckpt} at cycle={start_cycle}, "
@@ -1105,8 +1269,19 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                     policy_groups.append((eps_p, fp, sid, prof_name))
             else:
                 # Stage 2: Fixed rollout split across the 5 Phase 1 dial profiles
+                use_elite_archive = bool(getattr(args, "use_elite_archive", False))
+                stage2_age = max(0, cycle - (int(args.stage0_cycles) + int(args.stage1_cycles)))
+                min_s2 = int(getattr(args, "wm_rehearsal_min_stage2_cycles", 5))
+                r_rel_th = float(getattr(args, "wm_rehearsal_r_rel_thresh", 0.35))
+                z_rel_th = float(getattr(args, "wm_rehearsal_z_rel_thresh", 0.65))
+                jumpy_trusted_pre = (
+                    jumpy is not None
+                    and stage2_age >= min_s2
+                    and (r_rel_th <= 0.0 or last_jumpy_r_rel <= r_rel_th)
+                    and (z_rel_th <= 0.0 or last_jumpy_z_rel <= z_rel_th)
+                )
                 screen_mult = int(getattr(args, "screen_candidates_mult", 1))
-                if jumpy is not None and screen_mult > 1:
+                if jumpy_trusted_pre and screen_mult > 1:
                     z_scr = buffer.sample_recent_states(
                         min(24, max(8, args.arch_states)),
                         np_rng,
@@ -1121,7 +1296,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                         z_scr,
                         rollouts_per_profile=max(1, int(args.rollouts_per_profile)),
                         candidate_mult=screen_mult,
-                        elite_params=elites.params_tensor(device=device),
+                        elite_params=elites.params_tensor(device=device) if use_elite_archive else None,
                         horizon=max(1, int(getattr(args, "wm_rehearsal_horizon", 2))),
                         macro_k=args.macro_k,
                         r_k=args.r_k,
@@ -1166,13 +1341,14 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                     policy_groups.append((eps_p, fp, sid, prof.name))
 
             # Vectorized pre-update telemetry pass across all policies in one batch
+            use_elite_archive = bool(getattr(args, "use_elite_archive", False))
             shared_z = buffer.sample_recent_states(
                 min(32, max(8, args.arch_states)),
                 np_rng,
                 recency_episodes=args.critic_recency_episodes,
                 device=device,
             )
-            elite_params_t = elites.params_tensor(device=device)
+            elite_params_t = elites.params_tensor(device=device) if use_elite_archive else None
             all_fps = torch.stack([g[1] for g in policy_groups], dim=0).to(device)  # [B_p, P]
             z0_list = []
             dz0_list = []
@@ -1189,13 +1365,18 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
             with torch.no_grad():
                 q0_b, _ = critic.forward_mean_std(all_fps, z0_b, dz0_b)  # [B_p, 1]
                 pred_q0_list = q0_b.squeeze(-1).cpu().tolist()
-                if elite_params_t is not None:
-                    e_z = shared_z.unsqueeze(0).expand(elite_params_t.shape[0], -1, -1)
-                    elite_dz_shared, _ = batched_strategy_dist(elite_params_t, strategy_spec, e_z, r_k=args.r_k)
+                ref_params_t = elite_params_t
+                if ref_params_t is None:
+                    ref_idx = [i for i, g in enumerate(policy_groups) if g[3] in ("exploit", "safe-feasible")]
+                    if ref_idx:
+                        ref_params_t = all_fps[ref_idx]
+                if ref_params_t is not None and ref_params_t.shape[0] > 0:
+                    e_z = shared_z.unsqueeze(0).expand(ref_params_t.shape[0], -1, -1)
+                    ref_dz_shared, _ = batched_strategy_dist(ref_params_t, strategy_spec, e_z, r_k=args.r_k)
                     s_dz_all, _ = batched_strategy_dist(all_fps, strategy_spec, shared_z, r_k=args.r_k)
                     d_el = torch.sqrt(
-                        (s_dz_all.unsqueeze(1) - elite_dz_shared.unsqueeze(0)).pow(2).sum(dim=-1) + 1e-6
-                    )  # [B_p, E, M]
+                        (s_dz_all.unsqueeze(1) - ref_dz_shared.unsqueeze(0)).pow(2).sum(dim=-1) + 1e-6
+                    )  # [B_p, R, M]
                     bdist_list = d_el.mean(dim=-1).min(dim=-1).values.cpu().tolist()
                 else:
                     bdist_list = [0.0] * len(policy_groups)
@@ -1214,14 +1395,22 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
             t_rollout = time.perf_counter() - t_roll0
 
             # ---------------------------------------------------------------
-            # 2. MoP-JEPA Updates (Stage 0 full; Stage 1+ frozen or minimal slow rate)
+            # 2. MoP-JEPA Updates (Stage 0 full; Stage 1+ slow recency-mixed updates by default)
             # ---------------------------------------------------------------
             t_wm0 = time.perf_counter()
             wm_stats: dict[str, float] = {}
             wm_steps = int(args.wm_stage0_steps) if stage == 0 else (0 if wm_frozen else int(args.jepa_slow_steps))
+            wm_rec_frac = float(getattr(args, "wm_recency_frac", 0.5))
             if wm_steps > 0 and not wm.is_frozen:
                 for _ in range(wm_steps):
-                    seq_b = buffer.sample_wm_sequences(args.wm_batch_size, args.wm_seq_len, np_rng, device=device)
+                    seq_b = buffer.sample_wm_sequences(
+                        args.wm_batch_size,
+                        args.wm_seq_len,
+                        np_rng,
+                        device=device,
+                        recency_episodes=args.critic_recency_episodes,
+                        recency_frac=wm_rec_frac,
+                    )
                     optimizers["wm"].zero_grad(set_to_none=True)
                     wm_loss, wm_stats = compute_mop_jepa_loss(
                         wm,
@@ -1383,13 +1572,16 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                 for idx_r, (eps_p, fp, sid, prof_name) in enumerate(policy_groups):
                     mean_ret = float(np.mean([ep.total_return for ep in eps_p]))
                     mean_disc = float(np.mean([_discounted_return(ep.rew, args.gamma) for ep in eps_p]))
-                    bt = elites.try_insert(
-                        sid,
-                        fp.detach().cpu().numpy(),
-                        mean_ret,
-                        prof_name,
-                        cycle,
-                    )
+                    if use_elite_archive:
+                        bt = elites.try_insert(
+                            sid,
+                            fp.detach().cpu().numpy(),
+                            mean_ret,
+                            prof_name,
+                            cycle,
+                        )
+                    else:
+                        bt = False
                     mu_pre, sig_pre = pre_feas_preds[idx_r]
                     atts = [a for ep in eps_p for a in ep.attempts]
                     if atts:
@@ -1434,6 +1626,24 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                     j_loss.backward()
                     nn.utils.clip_grad_norm_(jumpy.parameters(), 5.0)
                     optimizers["jumpy"].step()
+                if "jumpy_r_rel_err" in jumpy_stats:
+                    last_jumpy_r_rel = float(jumpy_stats["jumpy_r_rel_err"])
+                if "jumpy_z_rel_err" in jumpy_stats:
+                    last_jumpy_z_rel = float(jumpy_stats["jumpy_z_rel_err"])
+
+            stage2_age = max(0, cycle - (int(args.stage0_cycles) + int(args.stage1_cycles)))
+            min_s2 = int(getattr(args, "wm_rehearsal_min_stage2_cycles", 5))
+            r_rel_th = float(getattr(args, "wm_rehearsal_r_rel_thresh", 0.35))
+            z_rel_th = float(getattr(args, "wm_rehearsal_z_rel_thresh", 0.65))
+            jumpy_trusted = (
+                jumpy is not None
+                and stage >= 2
+                and stage2_age >= min_s2
+                and (r_rel_th <= 0.0 or last_jumpy_r_rel <= r_rel_th)
+                and (z_rel_th <= 0.0 or last_jumpy_z_rel <= z_rel_th)
+            )
+            if jumpy_stats:
+                jumpy_stats["jumpy_trusted"] = 1.0 if jumpy_trusted else 0.0
 
             # ---------------------------------------------------------------
             # 5. Strategy Critic (Q): Unfrozen in Stage 1+ (Baseline N_Q, recency window)
@@ -1444,7 +1654,11 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
             cov_w = float(getattr(args, "critic_coverage_weight", 0.0))
             cov_every = max(1, int(getattr(args, "critic_coverage_every", 4)))
             if stage >= 1 and len(buffer.get_recent_macro_transitions()) >= 4:
-                elite_params_cov = elites.params_tensor(device=device) if (jumpy is not None and cov_w > 0.0) else None
+                elite_params_cov = (
+                    elites.params_tensor(device=device)
+                    if (use_elite_archive and jumpy_trusted and cov_w > 0.0)
+                    else None
+                )
                 for q_step in range(n_q):
                     cb = buffer.sample_macro_batch(
                         args.critic_strategies_per_batch,
@@ -1464,7 +1678,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                         cb["steps_taken"],
                         gamma=args.gamma,
                     )
-                    if jumpy is not None and cov_w > 0.0 and (q_step % cov_every == 0):
+                    if jumpy_trusted and cov_w > 0.0 and (q_step % cov_every == 0):
                         z_cov = buffer.sample_recent_states(
                             max(4, args.critic_trans_per_strategy // 2),
                             np_rng,
@@ -1502,7 +1716,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
             reh_h = int(getattr(args, "wm_rehearsal_horizon", 0))
             wm_cur_scale = float(getattr(args, "wm_curiosity_scale", 0.0))
             if stage >= 2:
-                elite_params_arch = elites.params_tensor(device=device)
+                elite_params_arch = elites.params_tensor(device=device) if use_elite_archive else None
                 for _ in range(arch_steps):
                     z_arch = buffer.sample_recent_states(
                         args.arch_states,
@@ -1511,7 +1725,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                         device=device,
                     )
                     optimizers["architect"].zero_grad(set_to_none=True)
-                    if jumpy is not None and (reh_h > 0 or wm_cur_scale > 0.0):
+                    if jumpy_trusted and (reh_h > 0 or wm_cur_scale > 0.0):
                         a_loss, arch_stats = compute_architect_rehearsal_loss(
                             architect,
                             jumpy,
@@ -1552,25 +1766,52 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
             # 7. External Deterministic Evaluation & Atomic Full-State Checkpointing
             # ---------------------------------------------------------------
             t_eval0 = time.perf_counter()
-            eval_stats: dict[str, float] = {}
-            is_last_cycle = (cycle == int(args.total_cycles) - 1)
+            eval_stats: dict[str, Any] = {}
+            target_env_steps = int(getattr(args, "target_env_steps", 0))
+            is_last_cycle = (cycle == int(args.total_cycles) - 1) or (
+                target_env_steps > 0 and total_env_steps >= target_env_steps
+            )
+            eval_mode = str(getattr(args, "eval_mode", "fresh"))
             if (args.eval_every > 0 and ((cycle + 1) % int(args.eval_every) == 0 or is_last_cycle)):
-                if elites.best is not None:
+                if eval_mode == "elite" and elites.best is not None:
                     eval_fp = torch.from_numpy(elites.best.flat_params)
+                    eval_stats = evaluate_phase1(
+                        eval_env,
+                        env_spec,
+                        wm,
+                        skill,
+                        eval_fp,
+                        strategy_spec,
+                        num_episodes=args.eval_episodes,
+                        macro_k=args.macro_k,
+                        r_k=args.r_k,
+                        gamma=args.gamma,
+                    )
                 else:
-                    eval_fp = architect.sample_strategies([DIAL_NAME_TO_PROFILE["exploit"].index], device=device)[0].cpu()
-                eval_stats = evaluate_phase1(
-                    eval_env,
-                    env_spec,
-                    wm,
-                    skill,
-                    eval_fp,
-                    strategy_spec,
-                    num_episodes=args.eval_episodes,
-                    macro_k=args.macro_k,
-                    r_k=args.r_k,
-                    gamma=args.gamma,
-                )
+                    eval_stats = evaluate_phase1_fresh(
+                        eval_env,
+                        env_spec,
+                        wm,
+                        skill,
+                        critic,
+                        feas,
+                        architect,
+                        buffer,
+                        strategy_spec,
+                        cycle=cycle,
+                        num_episodes=args.eval_episodes,
+                        eval_candidates=int(getattr(args, "eval_candidates", 16)),
+                        eval_skill_pen=float(getattr(args, "eval_skill_pen", 0.5)),
+                        eval_gen_policies=int(getattr(args, "eval_gen_policies", 4)),
+                        eval_gen_episodes=int(getattr(args, "eval_gen_episodes", 4)),
+                        eval_gen_dial=str(getattr(args, "eval_gen_dial", "exploit")),
+                        recency_episodes=args.critic_recency_episodes,
+                        arch_states=args.arch_states,
+                        macro_k=args.macro_k,
+                        r_k=args.r_k,
+                        gamma=args.gamma,
+                        device=device,
+                    )
                 if eval_stats["eval_mean"] > best_eval_return:
                     best_eval_return = eval_stats["eval_mean"]
                     save_checkpoint_atomic(
@@ -1583,6 +1824,8 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                             wm_frozen=wm_frozen,
                             best_eval_return=best_eval_return,
                             last_wm_dyn=last_wm_dyn,
+                            last_jumpy_r_rel=last_jumpy_r_rel,
+                            last_jumpy_z_rel=last_jumpy_z_rel,
                             r_k_calibrated=r_k_calibrated,
                             wm=wm,
                             skill=skill,
@@ -1613,6 +1856,8 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                         wm_frozen=wm_frozen,
                         best_eval_return=best_eval_return,
                         last_wm_dyn=last_wm_dyn,
+                        last_jumpy_r_rel=last_jumpy_r_rel,
+                        last_jumpy_z_rel=last_jumpy_z_rel,
                         r_k_calibrated=r_k_calibrated,
                         wm=wm,
                         skill=skill,
@@ -1676,21 +1921,32 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
             last_summary = rec
 
             # Compact single-line progress + timing profile summary
-            eval_str = (
-                f" | EVAL mean={eval_stats['eval_mean']:.1f} iqm={eval_stats['eval_iqm']:.1f}"
-                if eval_stats
-                else ""
+            if eval_stats:
+                gen_str = (
+                    f" gen={eval_stats['eval_gen_mean']:.1f}±{eval_stats['eval_gen_pol_std']:.1f}"
+                    if "eval_gen_mean" in eval_stats
+                    else ""
+                )
+                eval_str = f" | EVAL mean={eval_stats['eval_mean']:.1f} iqm={eval_stats['eval_iqm']:.1f}{gen_str}"
+            else:
+                eval_str = ""
+            top_str = (
+                f"elite={rec['best_elite_ret']:7.1f}"
+                if use_elite_archive
+                else f"max={rec['cycle_ret_max']:7.1f}"
             )
             print(
                 f"[c={cycle:03d} S{stage} steps={total_env_steps:7d} {cycle_dt:5.1f}s "
                 f"(r={t_rollout:.1f} w={t_wm:.1f} s={t_skill:.1f} q={t_critic:.1f} a={t_arch:.1f})] "
-                f"ret={rec['cycle_ret_mean']:7.1f} elite={rec['best_elite_ret']:7.1f} | "
+                f"ret={rec['cycle_ret_mean']:7.1f} {top_str} | "
                 f"sk_l={skill_stats.get('skill_loss', 0.0):.3f} lift={lift_stats.get('lift_mean', 0.0):+.2f} "
                 f"arr={feas_stats.get('feas_true_mean', 0.0):.3f} "
                 f"q_td={critic_stats.get('q_td_mae', 0.0):.2f} "
                 f"J={arch_stats.get('arch_J', 0.0):.2f}{eval_str}",
                 flush=True,
             )
+            if is_last_cycle:
+                break
 
         summary_path = os.path.join(args.out_dir, "summary.json")
         summary_out = {

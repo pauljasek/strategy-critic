@@ -692,16 +692,17 @@ def compute_architect_loss(
     with torch.no_grad():
         if elite_params is not None and elite_params.shape[0] > 0:
             e_z = z_states.unsqueeze(0).expand(elite_params.shape[0], M, -1)
-            elite_dz, _ = batched_strategy_dist(elite_params.to(device), architect.graph_spec, e_z, r_k=r_k)
+            ref_dz, _ = batched_strategy_dist(elite_params.to(device), architect.graph_spec, e_z, r_k=r_k)
         else:
-            elite_dz = None
+            ref_idx = [i for i, p in enumerate(profile_objs) if p.name in ("exploit", "safe-feasible")]
+            ref_dz = mu_dz[ref_idx].detach() if ref_idx else None
         # Detached scale factor adapts auxiliary dials cleanly across all env return magnitudes
         q_scale = torch.maximum(
             q_mean_b.std(unbiased=False),
             0.1 * q_mean_b.abs().mean(),
         ).clamp(min=1.0)
 
-    div_b = compute_output_space_diversity(mu_dz, elite_dz, r_k=r_k)  # [B]
+    div_b = compute_output_space_diversity(mu_dz, ref_dz, r_k=r_k)  # [B]
 
     beta_vec = torch.tensor([p.beta_q for p in profile_objs], device=device, dtype=z_states.dtype)
     l_skill_vec = torch.tensor([p.lambda_skill for p in profile_objs], device=device, dtype=z_states.dtype)

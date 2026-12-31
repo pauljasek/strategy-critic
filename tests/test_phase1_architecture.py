@@ -377,6 +377,9 @@ def test_phase1_staged_training_and_bit_exact_resume(tmp_path):
         "--wm-stage0-steps", "2",
         "--arch-steps", "1",
         "--rollouts-per-profile", "1",
+        "--use-elite-archive",
+        "--freeze-jepa-after-stage0",
+        "--eval-mode", "elite",
         "--eval-every", "5",
         "--eval-episodes", "2",
         "--ckpt-every", "3",
@@ -680,24 +683,92 @@ def test_phase1_jumpy_rehearsal_bit_exact_resume(tmp_path):
         "--wm-stage0-steps", "2",
         "--arch-steps", "1",
         "--wm-rehearsal-horizon", "2",
+        "--wm-rehearsal-min-stage2-cycles", "0",
+        "--wm-rehearsal-r-rel-thresh", "0.0",
+        "--wm-rehearsal-z-rel-thresh", "0.0",
         "--screen-candidates-mult", "2",
         "--critic-coverage-weight", "0.2",
         "--wm-curiosity-scale", "0.2",
-        "--eval-every", "4",
+        "--eval-every", "2",
         "--eval-episodes", "2",
+        "--eval-candidates", "4",
+        "--eval-gen-policies", "2",
+        "--eval-gen-episodes", "2",
         "--ckpt-every", "2",
     ]
     s_full = train_phase1(base_args + ["--total-cycles", "4", "--out-dir", dir_full])
     train_phase1(base_args + ["--total-cycles", "2", "--out-dir", dir_part])
     s_res = train_phase1(
-        ["--resume-ckpt", os.path.join(dir_part, "latest.pt"), "--total-cycles", "4", "--out-dir", dir_part, "--eval-every", "4", "--ckpt-every", "2"]
+        ["--resume-ckpt", os.path.join(dir_part, "latest.pt"), "--total-cycles", "4", "--out-dir", dir_part, "--eval-every", "2", "--ckpt-every", "2"]
     )
     assert s_full["total_env_steps"] == s_res["total_env_steps"]
     assert s_full["best_eval_return"] == pytest.approx(s_res["best_eval_return"], abs=1e-5)
+    # Option A defaults: archive-free (no elites maintained), fresh eval populates gen metrics & selected dial
+    assert s_full["best_elite_return"] is None
+    last_ev = s_full["last_cycle"]["eval"]
+    assert "eval_gen_mean" in last_ev and "eval_gen_pol_std" in last_ev
+    assert last_ev["eval_selected_dial"] in ("exploit", "safe-feasible")
+    assert s_full["last_cycle"]["jumpy"]["jumpy_trusted"] == 1.0
     ck_a = torch.load(os.path.join(dir_full, "latest.pt"), map_location="cpu", weights_only=False)
     ck_b = torch.load(os.path.join(dir_part, "latest.pt"), map_location="cpu", weights_only=False)
     assert "jumpy" in ck_a["models"] and "jumpy" in ck_b["models"]
+    assert ck_a["elites"]["entries"] == [] and ck_b["elites"]["entries"] == []
     for k in ck_a["models"]["jumpy"]:
         assert torch.allclose(ck_a["models"]["jumpy"][k].float(), ck_b["models"]["jumpy"][k].float(), atol=1e-5)
+
+
+def test_phase1_jumpy_trust_gate_blocks_premature_exploitation(tmp_path):
+    """Verify Jumpy trust gate prevents Architect/Critic from exploiting an uncalibrated WM early."""
+    out_dir = str(tmp_path / "gated")
+    summary = train_phase1([
+        "--env", "CartPole-v1",
+        "--max-episode-steps", "25",
+        "--seed", "23",
+        "--d-e", "12",
+        "--d-m", "4",
+        "--d-h", "24",
+        "--n-modes", "2",
+        "--wm-seq-len", "8",
+        "--wm-batch-size", "4",
+        "--macro-k", "4",
+        "--k-max", "6",
+        "--skill-hidden", "24",
+        "--skill-batch-size", "16",
+        "--feas-members", "2",
+        "--feas-batch-size", "8",
+        "--strategy-hidden", "12",
+        "--critic-members", "2",
+        "--critic-d-model", "16",
+        "--critic-layers", "1",
+        "--critic-heads", "2",
+        "--critic-q-hidden", "24",
+        "--critic-strategies-per-batch", "2",
+        "--critic-trans-per-strategy", "4",
+        "--arch-seed-dim", "12",
+        "--arch-hidden", "32",
+        "--arch-states", "6",
+        "--arch-batch-per-profile", "1",
+        "--seed-random-episodes", "3",
+        "--stage0-cycles", "1",
+        "--stage1-cycles", "1",
+        "--total-cycles", "3",
+        "--rollouts-per-profile", "1",
+        "--n-q", "2",
+        "--skill-ratio", "2.0",
+        "--wm-stage0-steps", "2",
+        "--arch-steps", "1",
+        "--wm-rehearsal-horizon", "2",
+        "--wm-rehearsal-min-stage2-cycles", "5",
+        "--eval-every", "3",
+        "--eval-episodes", "2",
+        "--eval-candidates", "4",
+        "--eval-gen-policies", "2",
+        "--eval-gen-episodes", "1",
+        "--out-dir", out_dir,
+    ])
+    assert summary["last_cycle"]["jumpy"]["jumpy_trusted"] == 0.0
+    assert "jumpy_r_rel_err" in summary["last_cycle"]["jumpy"]
+    assert "jumpy_z_rel_err" in summary["last_cycle"]["jumpy"]
+
 
 

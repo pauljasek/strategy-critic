@@ -167,13 +167,17 @@ class JumpyMacroPredictor(nn.Module):
             z_mean = z_all.mean(dim=-2)
             r_mean = r_all.mean(dim=-1)
             z_err_l2 = torch.linalg.vector_norm(z_mean - z_next_tgt, ord=2, dim=-1).mean()
+            step_norm = torch.linalg.vector_norm(z_next_tgt - z_tau, ord=2, dim=-1).mean().clamp(min=1e-3)
             r_mae = (r_mean - r_k_tgt).abs().mean()
+            r_scale = torch.maximum(r_k_tgt.std(unbiased=False), r_k_tgt.abs().mean()).clamp(min=1.0)
             sig_wm = torch.sqrt(z_all.var(dim=-2, unbiased=False).sum(dim=-1) + 1e-6).mean()
             stats = {
                 "jumpy_loss": float(total.item()),
                 "jumpy_z_mse": float(l_z.item()),
                 "jumpy_z_l2": float(z_err_l2.item()),
+                "jumpy_z_rel_err": float((z_err_l2 / step_norm).item()),
                 "jumpy_r_mae": float(r_mae.item()),
+                "jumpy_r_rel_err": float((r_mae / r_scale).item()),
                 "jumpy_c_bce": float(l_c.item()),
                 "jumpy_sigma_wm": float(sig_wm.item()),
             }
@@ -467,8 +471,8 @@ def compute_architect_rehearsal_loss(
             0.1 * g_hat_b.abs().mean(),
         ).clamp(min=1.0)
 
-        elite_z_traj = None
-        elite_dz = None
+        ref_z_traj = None
+        ref_dz = None
         if elite_params is not None and elite_params.shape[0] > 0:
             ep_dev = elite_params.to(device)
             if use_traj_diversity:
@@ -479,17 +483,24 @@ def compute_architect_rehearsal_loss(
                     e_next, _, _, _ = jumpy.predict(e_cur, e_dz)
                     e_list.append(e_next)
                     e_cur = e_next
-                elite_z_traj = torch.stack(e_list, dim=1)  # [E, H, M, d_z]
+                ref_z_traj = torch.stack(e_list, dim=1)  # [E, H, M, d_z]
             else:
                 e_z = z_states.unsqueeze(0).expand(ep_dev.shape[0], M, -1)
-                elite_dz, _ = batched_strategy_dist(ep_dev, architect.graph_spec, e_z, r_k=r_k)
+                ref_dz, _ = batched_strategy_dist(ep_dev, architect.graph_spec, e_z, r_k=r_k)
+        else:
+            ref_idx = [i for i, p in enumerate(profile_objs) if p.name in ("exploit", "safe-feasible")]
+            if ref_idx:
+                if use_traj_diversity:
+                    ref_z_traj = reh["z_traj"][ref_idx].detach()
+                else:
+                    ref_dz = dz0[ref_idx].detach()
 
     if use_traj_diversity:
-        div_b = compute_trajectory_diversity(reh["z_traj"], elite_z_traj, r_k=r_k)
+        div_b = compute_trajectory_diversity(reh["z_traj"], ref_z_traj, r_k=r_k)
     else:
         from phase1_strategy import compute_output_space_diversity
 
-        div_b = compute_output_space_diversity(dz0, elite_dz, r_k=r_k)
+        div_b = compute_output_space_diversity(dz0, ref_dz, r_k=r_k)
 
     beta_vec = torch.tensor([p.beta_q for p in profile_objs], device=device, dtype=z_states.dtype)
     l_skill_vec = torch.tensor([p.lambda_skill for p in profile_objs], device=device, dtype=z_states.dtype)
@@ -603,7 +614,7 @@ def screen_strategy_candidates(
     q_scale = torch.maximum(g_hat_b.std(unbiased=False), 0.1 * g_hat_b.abs().mean()).clamp(min=1.0)
     r_scale = max(float(r_k), 1e-3)
 
-    elite_z_traj = None
+    ref_z_traj = None
     if elite_params is not None and elite_params.shape[0] > 0 and use_traj_diversity:
         ep_dev = elite_params.to(device)
         e_cur = z_states.unsqueeze(0).expand(ep_dev.shape[0], M, -1)
@@ -613,9 +624,13 @@ def screen_strategy_candidates(
             e_next, _, _, _ = jumpy.predict(e_cur, e_dz)
             e_list.append(e_next)
             e_cur = e_next
-        elite_z_traj = torch.stack(e_list, dim=1)
+        ref_z_traj = torch.stack(e_list, dim=1)
+    elif use_traj_diversity:
+        ref_idx = [i for i, did in enumerate(cand_dials) if DIAL_PROFILES[did].name in ("exploit", "safe-feasible")]
+        if ref_idx:
+            ref_z_traj = reh["z_traj"][ref_idx].detach()
 
-    div_b = compute_trajectory_diversity(reh["z_traj"], elite_z_traj, r_k=r_k)
+    div_b = compute_trajectory_diversity(reh["z_traj"], ref_z_traj, r_k=r_k)
 
     selected_params: list[torch.Tensor] = []
     selected_dials: list[int] = []
@@ -693,25 +708,25 @@ def compute_critic_weight_coverage_loss(
             fps.append(arch_fps[i])
 
         if n_pert > 0:
-            if elite_params is not None and elite_params.shape[0] > 0:
-                ep_dev = elite_params.to(device)
-                for _ in range(n_pert):
-                    idx = int(rng.integers(0, ep_dev.shape[0])) if rng is not None else int(torch.randint(0, ep_dev.shape[0], (1,)).item())
-                    noise_std = 0.05 if rng is None else float(rng.uniform(0.02, 0.15))
-                    p_noisy = bound_strategy_weights(
-                        ep_dev[idx] + noise_std * torch.randn_like(ep_dev[idx]),
-                        spec,
-                        max_row_norm=max_row_norm,
-                        max_bias=max_bias,
-                    )
-                    fps.append(p_noisy)
-            else:
-                for _ in range(n_pert):
-                    fps.append(
-                        sample_random_strategy_params(
-                            spec, rng=rng, max_row_norm=max_row_norm, max_bias=max_bias
-                        ).to(device)
-                    )
+            base_pool = (
+                elite_params.to(device)
+                if (elite_params is not None and elite_params.shape[0] > 0)
+                else arch_fps
+            )
+            for _ in range(n_pert):
+                idx = (
+                    int(rng.integers(0, base_pool.shape[0]))
+                    if rng is not None
+                    else int(torch.randint(0, base_pool.shape[0], (1,)).item())
+                )
+                noise_std = 0.05 if rng is None else float(rng.uniform(0.02, 0.15))
+                p_noisy = bound_strategy_weights(
+                    base_pool[idx] + noise_std * torch.randn_like(base_pool[idx]),
+                    spec,
+                    max_row_norm=max_row_norm,
+                    max_bias=max_bias,
+                )
+                fps.append(p_noisy)
 
         flat_params = torch.stack(fps, dim=0)  # [B, P]
 
