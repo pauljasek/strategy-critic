@@ -35,7 +35,7 @@ import torch.nn.functional as F
 
 from policy_graph import PolicyGraphSpec
 from skill_layer import FeasibilityEnsemble
-from strategy_critic_model import StrategyCriticModel
+from strategy_critic_model import StrategyCriticModel, pairwise_ranking_loss
 
 
 # ---------------------------------------------------------------------------
@@ -350,6 +350,27 @@ class Phase1StrategyCriticEnsemble(nn.Module):
             p.requires_grad_(False)
         self.target_members.eval()
 
+        # Linear return standardization buffers (exact plain scalar output via denormalize_return;
+        # no symlog compression, persisted in state_dict for bit-exact checkpoint resume).
+        self.register_buffer("return_mean", torch.tensor(0.0, dtype=torch.float32))
+        self.register_buffer("return_std", torch.tensor(1.0, dtype=torch.float32))
+
+    @torch.no_grad()
+    def set_return_stats_from_raw(self, raw_returns: torch.Tensor) -> None:
+        if raw_returns is None or raw_returns.numel() < 2:
+            return
+        vals = raw_returns.detach().float()
+        mean = float(vals.mean().item())
+        std = max(float(vals.std(unbiased=False).item()), 1.0)
+        self.return_mean.fill_(mean)
+        self.return_std.fill_(std)
+
+    def normalize_return(self, raw_returns: torch.Tensor) -> torch.Tensor:
+        return (raw_returns - self.return_mean) / self.return_std
+
+    def denormalize_return(self, norm_returns: torch.Tensor) -> torch.Tensor:
+        return norm_returns * self.return_std + self.return_mean
+
     @torch.no_grad()
     def hard_update_target(self) -> None:
         self.target_members.load_state_dict(self.members.state_dict())
@@ -358,10 +379,23 @@ class Phase1StrategyCriticEnsemble(nn.Module):
         self.target_members.eval()
 
     @torch.no_grad()
-    def soft_update_target(self, tau: float = 0.005) -> None:
+    def soft_update_target(self, tau: float = 0.01) -> None:
         for online, target in zip(self.members, self.target_members):
             for po, pt in zip(online.parameters(), target.parameters()):
                 pt.data.mul_(1.0 - tau).add_(po.data, alpha=tau)
+
+    def forward_all_norm(
+        self,
+        flat_params: torch.Tensor,
+        z: torch.Tensor,
+        dz: torch.Tensor,
+        *,
+        use_target: bool = False,
+    ) -> torch.Tensor:
+        """Return standardized Q predictions `[B, M, E]` across all E ensemble members."""
+        nets = self.target_members if use_target else self.members
+        qs = [net(flat_params, z, dz) for net in nets]
+        return torch.stack(qs, dim=-1)
 
     def forward_all(
         self,
@@ -371,10 +405,23 @@ class Phase1StrategyCriticEnsemble(nn.Module):
         *,
         use_target: bool = False,
     ) -> torch.Tensor:
-        """Return Q predictions `[B, M, E]` across all E ensemble members."""
+        """Return plain raw scalar Q predictions `[B, M, E]` across all E ensemble members."""
+        return self.denormalize_return(
+            self.forward_all_norm(flat_params, z, dz, use_target=use_target)
+        )
+
+    def forward_from_readouts(
+        self,
+        readouts: Sequence[torch.Tensor],
+        z: torch.Tensor,
+        dz: torch.Tensor,
+        *,
+        use_target: bool = False,
+    ) -> torch.Tensor:
+        """Fast raw scalar Q predictions `[B, M, E]` using pre-encoded GT strategy readouts."""
         nets = self.target_members if use_target else self.members
-        qs = [net(flat_params, z, dz) for net in nets]
-        return torch.stack(qs, dim=-1)
+        qs = [net.q_head(ro, z, dz) for net, ro in zip(nets, readouts)]
+        return self.denormalize_return(torch.stack(qs, dim=-1))
 
     def forward_mean_std(
         self,
@@ -384,7 +431,7 @@ class Phase1StrategyCriticEnsemble(nn.Module):
         *,
         use_target: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return `(q_mean [B, M], sigma_Q [B, M])` differentiable w.r.t. flat_params & dz."""
+        """Return `(q_mean [B, M], sigma_Q [B, M])` in plain raw return units (differentiable)."""
         q_all = self.forward_all(flat_params, z, dz, use_target=use_target)
         q_mean = q_all.mean(dim=-1)
         q_std = torch.sqrt(q_all.var(dim=-1, unbiased=False) + 1e-6)
@@ -400,35 +447,121 @@ class Phase1StrategyCriticEnsemble(nn.Module):
         done: torch.Tensor,
         steps_taken: torch.Tensor,
         *,
-        gamma: float = 0.99,
-        huber_delta: float = 10.0,
+        rtg: torch.Tensor | None = None,
+        init_z: torch.Tensor | None = None,
+        init_dz: torch.Tensor | None = None,
+        init_rtg: torch.Tensor | None = None,
+        gamma: float = 1.0,
+        mc_weight: float = 0.5,
+        td_weight: float = 0.5,
+        init_weight: float = 0.5,
+        rank_loss_weight: float = 0.5,
+        rank_margin_eps: float = 0.05,
+        td_lcb_beta: float = 0.5,
+        bootstrap_prob: float = 0.85,
+        huber_delta: float = 2.0,
     ) -> tuple[torch.Tensor, dict[str, float]]:
-        """Standard off-policy k-step discounted reward TD backup for strategy S.
+        """Unified main-branch Strategy Critic loss (single GT readout encode per member):
+          1. Exact unbiased MC return-to-go Huber loss on generating strategy's transitions.
+          2. Initial-state Huber + pairwise RankNet across B strategies in the batch.
+          3. Off-policy LCB-clipped k-step Bellman TD backup.
 
-        Target:
-            y_tau = r_k + gamma^{steps_taken} * (1 - done) * Q_target(z_next, mu_S(z_next), S)
-        Each ensemble member bootstraps from its paired target member to preserve epistemic spread.
+        When `rtg` is None (e.g., imagined Critic weight coverage), gracefully computes LCB-TD only.
         """
+        device = flat_params.device
+        # Encode each strategy's raw MLP weight graph ONCE per online member
+        online_readouts = [net.encode_strategy(flat_params) for net in self.members]
+        q_pred_norm = torch.stack(
+            [net.q_head(ro, z_tau, dz_tau) for net, ro in zip(self.members, online_readouts)],
+            dim=-1,
+        )  # [B, M, E]
+
+        # 1. Exact empirical MC return-to-go supervision
+        mc_loss = torch.tensor(0.0, device=device)
+        if mc_weight > 0.0 and rtg is not None:
+            t_mc_norm = self.normalize_return(rtg).unsqueeze(-1).expand_as(q_pred_norm)
+            mc_loss = F.huber_loss(q_pred_norm, t_mc_norm, delta=float(huber_delta))
+
+        # 2. Initial-state Huber + scale-invariant pairwise RankNet across B distinct strategies
+        init_loss = torch.tensor(0.0, device=device)
+        init_rank_val = 0.0
+        if (
+            init_weight > 0.0
+            and init_z is not None
+            and init_dz is not None
+            and init_rtg is not None
+            and init_rtg.numel() >= 2
+        ):
+            q_init_norm = torch.stack(
+                [
+                    net.q_head(ro, init_z.unsqueeze(1), init_dz.unsqueeze(1)).squeeze(1)
+                    for net, ro in zip(self.members, online_readouts)
+                ],
+                dim=-1,
+            )  # [B, E]
+            t_init_norm = self.normalize_return(init_rtg)  # [B]
+            b_size, e_heads = q_init_norm.shape
+            use_boot = (bootstrap_prob < 1.0) and (b_size >= 6) and (e_heads > 1)
+            p_losses, r_losses = [], []
+            for e in range(e_heads):
+                pe = q_init_norm[:, e]
+                if use_boot:
+                    bmask = torch.rand(b_size, device=device) < float(bootstrap_prob)
+                    if int(bmask.sum().item()) < 4:
+                        bmask = torch.ones(b_size, dtype=torch.bool, device=device)
+                    pe_m, tg_m = pe[bmask], t_init_norm[bmask]
+                else:
+                    pe_m, tg_m = pe, t_init_norm
+                p_losses.append(F.huber_loss(pe_m, tg_m, delta=float(huber_delta)))
+                if rank_loss_weight > 0.0:
+                    r_losses.append(
+                        pairwise_ranking_loss(pe_m, tg_m, margin_eps=float(rank_margin_eps))
+                    )
+            init_huber = torch.stack(p_losses).mean()
+            init_rank = torch.stack(r_losses).mean() if r_losses else torch.tensor(0.0, device=device)
+            init_loss = init_huber + float(rank_loss_weight) * init_rank
+            init_rank_val = float(init_rank.detach().item())
+
+        # 3. Off-policy LCB-clipped k-step Bellman TD backup
+        td_loss_term = torch.tensor(0.0, device=device)
+        eff_td_w = float(td_weight) if (rtg is not None) else 1.0
         with torch.no_grad():
             mu_next, _ = batched_strategy_dist(flat_params, self.graph_spec, z_next, r_k=self.r_k)
-            q_next_all = self.forward_all(flat_params, z_next, mu_next, use_target=True)  # [B, M, E]
-            disc = torch.pow(float(gamma), steps_taken).unsqueeze(-1)  # [B, M, 1]
-            not_done = (1.0 - done).unsqueeze(-1)
-            targets = r_k.unsqueeze(-1) + disc * not_done * q_next_all  # [B, M, E]
+            q_next_raw = self.forward_all(flat_params, z_next, mu_next, use_target=True)  # [B, M, E]
+            qn_mean = q_next_raw.mean(dim=-1)
+            qn_std = (
+                torch.sqrt(q_next_raw.var(dim=-1, unbiased=False) + 1e-6)
+                if q_next_raw.shape[-1] > 1
+                else torch.zeros_like(qn_mean)
+            )
+            qn_lcb = qn_mean - float(td_lcb_beta) * qn_std if float(td_lcb_beta) > 0.0 else qn_mean
+            disc = torch.pow(float(gamma), steps_taken) if float(gamma) < 1.0 else torch.ones_like(steps_taken)
+            y_td_raw = r_k + disc * (1.0 - done) * qn_lcb  # [B, M]
+            t_td_norm = self.normalize_return(y_td_raw).unsqueeze(-1).expand_as(q_pred_norm)
 
-        q_pred = self.forward_all(flat_params, z_tau, dz_tau, use_target=False)  # [B, M, E]
-        loss = F.huber_loss(q_pred, targets, delta=float(huber_delta))
+        if eff_td_w > 0.0:
+            td_loss_term = F.huber_loss(q_pred_norm, t_td_norm, delta=float(huber_delta))
+
+        eff_mc_w = float(mc_weight) if (rtg is not None) else 0.0
+        eff_init_w = float(init_weight) if (init_rtg is not None and init_rtg.numel() >= 2) else 0.0
+        loss = eff_mc_w * mc_loss + eff_td_w * td_loss_term + eff_init_w * init_loss
 
         with torch.no_grad():
-            td_err = (q_pred - targets).abs().mean()
-            q_mean = q_pred.mean(dim=-1)
-            q_std = torch.sqrt(q_pred.var(dim=-1, unbiased=False) + 1e-6)
+            q_pred_raw = self.denormalize_return(q_pred_norm)
+            q_mean = q_pred_raw.mean(dim=-1)
+            q_std = torch.sqrt(q_pred_raw.var(dim=-1, unbiased=False) + 1e-6)
+            ref_raw = rtg if rtg is not None else y_td_raw
+            td_err = (q_mean - ref_raw).abs().mean()
             stats = {
                 "q_loss": float(loss.item()),
+                "q_mc_loss": float(mc_loss.item()),
+                "q_td_loss": float(td_loss_term.item()),
+                "q_init_loss": float(init_loss.item()),
+                "q_rank_loss": init_rank_val,
                 "q_td_mae": float(td_err.item()),
                 "q_mean": float(q_mean.mean().item()),
                 "q_std": float(q_std.mean().item()),
-                "q_target_mean": float(targets.mean().item()),
+                "q_target_mean": float(ref_raw.mean().item()),
             }
         return loss, stats
 
@@ -493,6 +626,25 @@ DIAL_PROFILES: tuple[DialProfile, ...] = (
 
 DIAL_NAME_TO_PROFILE: dict[str, DialProfile] = {p.name: p for p in DIAL_PROFILES}
 NUM_DIAL_PROFILES: int = len(DIAL_PROFILES)
+DEFAULT_ACTIVE_DIALS: tuple[str, ...] = ("exploit", "safe-feasible", "strategy-explore")
+
+
+def resolve_active_profiles(names: str | Sequence[str] | None) -> tuple[DialProfile, ...]:
+    """Resolve comma-separated dial names or sequence into active DialProfile objects."""
+    if names is None:
+        return tuple(DIAL_NAME_TO_PROFILE[n] for n in DEFAULT_ACTIVE_DIALS)
+    if isinstance(names, str):
+        raw = [s.strip() for s in names.split(",") if s.strip()]
+    else:
+        raw = [str(s).strip() for s in names if str(s).strip()]
+    if not raw or raw == ["all"]:
+        return DIAL_PROFILES
+    out = []
+    for n in raw:
+        if n not in DIAL_NAME_TO_PROFILE:
+            raise ValueError(f"Unknown dial profile '{n}'. Valid: {list(DIAL_NAME_TO_PROFILE.keys())}")
+        out.append(DIAL_NAME_TO_PROFILE[n])
+    return tuple(out)
 
 
 class StrategyArchitect(nn.Module):

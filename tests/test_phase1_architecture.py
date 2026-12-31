@@ -380,6 +380,7 @@ def test_phase1_staged_training_and_bit_exact_resume(tmp_path):
         "--use-elite-archive",
         "--freeze-jepa-after-stage0",
         "--eval-mode", "elite",
+        "--active-dials", "all",
         "--eval-every", "5",
         "--eval-episodes", "2",
         "--ckpt-every", "3",
@@ -709,6 +710,12 @@ def test_phase1_jumpy_rehearsal_bit_exact_resume(tmp_path):
     assert "eval_gen_mean" in last_ev and "eval_gen_pol_std" in last_ev
     assert last_ev["eval_selected_dial"] in ("exploit", "safe-feasible")
     assert s_full["last_cycle"]["jumpy"]["jumpy_trusted"] == 1.0
+    # Default cuts mixed dials (skill-frontier, novel-basin) and runs main-matched MC+RankNet Critic
+    profs = s_full["last_cycle"]["profiles"]
+    assert set(("exploit", "safe-feasible", "strategy-explore")).issubset(profs.keys())
+    assert "skill-frontier" not in profs and "novel-basin" not in profs
+    c_st = s_full["last_cycle"]["critic"]
+    assert "q_mc_loss" in c_st and "q_rank_loss" in c_st and "q_init_loss" in c_st
     ck_a = torch.load(os.path.join(dir_full, "latest.pt"), map_location="cpu", weights_only=False)
     ck_b = torch.load(os.path.join(dir_part, "latest.pt"), map_location="cpu", weights_only=False)
     assert "jumpy" in ck_a["models"] and "jumpy" in ck_b["models"]

@@ -84,13 +84,15 @@ def summarize_run(run_dir: str) -> None:
             f"r_mae={jumpy.get('jumpy_r_mae', float('nan')):.2f}{rrel_s} "
             f"sig={jumpy.get('jumpy_sigma_wm', float('nan')):.2f}{tr_s})"
         )
+    q_corr = last.get("critic", {}).get("q_corr", None)
+    q_corr_s = f" q_r={q_corr:+.2f}" if isinstance(q_corr, (int, float)) else ""
     print(
         f"  skill_loss={last.get('skill', {}).get('skill_loss', float('nan')):.3f} "
         f"lift_mean={last.get('lift', {}).get('lift_mean', float('nan')):+.3f} "
         f"lift_p90={last.get('lift', {}).get('lift_p90', float('nan')):+.3f} "
         f"arr_true={last.get('feas', {}).get('feas_true_mean', float('nan')):.3f} "
         f"feas_mae={last.get('feas', {}).get('feas_mae', float('nan')):.3f} "
-        f"q_td={last.get('critic', {}).get('q_td_mae', float('nan')):.2f} "
+        f"q_td={last.get('critic', {}).get('q_td_mae', float('nan')):.2f}{q_corr_s} "
         f"arch_J={last.get('architect', {}).get('arch_J', float('nan')):.2f}{imag_str}"
     )
 

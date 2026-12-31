@@ -663,17 +663,19 @@ class CommandedAttempt:
 
 @dataclass
 class MacroTransition:
-    """Single k-step macro-transition for Strategy Critic Q(z_tau, dz_tau, S) TD backups."""
+    """Single k-step macro-transition for Strategy Critic Q(z_tau, dz_tau, S) MC+TD+RankNet training."""
 
     z_tau: np.ndarray          # [d_z]
     dz_tau: np.ndarray         # [d_z]
     r_k: float                 # sum_{j=0}^{m-1} gamma^j r_{tau+j}
     z_next: np.ndarray         # [d_z] at tau + m
-    done: float                # 1.0 if terminated during the macro step, else 0.0
+    done: float                # 1.0 at terminal/horizon end, else 0.0
     steps_taken: int           # actual steps m in [1, k]
     strategy_id: int           # index into strategy parameter table
     dial_profile: str = "random"
     episode_id: int = -1
+    rtg: float = 0.0           # exact empirical return-to-go from tau to episode end
+    is_init: bool = False      # True if this is the first macro-transition (tau=0) of the episode
 
 
 @dataclass
@@ -913,6 +915,23 @@ class Phase1ReplayBuffer:
                     transitions.append(mt)
         return transitions
 
+    def sample_recent_rtgs(
+        self,
+        num_samples: int,
+        rng: np.random.Generator,
+        *,
+        recency_episodes: int | None = None,
+        device: torch.device | str = "cpu",
+    ) -> torch.Tensor:
+        """Sample recent macro-transition RTGs to keep linear Critic return standardization calibrated."""
+        trans = self.get_recent_macro_transitions(recency_episodes)
+        if not trans:
+            return torch.empty(0, dtype=torch.float32, device=torch.device(device))
+        n = min(int(num_samples), len(trans))
+        idxs = rng.integers(0, len(trans), size=n)
+        vals = np.array([float(getattr(trans[int(i)], "rtg", trans[int(i)].r_k)) for i in idxs], dtype=np.float32)
+        return torch.from_numpy(vals).to(torch.device(device))
+
     def sample_macro_batch(
         self,
         num_strategies: int,
@@ -922,23 +941,22 @@ class Phase1ReplayBuffer:
         recency_episodes: int | None = None,
         device: torch.device | str = "cpu",
     ) -> dict[str, torch.Tensor]:
-        """Sample a policy-grouped batch of k-step macro-transitions for Strategy Critic Q TD updates.
+        """Sample a policy-grouped batch of k-step macro-transitions for Strategy Critic Q updates.
 
-        Groups transitions by strategy_id so each strategy's raw MLP weights are encoded once
-        by the Graph Transformer Critic and queried across M transitions.
-        Returns:
-            flat_params: [B, P]
-            z_tau:       [B, M, d_z]
-            dz_tau:      [B, M, d_z]
-            r_k:         [B, M]
-            z_next:      [B, M, d_z]
-            done:        [B, M]
-            steps_taken: [B, M]
+        Samples distinct strategies without replacement when possible (maximizing pairwise
+        RankNet contrast), returning both transition-level MC RTGs and initial-state (z_0, dz_0, G_0).
         """
         w = int(recency_episodes if recency_episodes is not None else self.critic_recency_episodes)
         recent = self.episodes[-w:]
         by_sid: dict[int, list[MacroTransition]] = {}
+        init_by_sid: dict[int, list[MacroTransition]] = {}
         for ep in recent:
+            if not ep.macro_transitions:
+                continue
+            sid0 = ep.macro_transitions[0].strategy_id
+            if sid0 not in self.strategy_params:
+                continue
+            init_by_sid.setdefault(sid0, []).append(ep.macro_transitions[0])
             for mt in ep.macro_transitions:
                 if mt.strategy_id in self.strategy_params:
                     by_sid.setdefault(mt.strategy_id, []).append(mt)
@@ -949,7 +967,11 @@ class Phase1ReplayBuffer:
         sids = list(by_sid.keys())
         B = int(num_strategies)
         M = int(transitions_per_strategy)
-        chosen_sids = [sids[int(i)] for i in rng.integers(0, len(sids), size=B)]
+        if len(sids) >= B:
+            sel = rng.choice(len(sids), size=B, replace=False)
+            chosen_sids = [sids[int(i)] for i in sel]
+        else:
+            chosen_sids = [sids[int(i)] for i in rng.integers(0, len(sids), size=B)]
 
         d_z = by_sid[chosen_sids[0]][0].z_tau.shape[0]
         params_list = [self.strategy_params[sid] for sid in chosen_sids]
@@ -961,6 +983,11 @@ class Phase1ReplayBuffer:
         z_next = np.zeros((B, M, d_z), dtype=np.float32)
         done = np.zeros((B, M), dtype=np.float32)
         steps_taken = np.zeros((B, M), dtype=np.float32)
+        rtg = np.zeros((B, M), dtype=np.float32)
+
+        init_z = np.zeros((B, d_z), dtype=np.float32)
+        init_dz = np.zeros((B, d_z), dtype=np.float32)
+        init_rtg = np.zeros((B,), dtype=np.float32)
 
         for bi, sid in enumerate(chosen_sids):
             pool = by_sid[sid]
@@ -973,6 +1000,13 @@ class Phase1ReplayBuffer:
                 z_next[bi, mi] = mt.z_next
                 done[bi, mi] = mt.done
                 steps_taken[bi, mi] = float(mt.steps_taken)
+                rtg[bi, mi] = float(getattr(mt, "rtg", mt.r_k))
+
+            ipool = init_by_sid.get(sid, pool)
+            mt0 = ipool[int(rng.integers(0, len(ipool)))]
+            init_z[bi] = mt0.z_tau
+            init_dz[bi] = mt0.dz_tau
+            init_rtg[bi] = float(getattr(mt0, "rtg", mt0.r_k))
 
         dev = torch.device(device)
         return {
@@ -983,6 +1017,10 @@ class Phase1ReplayBuffer:
             "z_next": torch.from_numpy(z_next).to(dev),
             "done": torch.from_numpy(done).to(dev),
             "steps_taken": torch.from_numpy(steps_taken).to(dev),
+            "rtg": torch.from_numpy(rtg).to(dev),
+            "init_z": torch.from_numpy(init_z).to(dev),
+            "init_dz": torch.from_numpy(init_dz).to(dev),
+            "init_rtg": torch.from_numpy(init_rtg).to(dev),
         }
 
     def sample_flat_macro_transitions(

@@ -58,6 +58,7 @@ from phase1_strategy import (
     batched_strategy_dist,
     build_strategy_spec,
     compute_architect_loss,
+    resolve_active_profiles,
     sample_random_strategy_params,
     sample_strategy_displacement,
 )
@@ -417,18 +418,28 @@ def rollout_strategy_episode(
             )
         # Record k-step macro-transition for Strategy Critic Q
         if strategy_id >= 0:
+            mt_done = 1.0 if ((terminated or truncated) if float(gamma) >= 1.0 - 1e-9 else terminated) else 0.0
             macro_transitions.append(
                 MacroTransition(
                     z_tau=z_tau.cpu().numpy().astype(np.float32),
                     dz_tau=dz_tau.cpu().numpy().astype(np.float32),
                     r_k=float(r_k_acc),
                     z_next=z_cur.cpu().numpy().astype(np.float32),
-                    done=1.0 if terminated else 0.0,
+                    done=mt_done,
                     steps_taken=int(steps_taken),
                     strategy_id=int(strategy_id),
                     dial_profile=dial_profile,
                 )
             )
+
+    # Back-fill exact empirical return-to-go G_tau on every macro-transition of this episode
+    g_acc = 0.0
+    for idx_mt in range(len(macro_transitions) - 1, -1, -1):
+        mt = macro_transitions[idx_mt]
+        disc_step = (float(gamma) ** int(mt.steps_taken)) if float(gamma) < 1.0 else 1.0
+        g_acc = float(mt.r_k) + disc_step * g_acc
+        mt.rtg = float(g_acc)
+        mt.is_init = (idx_mt == 0)
 
     return EpisodeTrajectory(
         episode_id=-1,
@@ -855,7 +866,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--feas-batch-size", type=int, default=128)
     p.add_argument("--feas-lr", type=float, default=3e-4)
 
-    # Node 2: Strategy S & Node 3: Plain GT Strategy Critic Q
+    # Node 2: Strategy S & Node 3: Plain GT Strategy Critic Q (matched to main branch)
     p.add_argument("--strategy-hidden", type=int, default=32)
     p.add_argument("--strategy-max-row-norm", type=float, default=2.0)
     p.add_argument("--strategy-max-bias", type=float, default=1.0)
@@ -864,18 +875,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--critic-layers", type=int, default=2)
     p.add_argument("--critic-heads", type=int, default=4)
     p.add_argument("--critic-q-hidden", type=int, default=128)
-    p.add_argument("--critic-strategies-per-batch", type=int, default=8)
+    p.add_argument("--critic-strategies-per-batch", type=int, default=12)
     p.add_argument("--critic-trans-per-strategy", type=int, default=16)
     p.add_argument("--critic-lr", type=float, default=5e-4)
-    p.add_argument("--critic-target-tau", type=float, default=0.05)
-    p.add_argument("--gamma", type=float, default=0.99)
+    p.add_argument("--critic-target-tau", type=float, default=0.01)
+    p.add_argument("--critic-mc-weight", type=float, default=0.5)
+    p.add_argument("--critic-td-weight", type=float, default=0.5)
+    p.add_argument("--critic-init-weight", type=float, default=0.5)
+    p.add_argument("--critic-rank-weight", type=float, default=0.5)
+    p.add_argument("--critic-td-lcb-beta", type=float, default=0.5)
+    p.add_argument("--critic-bootstrap-prob", type=float, default=0.85)
+    p.add_argument("--gamma", type=float, default=1.0, help="Reward discount factor (1.0 = undiscounted full-episode return, matching main)")
+    p.add_argument("--skill-gamma", type=float, default=0.99, help="Geometric step weighting gamma^Delta for Skill Layer WGCSL hindsight only")
 
     # Node 4: Strategy Architect A_phi
+    p.add_argument(
+        "--active-dials",
+        type=str,
+        default="exploit,safe-feasible,strategy-explore",
+        help="Comma-separated active Architect dial profiles ('all' enables all 5; default cuts mixed skill-frontier & novel-basin)",
+    )
     p.add_argument("--arch-seed-dim", type=int, default=32)
     p.add_argument("--arch-hidden", type=int, default=256)
     p.add_argument("--arch-lr", type=float, default=3e-4)
     p.add_argument("--arch-states", type=int, default=32)
-    p.add_argument("--arch-batch-per-profile", type=int, default=2)
+    p.add_argument("--arch-batch-per-profile", type=int, default=3)
     p.add_argument("--arch-sigma-q-clip", type=float, default=50.0)
     p.add_argument("--arch-skill-scale", type=float, default=0.5, help="Q-scale-normalized skill dial weight")
     p.add_argument("--arch-div-scale", type=float, default=0.5, help="Q-scale-normalized output-space diversity dial weight")
@@ -901,7 +925,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--stage0-cycles", type=int, default=10, help="Seed & motor warmup cycles")
     p.add_argument("--stage1-cycles", type=int, default=10, help="Critic warmup cycles (A_phi frozen)")
     p.add_argument("--seed-random-episodes", type=int, default=24, help="Initial random-action seed episodes before Stage 0")
-    p.add_argument("--rollouts-per-profile", type=int, default=6, help="Distinct policies per dial profile per cycle (x5 profiles = 30 policies)")
+    p.add_argument("--rollouts-per-profile", type=int, default=10, help="Distinct policies per active dial profile per cycle (x3 dials = 30 policies)")
     p.add_argument("--episodes-per-policy", type=int, default=1, help="Rollout episodes averaged per policy")
     p.add_argument("--n-q", type=int, default=32, help="Baseline Critic & Feasibility gradient steps per cycle (N_Q)")
     p.add_argument("--skill-ratio", type=float, default=3.0, help="Skill Layer steps = int(skill_ratio * N_Q) (2x-4x)")
@@ -1236,8 +1260,9 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
             # Each entry: (episodes_for_policy, flat_params_cpu, strategy_id, dial_profile)
             policy_groups: list[tuple[list[EpisodeTrajectory], torch.Tensor, int, str]] = []
 
+            active_profiles = resolve_active_profiles(getattr(args, "active_dials", None))
             if stage < 2:
-                num_policies = max(1, int(args.rollouts_per_profile)) * len(DIAL_PROFILES)
+                num_policies = max(1, int(args.rollouts_per_profile)) * len(active_profiles)
                 prof_name = "stage0_rand" if stage == 0 else "stage1_rand"
                 for _ in range(num_policies):
                     fp = sample_random_strategy_params(
@@ -1268,7 +1293,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                         eps_p.append(ep)
                     policy_groups.append((eps_p, fp, sid, prof_name))
             else:
-                # Stage 2: Fixed rollout split across the 5 Phase 1 dial profiles
+                # Stage 2: Fixed rollout split across active dial profiles
                 use_elite_archive = bool(getattr(args, "use_elite_archive", False))
                 stage2_age = max(0, cycle - (int(args.stage0_cycles) + int(args.stage1_cycles)))
                 min_s2 = int(getattr(args, "wm_rehearsal_min_stage2_cycles", 5))
@@ -1306,10 +1331,11 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                         div_weight_scale=args.arch_div_scale,
                         wm_curiosity_scale=float(getattr(args, "wm_curiosity_scale", 0.0)),
                         use_traj_diversity=bool(getattr(args, "traj_diversity", True)),
+                        profiles=active_profiles,
                     )
                 else:
                     dial_ids_cycle = []
-                    for prof in DIAL_PROFILES:
+                    for prof in active_profiles:
                         for _ in range(max(1, int(args.rollouts_per_profile))):
                             dial_ids_cycle.append(prof.index)
                     with torch.no_grad():
@@ -1465,12 +1491,13 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                     )
 
             imag_weight = float(getattr(args, "skill_imag_weight", 0.5))
+            skill_gamma = float(getattr(args, "skill_gamma", 0.99))
             for _ in range(skill_steps):
                 hb = sample_hindsight_batch(
                     buffer.episodes,
                     args.skill_batch_size,
                     k_max=args.k_max,
-                    gamma=args.gamma,
+                    gamma=skill_gamma,
                     num_negatives=0 if use_inbatch_lift else int(args.skill_negatives),
                     jitter_scale=args.skill_jitter,
                     rng=np_rng,
@@ -1505,7 +1532,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                         skill,
                         imag_branches,
                         batch_size=args.skill_batch_size,
-                        gamma=args.gamma,
+                        gamma=skill_gamma,
                         jitter_scale=args.skill_jitter,
                     )
                     s_loss = s_loss + imag_weight * ih_loss
@@ -1654,11 +1681,22 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
             cov_w = float(getattr(args, "critic_coverage_weight", 0.0))
             cov_every = max(1, int(getattr(args, "critic_coverage_every", 4)))
             if stage >= 1 and len(buffer.get_recent_macro_transitions()) >= 4:
+                rtg_stats = buffer.sample_recent_rtgs(
+                    2048, np_rng, recency_episodes=args.critic_recency_episodes, device=device
+                )
+                if rtg_stats.numel() >= 4:
+                    critic.set_return_stats_from_raw(rtg_stats)
                 elite_params_cov = (
                     elites.params_tensor(device=device)
                     if (use_elite_archive and jumpy_trusted and cov_w > 0.0)
                     else None
                 )
+                mc_w = float(getattr(args, "critic_mc_weight", 0.5))
+                td_w = float(getattr(args, "critic_td_weight", 0.5))
+                init_w = float(getattr(args, "critic_init_weight", 0.5))
+                rank_w = float(getattr(args, "critic_rank_weight", 0.5))
+                td_lcb_b = float(getattr(args, "critic_td_lcb_beta", 0.5))
+                boot_p = float(getattr(args, "critic_bootstrap_prob", 0.85))
                 for q_step in range(n_q):
                     cb = buffer.sample_macro_batch(
                         args.critic_strategies_per_batch,
@@ -1676,7 +1714,17 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                         cb["z_next"],
                         cb["done"],
                         cb["steps_taken"],
+                        rtg=cb["rtg"],
+                        init_z=cb["init_z"],
+                        init_dz=cb["init_dz"],
+                        init_rtg=cb["init_rtg"],
                         gamma=args.gamma,
+                        mc_weight=mc_w,
+                        td_weight=td_w,
+                        init_weight=init_w,
+                        rank_loss_weight=rank_w,
+                        td_lcb_beta=td_lcb_b,
+                        bootstrap_prob=boot_p,
                     )
                     if jumpy_trusted and cov_w > 0.0 and (q_step % cov_every == 0):
                         z_cov = buffer.sample_recent_states(
@@ -1703,7 +1751,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                         q_loss = q_loss + cov_w * cov_loss
                         critic_stats.update(cov_st)
                     q_loss.backward()
-                    nn.utils.clip_grad_norm_(critic.members.parameters(), 5.0)
+                    nn.utils.clip_grad_norm_(critic.members.parameters(), 2.0)
                     optimizers["critic"].step()
                     critic.soft_update_target(tau=args.critic_target_tau)
             t_critic = time.perf_counter() - t_critic0
@@ -1743,6 +1791,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                             div_weight_scale=args.arch_div_scale,
                             wm_curiosity_scale=wm_cur_scale,
                             use_traj_diversity=bool(getattr(args, "traj_diversity", True)),
+                            profiles=active_profiles,
                         )
                     else:
                         a_loss, arch_stats = compute_architect_loss(
@@ -1756,6 +1805,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                             sigma_q_clip=args.arch_sigma_q_clip,
                             skill_weight_scale=args.arch_skill_scale,
                             div_weight_scale=args.arch_div_scale,
+                            profiles=active_profiles,
                         )
                     a_loss.backward()
                     nn.utils.clip_grad_norm_(architect.parameters(), 5.0)
@@ -1892,6 +1942,13 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
             }
             prof_summary = telemetry.summarize()
             cycle_rets = [float(np.mean([ep.total_return for ep in g[0]])) for g in policy_groups]
+            if len(cycle_rets) >= 4 and len(pred_q0_list) == len(cycle_rets):
+                q_arr = np.asarray(pred_q0_list, dtype=np.float64)
+                r_arr = np.asarray(cycle_rets, dtype=np.float64)
+                if q_arr.std() > 1e-6 and r_arr.std() > 1e-6:
+                    critic_stats["q_corr"] = float(np.corrcoef(q_arr, r_arr)[0, 1])
+                else:
+                    critic_stats["q_corr"] = 0.0
             rec = {
                 "cycle": int(cycle),
                 "stage": int(stage),
@@ -1935,13 +1992,14 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                 if use_elite_archive
                 else f"max={rec['cycle_ret_max']:7.1f}"
             )
+            q_r_str = f" q_r={critic_stats['q_corr']:+.2f}" if "q_corr" in critic_stats else ""
             print(
                 f"[c={cycle:03d} S{stage} steps={total_env_steps:7d} {cycle_dt:5.1f}s "
                 f"(r={t_rollout:.1f} w={t_wm:.1f} s={t_skill:.1f} q={t_critic:.1f} a={t_arch:.1f})] "
                 f"ret={rec['cycle_ret_mean']:7.1f} {top_str} | "
                 f"sk_l={skill_stats.get('skill_loss', 0.0):.3f} lift={lift_stats.get('lift_mean', 0.0):+.2f} "
                 f"arr={feas_stats.get('feas_true_mean', 0.0):.3f} "
-                f"q_td={critic_stats.get('q_td_mae', 0.0):.2f} "
+                f"q_td={critic_stats.get('q_td_mae', 0.0):.2f}{q_r_str} "
                 f"J={arch_stats.get('arch_J', 0.0):.2f}{eval_str}",
                 flush=True,
             )

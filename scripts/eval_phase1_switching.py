@@ -98,10 +98,7 @@ def evaluate_switching_pool(
             if cur_idx < 0 or (macro_idx % max(1, int(switch_every_macro)) == 0):
                 z_k = z_tau.view(1, 1, -1).expand(K, 1, -1)  # [K, 1, d_z]
                 mu_dz, _ = batched_strategy_dist(pool_params, strategy_spec, z_k, r_k=r_k)  # [K, 1, d_z]
-                qs = torch.stack(
-                    [m.q_head(ro, z_k, mu_dz).squeeze(-1) for m, ro in zip(critic.members, readouts)],
-                    dim=-1,
-                )  # [K, E]
+                qs = critic.forward_from_readouts(readouts, z_k, mu_dz, use_target=False).squeeze(1)  # [K, E]
                 q_m = qs.mean(dim=-1)
                 q_s = torch.sqrt(qs.var(dim=-1, unbiased=False) + 1e-6)
                 q_scale = torch.clamp(q_m.std(unbiased=False), min=max(0.1 * float(q_m.abs().mean().item()), 1.0))
