@@ -51,6 +51,15 @@ def summarize_run(run_dir: str) -> None:
             f"feas={_med('feas'):.2f} critic={_med('critic'):.2f} arch={_med('arch'):.2f} "
             f"eval={_med('eval'):.2f} ckpt={_med('ckpt'):.2f} | steps/s={_med('steps_per_sec'):.0f}"
         )
+    imag = last.get("imag", {})
+    imag_str = ""
+    if imag and imag.get("imag_active", 0.0) > 0.5:
+        imag_str = (
+            f" | imag=ON(wm_dyn={imag.get('last_wm_dyn', float('nan')):.3f}"
+            + (f" hs={imag['imag_hs_loss']:.3f}" if "imag_hs_loss" in imag else "")
+            + (f" bp={imag['imag_bp_loss']:.3f}" if "imag_bp_loss" in imag else "")
+            + ")"
+        )
     print(
         f"  skill_loss={last.get('skill', {}).get('skill_loss', float('nan')):.3f} "
         f"lift_mean={last.get('lift', {}).get('lift_mean', float('nan')):+.3f} "
@@ -58,7 +67,7 @@ def summarize_run(run_dir: str) -> None:
         f"arr_true={last.get('feas', {}).get('feas_true_mean', float('nan')):.3f} "
         f"feas_mae={last.get('feas', {}).get('feas_mae', float('nan')):.3f} "
         f"q_td={last.get('critic', {}).get('q_td_mae', float('nan')):.2f} "
-        f"arch_J={last.get('architect', {}).get('arch_J', float('nan')):.2f}"
+        f"arch_J={last.get('architect', {}).get('arch_J', float('nan')):.2f}{imag_str}"
     )
 
     profs = last.get("profiles", {})

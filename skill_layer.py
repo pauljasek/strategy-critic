@@ -584,3 +584,205 @@ class FeasibilityEnsemble(nn.Module):
                 "feas_sigma_mean": float(sigma.mean().item()),
             }
         return loss, stats
+
+
+# ---------------------------------------------------------------------------
+# Optional Skill Layer Acceleration: MoP-JEPA Imagination (pi_theta ONLY)
+# ---------------------------------------------------------------------------
+# HARD BOUNDARY: Imagined rollouts are used strictly to train pi_theta.
+# FeasibilityEnsemble (d_hat_e) and ContrastiveActionLift (f_psi, f_0) NEVER
+# consume imagined transitions.
+
+
+@torch.no_grad()
+def rollout_imagined_skill_branches(
+    wm,
+    skill: SkillController,
+    e0: torch.Tensor,
+    h0: torch.Tensor,
+    z0: torch.Tensor,
+    *,
+    horizon: int = 8,
+    r_k: float = 2.0,
+    policy_branch_frac: float = 0.5,
+) -> dict[str, torch.Tensor]:
+    """Roll out short 1..k step imagined branches inside frozen MoP-JEPA from real anchor states.
+
+    Uses a 50/50 mix of:
+      - Temporally-correlated random exploratory actions (ensures diverse reachable trajectories)
+      - Noisy skill-controller actions aimed at random bounded local targets z0 + dz_rand
+    """
+    B = e0.shape[0]
+    H = max(1, int(horizon))
+    device, dtype = e0.device, e0.dtype
+    d_z = z0.shape[-1]
+    d_act = skill.action_dim
+
+    n_pol = int(round(B * float(policy_branch_frac)))
+    use_pol_mask = torch.zeros(B, device=device, dtype=torch.bool)
+    if n_pol > 0:
+        use_pol_mask[:n_pol] = True
+
+    # Random bounded local targets z_goal = z0 + dz_rand (||dz_rand||_2 <= r_k) for policy-guided branches
+    raw_dir = torch.randn(B, d_z, device=device, dtype=dtype)
+    raw_dir = F.normalize(raw_dir, dim=-1, eps=1e-6)
+    radii = torch.rand(B, 1, device=device, dtype=dtype) * float(r_k)
+    z_goals = z0 + raw_dir * radii
+
+    z_seq = [z0]
+    alive_seq = [torch.ones(B, device=device, dtype=dtype)]
+    act_vec_seq: list[torch.Tensor] = []
+    act_raw_seq: list[torch.Tensor] = []
+
+    e_cur, h_cur, z_cur = e0, h0, z0
+    alive_cur = alive_seq[0]
+
+    # Temporally-correlated AR(1) exploratory action state for continuous random branches
+    if skill.action_type == "continuous":
+        a_rand_cur = torch.empty(B, d_act, device=device, dtype=dtype).uniform_(-1.0, 1.0)
+    else:
+        a_rand_cur = None
+
+    for _ in range(H):
+        if skill.action_type == "continuous":
+            # Smooth AR(1) exploratory actions so random branches displace cleanly across k steps
+            a_rand_cur = torch.clamp(
+                0.7 * a_rand_cur + 0.6 * torch.randn(B, d_act, device=device, dtype=dtype),
+                -1.0,
+                1.0,
+            )
+            a_pol = skill.act(z_cur, z_goals, deterministic=False)
+            # Add mild exploration noise to policy branches too
+            a_pol = torch.clamp(a_pol + 0.15 * torch.randn_like(a_pol), -1.0, 1.0)
+            a_vec = torch.where(use_pol_mask.unsqueeze(-1), a_pol, a_rand_cur)
+            a_raw = a_vec
+        else:
+            a_rand_int = torch.randint(0, d_act, (B,), device=device)
+            a_pol_int = skill.act(z_cur, z_goals, deterministic=False)
+            a_raw = torch.where(use_pol_mask, a_pol_int, a_rand_int)
+            a_vec = F.one_hot(a_raw, num_classes=d_act).to(dtype)
+
+        e_next, h_next, z_next, c_hat = wm.imagine_step(
+            e_cur, h_cur, z_cur, a_vec, mode_sampling="categorical", detach_gru_action=True
+        )
+        alive_next = alive_cur * c_hat.clamp(0.0, 1.0)
+
+        act_vec_seq.append(a_vec)
+        act_raw_seq.append(a_raw)
+        z_seq.append(z_next)
+        alive_seq.append(alive_next)
+
+        e_cur, h_cur, z_cur, alive_cur = e_next, h_next, z_next, alive_next
+
+    return {
+        "z_seq": torch.stack(z_seq, dim=1),          # [B, H + 1, d_z]
+        "act_vec": torch.stack(act_vec_seq, dim=1),  # [B, H, d_act]
+        "act_raw": torch.stack(act_raw_seq, dim=1),  # [B, H, d_act] or [B, H]
+        "alive": torch.stack(alive_seq, dim=1),      # [B, H + 1]
+    }
+
+
+def compute_skill_imagined_hindsight_loss(
+    skill: SkillController,
+    branches: dict[str, torch.Tensor],
+    *,
+    batch_size: int = 128,
+    gamma: float = 0.99,
+    jitter_scale: float = 0.05,
+    jitter_min: float = 1e-3,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Plain gamma^Delta-weighted hindsight WGCSL loss on imagined branches for pi_theta ONLY.
+
+    Never uses ContrastiveActionLift or FeasibilityEnsemble (hard real-data boundary).
+    """
+    z_seq = branches["z_seq"]        # [N, H + 1, d_z]
+    act_vec = branches["act_vec"]    # [N, H, d_act]
+    act_raw = branches["act_raw"]    # [N, H, ...]
+    alive = branches["alive"]        # [N, H + 1]
+
+    N, Hp1, d_z = z_seq.shape
+    H = Hp1 - 1
+    device = z_seq.device
+    B = int(batch_size)
+
+    b_idx = torch.randint(0, N, (B,), device=device)
+    t_idx = torch.randint(0, H, (B,), device=device)
+    max_delta = H - t_idx  # in [1, H]
+    # Uniformly sample Delta in [1, max_delta] and weight explicitly by gamma^Delta
+    u = torch.rand(B, device=device)
+    delta = torch.floor(u * max_delta.to(torch.float32)).long().clamp(min=0) + 1
+    delta = torch.minimum(delta, max_delta)
+    f_idx = t_idx + delta
+
+    z_t = z_seq[b_idx, t_idx]            # [B, d_z]
+    z_pos = z_seq[b_idx, f_idx]          # [B, d_z]
+    alive_w = alive[b_idx, f_idx].detach()
+
+    # Small distance-scaled jitter matching real hindsight conditioning
+    dist = torch.linalg.vector_norm(z_pos - z_t, ord=2, dim=-1, keepdim=True)
+    sigma_jit = float(jitter_scale) * dist + float(jitter_min)
+    z_pos_jit = z_pos + sigma_jit * (torch.randn_like(z_pos) / math.sqrt(float(d_z)))
+
+    act_tgt = act_raw[b_idx, t_idx] if skill.action_type == "discrete" else act_vec[b_idx, t_idx]
+    logp = skill.log_prob(z_t, z_pos_jit, act_tgt)
+    gamma_w = torch.pow(float(gamma), delta.to(logp.dtype))
+    weights = gamma_w * alive_w
+    loss = -(weights * logp).mean()
+
+    with torch.no_grad():
+        stats = {
+            "imag_hs_loss": float(loss.item()),
+            "imag_hs_logp": float(logp.mean().item()),
+            "imag_hs_alive": float(alive_w.mean().item()),
+            "imag_hs_dist": float(dist.mean().item()),
+        }
+    return loss, stats
+
+
+def compute_skill_imagined_backprop_loss(
+    skill: SkillController,
+    wm,
+    e0: torch.Tensor,
+    h0: torch.Tensor,
+    z0: torch.Tensor,
+    z_goal: torch.Tensor,
+    *,
+    horizon: int = 8,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Direct continuous-action backprop of k-step latent arrival error through frozen MoP-JEPA into pi_theta.
+
+    Freezes all MoP-JEPA parameters during the rollout so zero gradients leak into wm.
+    Uses `detach_gru_action=True` in `imagine_step` so pi_theta must steer real predicted
+    dynamics e_{t+1} rather than exploiting direct a_t -> m_t shortcuts.
+    """
+    if skill.action_type != "continuous":
+        raise RuntimeError("Direct imagined backprop requires continuous actions; use 'hindsight' for discrete envs.")
+
+    H = max(1, int(horizon))
+    wm_req = [p.requires_grad for p in wm.parameters()]
+    for p in wm.parameters():
+        p.requires_grad_(False)
+
+    try:
+        e_cur, h_cur, z_cur = e0.detach(), h0.detach(), z0.detach()
+        z_tgt = z_goal.detach()
+        for _ in range(H):
+            mean, _ = skill.distribution_params(z_cur, z_tgt)
+            e_cur, h_cur, z_cur, _ = wm.imagine_step(
+                e_cur, h_cur, z_cur, mean, mode_sampling="soft", detach_gru_action=True
+            )
+        arr_dist = torch.sqrt((z_cur - z_tgt).pow(2).sum(dim=-1) + 1e-6)
+        loss = arr_dist.mean()
+    finally:
+        for p, r in zip(wm.parameters(), wm_req):
+            p.requires_grad_(r)
+
+    with torch.no_grad():
+        init_dist = torch.linalg.vector_norm(z0 - z_goal, ord=2, dim=-1).mean()
+        stats = {
+            "imag_bp_loss": float(loss.item()),
+            "imag_bp_init_dist": float(init_dist.item()),
+            "imag_bp_ratio": float((loss / init_dist.clamp(min=1e-4)).item()),
+        }
+    return loss, stats
+

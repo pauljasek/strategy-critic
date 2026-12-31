@@ -364,6 +364,48 @@ class MoPJEPAWorldModel(nn.Module):
         z = torch.cat([e, m], dim=-1)
         return z, h, e, m
 
+    def imagine_step(
+        self,
+        e_t: torch.Tensor,
+        h_t: torch.Tensor,
+        z_t: torch.Tensor,
+        a_t: torch.Tensor,
+        *,
+        mode_sampling: str = "categorical",
+        detach_gru_action: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Advance one imagined step inside MoP-JEPA dynamics -> (e_next, h_next, z_next, c_hat).
+
+        Args:
+            e_t: [B, d_e], h_t: [B, d_h], z_t: [B, d_z], a_t: [B, d_act]
+            mode_sampling:
+                - 'categorical': sample a sharp mode from router softmax (for imagined hindsight branches)
+                - 'argmax':      highest-probability mode
+                - 'soft':        differentiable softmax mixture (for direct continuous-action backprop)
+            detach_gru_action: if True, detaches a_t entering gru_ema (blocks trivial action->m shortcut)
+        """
+        d_t = self.dyn_mlp(torch.cat([z_t, a_t], dim=-1))
+        e_modes, r_logits = self.predict_modes(e_t, d_t)  # [B, K, d_e], [B, K]
+        probs = F.softmax(r_logits, dim=-1)
+
+        if mode_sampling == "categorical":
+            idx = torch.multinomial(probs, num_samples=1).squeeze(-1)
+            e_next = e_modes[torch.arange(e_t.shape[0], device=e_t.device), idx]
+        elif mode_sampling == "argmax":
+            idx = r_logits.argmax(dim=-1)
+            e_next = e_modes[torch.arange(e_t.shape[0], device=e_t.device), idx]
+        elif mode_sampling == "soft":
+            e_next = (e_modes * probs.unsqueeze(-1)).sum(dim=-2)
+        else:
+            raise ValueError(f"Unsupported mode_sampling '{mode_sampling}'.")
+
+        a_for_gru = a_t.detach() if detach_gru_action else a_t
+        h_next = self.gru_ema(torch.cat([e_next, a_for_gru], dim=-1), h_t)
+        m_next = torch.tanh(self.m_proj_ema(h_next))
+        z_next = torch.cat([e_next, m_next], dim=-1)
+        c_hat = torch.sigmoid(self.cont_head(torch.cat([e_next, d_t], dim=-1))).squeeze(-1)
+        return e_next, h_next, z_next, c_hat
+
 
 def _gru_warm_mask(is_first: torch.Tensor, warmup: int = 4) -> torch.Tensor:
     B, T = is_first.shape

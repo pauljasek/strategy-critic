@@ -65,7 +65,10 @@ from skill_layer import (
     ContrastiveActionLift,
     FeasibilityEnsemble,
     SkillController,
+    compute_skill_imagined_backprop_loss,
+    compute_skill_imagined_hindsight_loss,
     compute_skill_wgcsl_loss,
+    rollout_imagined_skill_branches,
     sample_hindsight_batch,
 )
 
@@ -458,6 +461,7 @@ def build_checkpoint_payload(
     stage: int,
     wm_frozen: bool,
     best_eval_return: float,
+    last_wm_dyn: float = float("inf"),
     wm: MoPJEPAWorldModel,
     skill: SkillController,
     lift: ContrastiveActionLift,
@@ -479,6 +483,7 @@ def build_checkpoint_payload(
         "stage": int(stage),
         "wm_frozen": bool(wm_frozen),
         "best_eval_return": float(best_eval_return),
+        "last_wm_dyn": float(last_wm_dyn),
         "models": {
             "wm": wm.state_dict(),
             "skill": skill.state_dict(),
@@ -561,6 +566,7 @@ def restore_checkpoint_payload(
         "stage": int(ckpt["stage"]),
         "wm_frozen": bool(ckpt.get("wm_frozen", False)),
         "best_eval_return": float(ckpt["best_eval_return"]),
+        "last_wm_dyn": float(ckpt.get("last_wm_dyn", float("inf"))),
     }
 
 
@@ -668,6 +674,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-action-lift", action="store_true", default=False, help="Ablation: disable BCE Action Lift")
     p.add_argument("--skill-lr", type=float, default=3e-4)
     p.add_argument("--lift-lr", type=float, default=3e-4)
+    p.add_argument(
+        "--skill-imag-mode",
+        type=str,
+        default="none",
+        choices=["none", "hindsight", "backprop", "both"],
+        help="Optional MoP-JEPA Skill Layer acceleration (pi_theta ONLY; hard boundary from lift & feasibility)",
+    )
+    p.add_argument("--skill-imag-weight", type=float, default=0.5, help="Weight on imagined hindsight WGCSL loss")
+    p.add_argument("--skill-imag-branches", type=int, default=64, help="Number of imagined branches rolled out per cycle")
+    p.add_argument("--skill-imag-horizon", type=int, default=0, help="Imagined rollout horizon (0 = macro_k)")
+    p.add_argument("--skill-imag-wm-thresh", type=float, default=0.5, help="Activate imagination once wm_dyn <= thresh (<=0 always on)")
+    p.add_argument("--skill-imag-bp-steps", type=int, default=8, help="Direct backprop steps per cycle when mode is backprop/both")
     p.add_argument("--feas-members", type=int, default=5)
     p.add_argument("--feas-batch-size", type=int, default=128)
     p.add_argument("--feas-lr", type=float, default=3e-4)
@@ -859,6 +877,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
     total_env_steps = 0
     wm_frozen = False
     best_eval_return = -float("inf")
+    last_wm_dyn = float("inf")
 
     if loaded_ckpt is not None:
         restored = restore_checkpoint_payload(
@@ -880,6 +899,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
         total_env_steps = restored["total_env_steps"]
         wm_frozen = restored["wm_frozen"]
         best_eval_return = restored["best_eval_return"]
+        last_wm_dyn = restored["last_wm_dyn"]
         print(
             f"[Phase1] Resumed from {args.resume_ckpt} at cycle={start_cycle}, "
             f"env_steps={total_env_steps}, episodes={buffer.num_episodes}, wm_frozen={wm_frozen}"
@@ -916,7 +936,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
         for _ in range(max(4, int(args.wm_stage0_steps))):
             seq_b = buffer.sample_wm_sequences(args.wm_batch_size, args.wm_seq_len, np_rng, device=device)
             optimizers["wm"].zero_grad(set_to_none=True)
-            wm_loss, _ = compute_mop_jepa_loss(
+            wm_loss, pre_wm_stats = compute_mop_jepa_loss(
                 wm,
                 seq_b["obs"],
                 seq_b["act"],
@@ -928,6 +948,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
             nn.utils.clip_grad_norm_(wm.trainable_parameters(), 5.0)
             optimizers["wm"].step()
             wm.sync_ema(tau=args.wm_ema_tau)
+            last_wm_dyn = float(pre_wm_stats.get("wm_dyn", last_wm_dyn))
         wm.hard_sync_ema()
         buffer.refresh_latents(wm, device=device)
 
@@ -1105,15 +1126,47 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                     nn.utils.clip_grad_norm_(wm.trainable_parameters(), 5.0)
                     optimizers["wm"].step()
                     wm.sync_ema(tau=args.wm_ema_tau)
+                    last_wm_dyn = float(wm_stats.get("wm_dyn", last_wm_dyn))
             t_wm = time.perf_counter() - t_wm0
 
             # ---------------------------------------------------------------
             # 3. Skill Layer (pi_theta, f_psi, f_0): Fastest (2x-4x N_Q) on full long buffer
+            #    Optional MoP-JEPA Skill Imagination trains pi_theta ONLY (hard boundary!)
             # ---------------------------------------------------------------
             t_skill0 = time.perf_counter()
             lift_stats: dict[str, float] = {}
             skill_stats: dict[str, float] = {}
+            imag_stats: dict[str, float] = {}
             use_inbatch_lift = int(args.skill_negatives) <= 0
+
+            imag_mode = str(getattr(args, "skill_imag_mode", "none"))
+            imag_thresh = float(getattr(args, "skill_imag_wm_thresh", 0.5))
+            imag_active = (imag_mode != "none") and (imag_thresh <= 0.0 or last_wm_dyn <= imag_thresh)
+            imag_h = int(getattr(args, "skill_imag_horizon", 0))
+            if imag_h <= 0:
+                imag_h = int(args.macro_k)
+            imag_branches = None
+
+            if imag_active and imag_mode in ("hindsight", "both"):
+                # Roll out short 1..k imagined branches ONCE per cycle inside frozen MoP-JEPA
+                n_br = max(8, int(getattr(args, "skill_imag_branches", 64)))
+                prefix_len = min(8, max(2, int(args.wm_seq_len)))
+                with torch.no_grad():
+                    br_seq = buffer.sample_wm_sequences(n_br, prefix_len, np_rng, device=device)
+                    z_pre, h_pre, e_pre, _ = wm.encode_sequence(
+                        br_seq["obs"], br_seq["act"], br_seq["is_first"], use_ema=True
+                    )
+                    imag_branches = rollout_imagined_skill_branches(
+                        wm,
+                        skill,
+                        e_pre[:, -1],
+                        h_pre[:, -1],
+                        z_pre[:, -1],
+                        horizon=imag_h,
+                        r_k=args.r_k,
+                    )
+
+            imag_weight = float(getattr(args, "skill_imag_weight", 0.5))
             for _ in range(skill_steps):
                 hb = sample_hindsight_batch(
                     buffer.episodes,
@@ -1125,6 +1178,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                     rng=np_rng,
                     device=device,
                 )
+                # HARD BOUNDARY: ContrastiveActionLift trains STRICTLY on real transitions `hb`
                 if not args.no_action_lift:
                     optimizers["lift"].zero_grad(set_to_none=True)
                     if use_inbatch_lift:
@@ -1148,9 +1202,52 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                     w_max=args.lift_w_max,
                     use_action_lift=(not args.no_action_lift),
                 )
+                if imag_branches is not None and imag_weight > 0.0:
+                    ih_loss, ih_stats = compute_skill_imagined_hindsight_loss(
+                        skill,
+                        imag_branches,
+                        batch_size=args.skill_batch_size,
+                        gamma=args.gamma,
+                        jitter_scale=args.skill_jitter,
+                    )
+                    s_loss = s_loss + imag_weight * ih_loss
+                    imag_stats.update(ih_stats)
                 s_loss.backward()
                 nn.utils.clip_grad_norm_(skill.parameters(), 5.0)
                 optimizers["skill"].step()
+
+            # Optional direct continuous-action backprop of k-step arrival error through frozen MoP-JEPA into pi_theta
+            if imag_active and imag_mode in ("backprop", "both") and skill.action_type == "continuous":
+                bp_steps = max(1, int(getattr(args, "skill_imag_bp_steps", 8)))
+                prefix_len = 6
+                seq_needed = prefix_len + imag_h + 1
+                for _ in range(bp_steps):
+                    with torch.no_grad():
+                        bp_seq = buffer.sample_wm_sequences(
+                            min(64, args.skill_batch_size), seq_needed, np_rng, device=device
+                        )
+                        z_all, h_all, e_all, _ = wm.encode_sequence(
+                            bp_seq["obs"], bp_seq["act"], bp_seq["is_first"], use_ema=True
+                        )
+                        # Only keep transitions without an episode reset inside [prefix_len, prefix_len + imag_h]
+                        no_reset = (bp_seq["is_first"][:, prefix_len : prefix_len + imag_h + 1] < 0.5).all(dim=1)
+                        if not bool(no_reset.any().item()):
+                            continue
+                        e0_bp = e_all[no_reset, prefix_len - 1]
+                        h0_bp = h_all[no_reset, prefix_len - 1]
+                        z0_bp = z_all[no_reset, prefix_len - 1]
+                        z_goal_bp = z_all[no_reset, prefix_len - 1 + imag_h]
+                    optimizers["skill"].zero_grad(set_to_none=True)
+                    bp_loss, bp_stats = compute_skill_imagined_backprop_loss(
+                        skill, wm, e0_bp, h0_bp, z0_bp, z_goal_bp, horizon=imag_h
+                    )
+                    (imag_weight * bp_loss).backward()
+                    nn.utils.clip_grad_norm_(skill.parameters(), 5.0)
+                    optimizers["skill"].step()
+                    imag_stats.update(bp_stats)
+
+            imag_stats["imag_active"] = 1.0 if imag_active else 0.0
+            imag_stats["last_wm_dyn"] = float(last_wm_dyn) if np.isfinite(last_wm_dyn) else -1.0
             t_skill = time.perf_counter() - t_skill0
 
             # ---------------------------------------------------------------
@@ -1305,6 +1402,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                             stage=stage,
                             wm_frozen=wm_frozen,
                             best_eval_return=best_eval_return,
+                            last_wm_dyn=last_wm_dyn,
                             wm=wm,
                             skill=skill,
                             lift=lift,
@@ -1332,6 +1430,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                         stage=stage,
                         wm_frozen=wm_frozen,
                         best_eval_return=best_eval_return,
+                        last_wm_dyn=last_wm_dyn,
                         wm=wm,
                         skill=skill,
                         lift=lift,
@@ -1380,6 +1479,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                 "wm": wm_stats,
                 "lift": lift_stats,
                 "skill": skill_stats,
+                "imag": imag_stats,
                 "feas": feas_stats,
                 "critic": critic_stats,
                 "architect": arch_stats,

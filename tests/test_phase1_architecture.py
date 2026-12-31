@@ -481,10 +481,14 @@ def test_phase1_discrete_env_smoke(tmp_path):
             "--stage0-cycles", "1",
             "--stage1-cycles", "1",
             "--total-cycles", "3",
+            "--rollouts-per-profile", "1",
             "--n-q", "2",
             "--skill-ratio", "2.0",
             "--wm-stage0-steps", "2",
             "--arch-steps", "1",
+            "--skill-imag-mode", "hindsight",
+            "--skill-imag-branches", "16",
+            "--skill-imag-wm-thresh", "0.0",
             "--eval-every", "3",
             "--eval-episodes", "2",
             "--ckpt-every", "3",
@@ -492,8 +496,58 @@ def test_phase1_discrete_env_smoke(tmp_path):
         ]
     )
     assert summary["total_env_steps"] > 0
+    assert summary["last_cycle"]["imag"]["imag_active"] == 1.0
+    assert "imag_hs_loss" in summary["last_cycle"]["imag"]
     assert os.path.exists(os.path.join(out_dir, "metrics.jsonl"))
     assert os.path.exists(os.path.join(out_dir, "latest.pt"))
     with open(os.path.join(out_dir, "summary.json")) as f:
         s = json.load(f)
     assert s["env"] == "CartPole-v1"
+
+
+def test_mop_jepa_skill_imagination_hindsight_and_backprop_hard_boundary():
+    """Verify MoP-JEPA Skill Imagination (hindsight + continuous backprop) trains pi_theta ONLY
+    with zero gradient leakage into MoP-JEPA, ContrastiveActionLift, or FeasibilityEnsemble."""
+    from skill_layer import (
+        compute_skill_imagined_backprop_loss,
+        compute_skill_imagined_hindsight_loss,
+        rollout_imagined_skill_branches,
+    )
+
+    torch.manual_seed(11)
+    wm = MoPJEPAWorldModel(d_obs=8, d_act=2, d_e=16, d_m=8, d_h=32, n_modes=4, action_type="continuous")
+    skill = SkillController(d_z=wm.d_z, action_dim=2, action_type="continuous", hidden_dim=32)
+
+    B = 8
+    e0 = torch.randn(B, wm.d_e)
+    h0 = torch.randn(B, wm.d_h)
+    z0 = torch.cat([e0, torch.tanh(wm.m_proj_ema(h0))], dim=-1)
+
+    # 1. Hindsight branch rollout & plain gamma^Delta WGCSL loss (pi_theta only)
+    branches = rollout_imagined_skill_branches(wm, skill, e0, h0, z0, horizon=6, r_k=2.0)
+    assert branches["z_seq"].shape == (B, 7, wm.d_z)
+    assert branches["act_vec"].shape == (B, 6, 2)
+
+    for p in wm.parameters():
+        p.grad = None
+    for p in skill.parameters():
+        p.grad = None
+
+    hs_loss, hs_stats = compute_skill_imagined_hindsight_loss(skill, branches, batch_size=32, gamma=0.99)
+    assert torch.isfinite(hs_loss) and "imag_hs_loss" in hs_stats
+    hs_loss.backward()
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in skill.parameters())
+    assert all(p.grad is None for p in wm.parameters()), "Imagined hindsight must not backprop into wm!"
+
+    # 2. Direct continuous-action backprop through frozen MoP-JEPA into pi_theta ONLY
+    for p in wm.parameters():
+        p.grad = None
+    for p in skill.parameters():
+        p.grad = None
+    z_goal = z0 + 0.5 * torch.randn_like(z0)
+    bp_loss, bp_stats = compute_skill_imagined_backprop_loss(skill, wm, e0, h0, z0, z_goal, horizon=4)
+    assert torch.isfinite(bp_loss) and "imag_bp_loss" in bp_stats
+    bp_loss.backward()
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in skill.parameters())
+    assert all(p.grad is None for p in wm.parameters()), "Imagined backprop leaked gradient into wm!"
+
