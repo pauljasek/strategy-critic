@@ -120,13 +120,15 @@ def batched_strategy_dist(
     """Differentiable forward pass of B 2-layer MLP strategies over states z.
 
     Args:
-        flat_params: [B, P] raw strategy MLP parameters
+        flat_params: [B, P] raw strategy MLP parameters (norm-bounded by bound_strategy_weights)
         spec:        PolicyGraphSpec with layer_dims = (d_z, H, H, 2*d_z)
         z:           [B, M, d_z] or [M, d_z] anchored belief states
-        r_k:         maximum local target displacement norm ||Delta z||_2 <= r_k
+        r_k:         empirical 1-step latent displacement scale (used purely as a scale normalizer,
+                     NOT a hard sphere wall, so high-velocity/contact deltas > r_k remain reachable
+                     with constant radial gradients)
 
     Returns:
-        mu:    [B, M, d_z] bounded mean displacement ||mu||_2 <= r_k
+        mu:    [B, M, d_z] linear scale-invariant mean displacement `raw_mu * (r_k / sqrt(d_z))`
         sigma: [B, M, d_z] scale-invariant diagonal Gaussian std (E[||sigma*eps||_2] in [0.05, 0.37]*r_k)
     """
     if flat_params.ndim == 1:
@@ -157,9 +159,10 @@ def batched_strategy_dist(
 
     raw_mu = x[..., :d_z]
     raw_log_std = x[..., d_z:]
-    mu = squash_to_ball(raw_mu, r_k=r_k)
+    r_unit = float(r_k) / math.sqrt(float(d_z))
+    mu = raw_mu * r_unit
     log_std = log_std_min + 0.5 * (torch.tanh(raw_log_std) + 1.0) * (log_std_max - log_std_min)
-    sigma = (float(r_k) / math.sqrt(float(d_z))) * torch.exp(log_std)
+    sigma = r_unit * torch.exp(log_std)
     return mu, sigma
 
 
@@ -179,7 +182,7 @@ def sample_strategy_displacement(
     if deterministic:
         dz = mu[0, 0]
     else:
-        dz = project_to_ball(mu[0, 0] + sigma[0, 0] * torch.randn_like(mu[0, 0]), r_k=r_k)
+        dz = mu[0, 0] + sigma[0, 0] * torch.randn_like(mu[0, 0])
     return dz
 
 

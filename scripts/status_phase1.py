@@ -91,7 +91,9 @@ def summarize_run(run_dir: str) -> None:
     pool_adiv = last.get("cycle_act_div", None)
     pool_adiv_s = f" act_div={pool_adiv:.3f}" if isinstance(pool_adiv, (int, float)) and pool_adiv == pool_adiv else ""
     cmd_sat = last.get("cycle_cmd_sat", None)
-    cmd_sat_s = f" sat={cmd_sat*100:.0f}%" if isinstance(cmd_sat, (int, float)) and cmd_sat == cmd_sat else ""
+    cmd_nr = last.get("cycle_cmd_norm_ratio", None)
+    cmd_nr_s = f" cmd/rk={cmd_nr:.2f}" if isinstance(cmd_nr, (int, float)) and cmd_nr == cmd_nr else ""
+    cmd_sat_s = f" ov4r={cmd_sat*100:.0f}%" if isinstance(cmd_sat, (int, float)) and cmd_sat == cmd_sat else ""
     wm_dyn = last.get("wm", {}).get("wm_dyn", float("nan"))
     wm_coord = last.get("wm", {}).get("wm_coord", float("nan"))
     wm_svreg = last.get("wm", {}).get("wm_svreg", float("nan"))
@@ -100,7 +102,7 @@ def summarize_run(run_dir: str) -> None:
         f"arr={last.get('feas', {}).get('feas_true_mean', float('nan')):.3f} "
         f"f_mae={last.get('feas', {}).get('feas_mae', float('nan')):.3f} "
         f"q_td={last.get('critic', {}).get('q_td_mae', float('nan')):.2f}{q_corr_s} "
-        f"arch_J={last.get('architect', {}).get('arch_J', float('nan')):.1f}{real_e_s}{pool_adiv_s}{cmd_sat_s}{imag_str}"
+        f"arch_J={last.get('architect', {}).get('arch_J', float('nan')):.1f}{real_e_s}{pool_adiv_s}{cmd_nr_s}{cmd_sat_s}{imag_str}"
     )
 
     # Compact automatic collapse / pathology monitor (only flags real issues in Stage 2+)
@@ -119,8 +121,8 @@ def summarize_run(run_dir: str) -> None:
         c_dcos = last.get("cycle_dir_cos", None)
         if isinstance(c_dcos, (int, float)) and c_dcos == c_dcos and c_dcos < 0.10:
             alerts.append(f"OFF_MANIFOLD(cos={c_dcos:+.2f})")
-        if isinstance(cmd_sat, (int, float)) and cmd_sat == cmd_sat and cmd_sat > 0.85:
-            alerts.append(f"CMD_SAT({cmd_sat*100:.0f}%)")
+        if isinstance(cmd_sat, (int, float)) and cmd_sat == cmd_sat and cmd_sat > 0.50:
+            alerts.append(f"CMD_BLOWUP({cmd_sat*100:.0f}%)")
         if isinstance(q_corr, (int, float)) and q_corr == q_corr and q_corr < 0.10:
             alerts.append(f"CRITIC_FLAT(q_r={q_corr:+.2f})")
         exp_m = profs.get("exploit")

@@ -426,7 +426,7 @@ def rollout_strategy_episode(
             cn = float(torch.linalg.vector_norm(dz_tau, ord=2).item())
             rn = float(torch.linalg.vector_norm(dz_real, ord=2).item())
             dir_cos = float(torch.dot(dz_tau, dz_real).item() / (cn * rn + 1e-8)) if (cn > 1e-6 and rn > 1e-6) else 0.0
-            cmd_sat = 1.0 if cn > 0.95 * float(r_k) else 0.0
+            cmd_sat = 1.0 if cn > 4.0 * float(r_k) else 0.0
             attempts.append(
                 CommandedAttempt(
                     z_start=z_tau.cpu().numpy().astype(np.float32),
@@ -2046,6 +2046,11 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                     critic_stats["q_corr"] = 0.0
             cycle_atts = [a for g in policy_groups for ep in g[0] for a in ep.attempts]
             cycle_cmd_sat = float(np.mean([getattr(a, "cmd_sat", 0.0) for a in cycle_atts])) if cycle_atts else float("nan")
+            cycle_cmd_norm_ratio = (
+                float(np.mean([float(np.linalg.norm(a.z_cmd - a.z_start)) for a in cycle_atts])) / max(float(args.r_k), 1e-3)
+                if cycle_atts
+                else float("nan")
+            )
             cycle_dir_cos = float(np.mean([getattr(a, "dir_cos", 0.0) for a in cycle_atts])) if cycle_atts else float("nan")
             rec = {
                 "cycle": int(cycle),
@@ -2061,6 +2066,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                 "cycle_act_div": float(cycle_act_div),
                 "cycle_dir_cos": float(cycle_dir_cos),
                 "cycle_cmd_sat": float(cycle_cmd_sat),
+                "cycle_cmd_norm_ratio": float(cycle_cmd_norm_ratio),
                 "r_k": float(args.r_k),
                 "best_elite_ret": float(elites.best.empirical_return) if elites.best else float("nan"),
                 "best_eval_return": float(best_eval_return) if best_eval_return > -1e18 else float("nan"),

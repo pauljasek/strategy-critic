@@ -244,10 +244,11 @@ def test_strategy_bounds_and_critic_permutation_invariance_and_unbounded_scalar(
         assert torch.all(w.norm(dim=-1) <= 2.0 + 1e-4)
         assert torch.all(b.abs() <= 1.0 + 1e-4)
 
-    # Check bounded local target displacement ||mu||_2 <= r_k
+    # Check unsquashed scale-invariant displacement (finite via weight bounds, not clipped at r_k)
     z_in = torch.randn(3, 8, d_z) * 10.0
     mu, sigma = batched_strategy_dist(bounded, spec, z_in, r_k=1.5)
-    assert torch.all(mu.norm(dim=-1) <= 1.5 + 1e-4)
+    assert torch.isfinite(mu).all()
+    assert float(mu.norm(dim=-1).max().item()) <= 15.0 * 1.5
     assert torch.all(sigma > 0.0)
 
     # Check Node 3 Critic exact hidden-neuron permutation invariance (layer 1 and layer 2)
@@ -797,8 +798,8 @@ def test_phase1_jumpy_trust_gate_blocks_premature_exploitation(tmp_path):
 
 
 def test_scale_invariant_strategy_and_wm_manifold_realism():
-    """Verify scale-invariant Strategy squash/sigma at small r_k & high d_z and WM manifold-realism pull."""
-    from phase1_strategy import compute_wm_manifold_realism_error, squash_to_ball
+    """Verify unsquashed linear scale-invariant Strategy output/sigma at small r_k & high d_z and WM manifold-realism pull."""
+    from phase1_strategy import compute_wm_manifold_realism_error
 
     torch.manual_seed(11)
     d_z, r_k = 48, 0.25
@@ -809,13 +810,13 @@ def test_scale_invariant_strategy_and_wm_manifold_realism():
     # 1. Scale-invariant sigma: expected L2 noise norm must be well below r_k (not 5x r_k!)
     noise_l2 = torch.sqrt(sigma.pow(2).sum(dim=-1))
     assert float(noise_l2.max().item()) <= 0.45 * r_k
-    assert float(mu.norm(dim=-1).max().item()) <= r_k + 1e-5
-    # 2. RMS-scaled squash_to_ball stays smoothly unsaturated with nonzero radial grad even at small r_k
-    raw = torch.randn(8, d_z, requires_grad=True)
-    sq = squash_to_ball(raw, r_k=r_k)
-    assert float(sq.norm(dim=-1).mean().item()) < 0.95 * r_k
-    sq.norm(dim=-1).sum().backward()
-    assert float(raw.grad.norm().item()) > 1e-3
+    # 2. Linear scale-invariant mu starts well-scaled (~O(r_k)) yet can smoothly exceed r_k without saturation
+    assert float(mu.norm(dim=-1).mean().item()) < 2.0 * r_k
+    fp_big = bound_strategy_weights(fp * 10.0, spec, max_row_norm=2.0, max_bias=1.0).detach().requires_grad_(True)
+    mu_big, _ = batched_strategy_dist(fp_big, spec, z, r_k=r_k)
+    assert float(mu_big.norm(dim=-1).max().item()) > r_k
+    mu_big.norm(dim=-1).sum().backward()
+    assert fp_big.grad is not None and float(fp_big.grad.norm().item()) > 1e-3
 
     # 3. WM manifold realism error: ~0 on-manifold, >0 off-manifold, gradient pulls strictly closer, zero WM/Skill grad
     for action_type in ("discrete", "continuous"):
