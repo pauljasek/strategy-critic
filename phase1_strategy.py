@@ -390,6 +390,9 @@ class Phase1StrategyCriticEnsemble(nn.Module):
             for po, pt in zip(online.parameters(), target.parameters()):
                 pt.data.mul_(1.0 - tau).add_(po.data, alpha=tau)
 
+    def _norm_dz(self, dz: torch.Tensor) -> torch.Tensor:
+        return dz / max(float(self.r_k), 1e-3)
+
     def forward_all_norm(
         self,
         flat_params: torch.Tensor,
@@ -400,7 +403,8 @@ class Phase1StrategyCriticEnsemble(nn.Module):
     ) -> torch.Tensor:
         """Return standardized Q predictions `[B, M, E]` across all E ensemble members."""
         nets = self.target_members if use_target else self.members
-        qs = [net(flat_params, z, dz) for net in nets]
+        dz_n = self._norm_dz(dz)
+        qs = [net(flat_params, z, dz_n) for net in nets]
         return torch.stack(qs, dim=-1)
 
     def forward_all(
@@ -426,7 +430,8 @@ class Phase1StrategyCriticEnsemble(nn.Module):
     ) -> torch.Tensor:
         """Fast raw scalar Q predictions `[B, M, E]` using pre-encoded GT strategy readouts."""
         nets = self.target_members if use_target else self.members
-        qs = [net.q_head(ro, z, dz) for net, ro in zip(nets, readouts)]
+        dz_n = self._norm_dz(dz)
+        qs = [net.q_head(ro, z, dz_n) for net, ro in zip(nets, readouts)]
         return self.denormalize_return(torch.stack(qs, dim=-1))
 
     def forward_mean_std(
@@ -477,8 +482,9 @@ class Phase1StrategyCriticEnsemble(nn.Module):
         device = flat_params.device
         # Encode each strategy's raw MLP weight graph ONCE per online member
         online_readouts = [net.encode_strategy(flat_params) for net in self.members]
+        dz_tau_n = self._norm_dz(dz_tau)
         q_pred_norm = torch.stack(
-            [net.q_head(ro, z_tau, dz_tau) for net, ro in zip(self.members, online_readouts)],
+            [net.q_head(ro, z_tau, dz_tau_n) for net, ro in zip(self.members, online_readouts)],
             dim=-1,
         )  # [B, M, E]
 
@@ -498,9 +504,10 @@ class Phase1StrategyCriticEnsemble(nn.Module):
             and init_rtg is not None
             and init_rtg.numel() >= 2
         ):
+            init_dz_n = self._norm_dz(init_dz)
             q_init_norm = torch.stack(
                 [
-                    net.q_head(ro, init_z.unsqueeze(1), init_dz.unsqueeze(1)).squeeze(1)
+                    net.q_head(ro, init_z.unsqueeze(1), init_dz_n.unsqueeze(1)).squeeze(1)
                     for net, ro in zip(self.members, online_readouts)
                 ],
                 dim=-1,
@@ -988,6 +995,8 @@ def compute_architect_loss(
     div_b = compute_output_space_diversity(mu_dz, ref_dz, r_k=r_k)  # [B]
     peer_div_b = compute_within_profile_peer_diversity(mu_dz, dial_ids, r_k=r_k)  # [B]
 
+    r_scale = max(float(r_k), 1e-3)
+    real_mult_val = float(q_scale.item())
     if float(realism_weight_scale) > 0.0 and wm is not None and anchor_e is not None and anchor_h is not None:
         realism_err_b = compute_wm_manifold_realism_error(
             mu_dz,
@@ -1001,6 +1010,16 @@ def compute_architect_loss(
             macro_k=macro_k,
             num_action_samples=realism_action_samples,
         )  # [B]
+        # Exact mu_dz-level gradient-norm balancing so ||g_real|| matches realism_weight_scale * ||g_Q||
+        # regardless of r_k (0.25 vs 3.0) or return scale (-10 vs 9000), with safe analytical floor near 0.
+        g_q_dz = torch.autograd.grad(-q_mean_b.mean(), mu_dz, retain_graph=True, allow_unused=True)[0]
+        g_r_dz = torch.autograd.grad(realism_err_b.mean(), mu_dz, retain_graph=True, allow_unused=True)[0]
+        if g_q_dz is not None and g_r_dz is not None:
+            with torch.no_grad():
+                gq_n = float(g_q_dz.norm().item())
+                gr_floor = 0.25 / (math.sqrt(float(B * M)) * r_scale)
+                gr_n = max(float(g_r_dz.norm().item()), gr_floor)
+                real_mult_val = max(float(q_scale.item()), min(gq_n / gr_n, 50.0 * float(q_scale.item())))
     else:
         realism_err_b = torch.zeros(B, device=device, dtype=z_states.dtype)
 
@@ -1009,7 +1028,6 @@ def compute_architect_loss(
     l_div_vec = torch.tensor([p.lambda_div for p in profile_objs], device=device, dtype=z_states.dtype)
     l_peer_div_vec = torch.tensor([p.lambda_peer_div for p in profile_objs], device=device, dtype=z_states.dtype)
 
-    r_scale = max(float(r_k), 1e-3)
     u_skill_parts = []
     for i, prof in enumerate(profile_objs):
         if prof.skill_mode == "safe_feasible":
@@ -1026,7 +1044,7 @@ def compute_architect_loss(
         + l_skill_vec * float(skill_weight_scale) * q_scale * u_skill_b
         + l_div_vec * float(div_weight_scale) * q_scale * div_b
         + l_peer_div_vec * float(div_weight_scale) * q_scale * peer_div_b
-        - float(realism_weight_scale) * q_scale * realism_err_b
+        - float(realism_weight_scale) * float(real_mult_val) * realism_err_b
     )
     loss = -j_per_sample.mean()
 
@@ -1042,5 +1060,6 @@ def compute_architect_loss(
             "arch_div": float(div_b.mean().item()),
             "arch_peer_div": float(peer_div_b.mean().item()),
             "arch_realism_err": float(realism_err_b.mean().item()),
+            "arch_real_mult": float(real_mult_val),
         }
     return loss, stats

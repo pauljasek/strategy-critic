@@ -36,6 +36,8 @@ STRICT REAL-DATA BOUNDARY:
 
 from __future__ import annotations
 
+import math
+
 from typing import Sequence
 
 import numpy as np
@@ -535,6 +537,7 @@ def compute_architect_rehearsal_loss(
     # Smoothly bounded curiosity bonus in [0, 1] * q_scale
     wm_cur_term = torch.tanh(sigma_wm_b / r_scale)
 
+    real_mult_val = float(q_scale.item())
     if float(realism_weight_scale) > 0.0 and wm is not None and anchor_e is not None and anchor_h is not None:
         from phase1_strategy import compute_wm_manifold_realism_error
 
@@ -550,6 +553,14 @@ def compute_architect_rehearsal_loss(
             macro_k=macro_k,
             num_action_samples=realism_action_samples,
         )
+        g_q_dz = torch.autograd.grad(-g_hat_b.mean(), dz0, retain_graph=True, allow_unused=True)[0]
+        g_r_dz = torch.autograd.grad(realism_err_b.mean(), dz0, retain_graph=True, allow_unused=True)[0]
+        if g_q_dz is not None and g_r_dz is not None:
+            with torch.no_grad():
+                gq_n = float(g_q_dz.norm().item())
+                gr_floor = 0.25 / (math.sqrt(float(B * M)) * r_scale)
+                gr_n = max(float(g_r_dz.norm().item()), gr_floor)
+                real_mult_val = max(float(q_scale.item()), min(gq_n / gr_n, 50.0 * float(q_scale.item())))
     else:
         realism_err_b = torch.zeros(B, device=device, dtype=z_states.dtype)
 
@@ -560,7 +571,7 @@ def compute_architect_rehearsal_loss(
         + l_div_vec * float(div_weight_scale) * q_scale * div_b
         + l_peer_div_vec * float(div_weight_scale) * q_scale * peer_div_b
         + wm_cur_vec * float(wm_curiosity_scale) * q_scale * wm_cur_term
-        - float(realism_weight_scale) * q_scale * realism_err_b
+        - float(realism_weight_scale) * float(real_mult_val) * realism_err_b
     )
     loss = -j_per_sample.mean()
 
@@ -577,6 +588,7 @@ def compute_architect_rehearsal_loss(
             "arch_div": float(div_b.mean().item()),
             "arch_peer_div": float(peer_div_b.mean().item()),
             "arch_realism_err": float(realism_err_b.mean().item()),
+            "arch_real_mult": float(real_mult_val),
         }
     return loss, stats
 

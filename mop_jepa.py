@@ -1030,23 +1030,30 @@ class Phase1ReplayBuffer:
         rng: np.random.Generator,
         *,
         recency_episodes: int | None = None,
+        fresh_frac: float = 0.0,
+        fresh_episodes: int = 64,
         device: torch.device | str = "cpu",
     ) -> dict[str, torch.Tensor]:
         """Sample a policy-grouped batch of k-step macro-transitions in O(episodes + B * M).
 
         Samples distinct strategies without replacement when possible (maximizing pairwise
-        RankNet contrast), returning both transition-level MC RTGs and initial-state (z_0, dz_0, G_0).
+        RankNet contrast), optionally prioritizing `fresh_frac` strategies from the most recent
+        `fresh_episodes` episodes so the Critic adapts immediately to newly discovered policies.
         """
         w = int(recency_episodes if recency_episodes is not None else self.critic_recency_episodes)
         recent = self.episodes[-w:]
         eps_by_sid: dict[int, list[EpisodeTrajectory]] = {}
-        for ep in recent:
+        fresh_cut = max(0, len(recent) - int(fresh_episodes)) if int(fresh_episodes) > 0 else len(recent)
+        fresh_sids_set: set[int] = set()
+        for idx_ep, ep in enumerate(recent):
             if not ep.macro_transitions:
                 continue
             sid0 = ep.macro_transitions[0].strategy_id
             if sid0 not in self.strategy_params:
                 continue
             eps_by_sid.setdefault(sid0, []).append(ep)
+            if idx_ep >= fresh_cut:
+                fresh_sids_set.add(sid0)
 
         if not eps_by_sid:
             raise RuntimeError("No macro transitions stored in critic recency window.")
@@ -1054,7 +1061,27 @@ class Phase1ReplayBuffer:
         sids = list(eps_by_sid.keys())
         B = int(num_strategies)
         M = int(transitions_per_strategy)
-        if len(sids) >= B:
+        ff = float(np.clip(fresh_frac, 0.0, 1.0))
+        if ff > 0.0 and fresh_sids_set and len(sids) >= B:
+            fresh_sids = [s for s in sids if s in fresh_sids_set]
+            n_fresh = min(len(fresh_sids), int(round(B * ff)))
+            chosen_fresh = (
+                [fresh_sids[int(i)] for i in rng.choice(len(fresh_sids), size=n_fresh, replace=False)]
+                if n_fresh > 0
+                else []
+            )
+            chosen_set = set(chosen_fresh)
+            rem_sids = [s for s in sids if s not in chosen_set]
+            n_rem = B - len(chosen_fresh)
+            if n_rem > 0:
+                if len(rem_sids) >= n_rem:
+                    chosen_rem = [rem_sids[int(i)] for i in rng.choice(len(rem_sids), size=n_rem, replace=False)]
+                else:
+                    chosen_rem = [sids[int(i)] for i in rng.integers(0, len(sids), size=n_rem)]
+            else:
+                chosen_rem = []
+            chosen_sids = chosen_fresh + chosen_rem
+        elif len(sids) >= B:
             sel = rng.choice(len(sids), size=B, replace=False)
             chosen_sids = [sids[int(i)] for i in sel]
         else:

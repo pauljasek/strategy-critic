@@ -923,7 +923,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--arch-sigma-q-clip", type=float, default=50.0)
     p.add_argument("--arch-skill-scale", type=float, default=0.5, help="Q-scale-normalized skill dial weight")
     p.add_argument("--arch-div-scale", type=float, default=1.5, help="Q-scale-normalized output-space diversity & peer repulsion weight")
-    p.add_argument("--arch-realism-scale", type=float, default=2.0, help="Q-scale-normalized MoP-JEPA manifold-realism weight across all dials (<=0 disables)")
+    p.add_argument("--arch-realism-scale", type=float, default=1.2, help="Gradient-norm-balanced MoP-JEPA manifold-realism weight across all dials (<=0 disables)")
     p.add_argument("--arch-realism-samples", type=int, default=8, help="Number of sampled actions per state for continuous MoP-JEPA manifold realism")
 
     # General World-Model (MoP-JEPA / Jumpy Macro) Accelerations (all 1-flag ablatable, default OFF)
@@ -956,8 +956,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     # Replay Windows, Archive, Eval & Checkpointing
     p.add_argument("--max-episodes", type=int, default=4000)
-    p.add_argument("--critic-recency-episodes", type=int, default=600)
-    p.add_argument("--feas-recency-episodes", type=int, default=600)
+    p.add_argument("--critic-recency-episodes", type=int, default=200)
+    p.add_argument("--critic-fresh-frac", type=float, default=0.5, help="Fraction of Critic batch strategies drawn from latest ~2 cycles (fast adaptation)")
+    p.add_argument("--feas-recency-episodes", type=int, default=200)
     p.add_argument("--use-elite-archive", action="store_true", default=False, help="Maintain EliteArchive for repulsion/eval (default: OFF, pure fresh Architect)")
     p.add_argument("--no-elite-archive", action="store_false", dest="use_elite_archive")
     p.add_argument("--elite-archive-size", type=int, default=24)
@@ -1725,12 +1726,16 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                 rank_w = float(getattr(args, "critic_rank_weight", 0.5))
                 td_lcb_b = float(getattr(args, "critic_td_lcb_beta", 0.5))
                 boot_p = float(getattr(args, "critic_bootstrap_prob", 0.85))
+                fresh_frac = float(getattr(args, "critic_fresh_frac", 0.5))
+                fresh_eps = max(32, 2 * len(active_profiles) * int(args.rollouts_per_profile) * int(args.episodes_per_policy))
                 for q_step in range(n_q):
                     cb = buffer.sample_macro_batch(
                         args.critic_strategies_per_batch,
                         args.critic_trans_per_strategy,
                         np_rng,
                         recency_episodes=args.critic_recency_episodes,
+                        fresh_frac=fresh_frac,
+                        fresh_episodes=fresh_eps,
                         device=device,
                     )
                     optimizers["critic"].zero_grad(set_to_none=True)
