@@ -244,12 +244,13 @@ def test_strategy_bounds_and_critic_permutation_invariance_and_unbounded_scalar(
         assert torch.all(w.norm(dim=-1) <= 2.0 + 1e-4)
         assert torch.all(b.abs() <= 1.0 + 1e-4)
 
-    # Check unsquashed scale-invariant displacement (finite via weight bounds, not clipped at r_k)
+    # Check unsquashed scale-invariant displacement (finite via weight bounds, stochastic via eps)
     z_in = torch.randn(3, 8, d_z) * 10.0
-    mu, sigma = batched_strategy_dist(bounded, spec, z_in, r_k=1.5)
-    assert torch.isfinite(mu).all()
-    assert float(mu.norm(dim=-1).max().item()) <= 15.0 * 1.5
-    assert torch.all(sigma > 0.0)
+    dz1, _ = batched_strategy_dist(bounded, spec, z_in, r_k=1.5)
+    dz2, _ = batched_strategy_dist(bounded, spec, z_in, r_k=1.5)
+    assert torch.isfinite(dz1).all()
+    assert float(dz1.norm(dim=-1).max().item()) <= 15.0 * 1.5
+    assert not torch.allclose(dz1, dz2)
 
     # Check Node 3 Critic exact hidden-neuron permutation invariance (layer 1 and layer 2)
     critic = Phase1StrategyCriticEnsemble(
@@ -305,11 +306,12 @@ def test_architect_gradient_flow_frozen_critics_and_permutation_safe_diversity()
     z_states = torch.randn(10, d_z)
     elite_fp = sample_random_strategy_params(spec).unsqueeze(0)
 
-    # Verify output-space diversity gives ~0 distance to a weight-permuted copy of the elite (no permutation cheating!)
+    # Verify CRN output-space diversity gives ~0 distance to a weight-permuted copy of the elite (no permutation/noise cheating!)
     perm = torch.randperm(16)
     elite_perm = _permute_strategy_hidden(elite_fp[0], spec, 1, perm).unsqueeze(0)
-    dz_orig, _ = batched_strategy_dist(elite_fp, spec, z_states, r_k=2.0)
-    dz_perm, _ = batched_strategy_dist(elite_perm, spec, z_states, r_k=2.0)
+    eps_shared = torch.randn(1, z_states.shape[0], spec.layer_dims[0] - d_z)
+    dz_orig, _ = batched_strategy_dist(elite_fp, spec, z_states, r_k=2.0, eps=eps_shared)
+    dz_perm, _ = batched_strategy_dist(elite_perm, spec, z_states, r_k=2.0, eps=eps_shared)
     div_cheat = compute_output_space_diversity(dz_perm, dz_orig, r_k=2.0)
     assert float(div_cheat.item()) < 1e-3, f"Permutation cheating gained diversity: {div_cheat.item()}"
 
@@ -942,14 +944,14 @@ def test_v19_wm_skill_closed_loop_rehearsal_and_end_to_end(tmp_path):
             hidden_dim=32,
         )
 
-        # 1. SkillController.differentiable_action stochastic (default) + deterministic semantics & grad
+        # 1. SkillController.differentiable_action deterministic semantics + smooth backward grad
         z_in = torch.randn(12, d_z)
         z_goal = (z_in + 0.5 * torch.randn(12, d_z)).detach().requires_grad_(True)
         a_diff_1 = skill.differentiable_action(z_in, z_goal, discrete_temp=1.0)
         a_diff_2 = skill.differentiable_action(z_in, z_goal, discrete_temp=1.0)
         assert a_diff_1.shape == (12, action_dim)
-        # Stochastic by default: two independent draws must differ
-        assert not torch.allclose(a_diff_1, a_diff_2)
+        # Deterministic SkillController: repeated calls on identical inputs match exactly
+        assert torch.allclose(a_diff_1, a_diff_2, atol=1e-6)
         if action_type == "discrete":
             # Forward values must be exact one-hot vectors
             assert torch.allclose(a_diff_1.sum(dim=-1), torch.ones(12))
@@ -958,8 +960,7 @@ def test_v19_wm_skill_closed_loop_rehearsal_and_end_to_end(tmp_path):
             assert torch.all((a_diff_1 >= -1.0) & (a_diff_1 <= 1.0))
             with torch.no_grad():
                 a_det = skill.act(z_in, z_goal, deterministic=True)
-                a_diff_det = skill.differentiable_action(z_in, z_goal, stochastic=False)
-            assert torch.allclose(a_diff_det, a_det, atol=1e-6)
+            assert torch.allclose(a_diff_1, a_det, atol=1e-6)
         (a_diff_1 * torch.randn_like(a_diff_1)).sum().backward()
         assert z_goal.grad is not None and float(z_goal.grad.norm().item()) > 1e-6
 
@@ -976,19 +977,29 @@ def test_v19_wm_skill_closed_loop_rehearsal_and_end_to_end(tmp_path):
             assert torch.allclose(v1, v2, atol=1e-6) and torch.allclose(v1, v3, atol=1e-6)
             assert torch.allclose(s1, s2, atol=1e-6) and torch.allclose(s1, s3, atol=1e-6)
 
-        # 2. Closed-loop S -> Skill -> MoP-JEPA -> Q rehearsal loss & strict gradient isolation
-        for mod in (wm, skill, critic, feas, architect):
-            mod.zero_grad(set_to_none=True)
-        req_before = {
-            name: [p.requires_grad for p in mod.parameters()]
-            for name, mod in [("wm", wm), ("skill", skill), ("critic", critic), ("feas", feas)]
-        }
+        # 1c. CRN rehearsal: two identical stochastic S(z, eps) copies must yield ~0 trajectory diversity (no noise cheating!)
+        from wm_acceleration import compute_trajectory_diversity, rehearse_strategies_wm_skill
 
         M = 6
         e0 = torch.randn(M, d_e)
         h0 = torch.randn(M, wm.d_h)
         m0 = torch.tanh(wm.m_proj_ema(h0)).detach()
         z0 = torch.cat([e0, m0], dim=-1)
+        with torch.no_grad():
+            fp_dup = torch.cat([fp_v, fp_v], dim=0)
+            reh_dup = rehearse_strategies_wm_skill(
+                fp_dup, spec, wm, skill, critic, e0, h0, z0, horizon_macro=3, macro_k=1, r_k=1.5
+            )
+            div_dup = compute_trajectory_diversity(reh_dup["z_traj"], None, r_k=1.5)
+            assert float(div_dup.max().item()) < 1e-3, f"CRN failed: identical policies got div={div_dup}"
+
+        # 2. Closed-loop S -> Skill -> MoP-JEPA -> V rehearsal loss & strict gradient isolation
+        for mod in (wm, skill, critic, feas, architect):
+            mod.zero_grad(set_to_none=True)
+        req_before = {
+            name: [p.requires_grad for p in mod.parameters()]
+            for name, mod in [("wm", wm), ("skill", skill), ("critic", critic), ("feas", feas)]
+        }
 
         loss, stats = compute_architect_wm_rehearsal_loss(
             architect,
@@ -1027,12 +1038,12 @@ def test_v19_wm_skill_closed_loop_rehearsal_and_end_to_end(tmp_path):
                 f"requires_grad flags not restored for {name}"
             )
 
-    # 3. End-to-end CartPole smoke run + bit-exact resume with v19 flags
-    out_a = str(tmp_path / "v19_full")
-    out_b = str(tmp_path / "v19_split")
+    # 3. End-to-end CartPole smoke run + bit-exact resume with v21 flags (d_eps=32, k_max=16)
+    out_a = str(tmp_path / "v21_full")
+    out_b = str(tmp_path / "v21_split")
     common = [
         "--env", "CartPole-v1",
-        "--seed", "19",
+        "--seed", "21",
         "--threads", "1",
         "--stage0-cycles", "1",
         "--stage1-cycles", "1",
@@ -1046,7 +1057,8 @@ def test_v19_wm_skill_closed_loop_rehearsal_and_end_to_end(tmp_path):
         "--jepa-slow-steps", "2",
         "--no-freeze-jepa-after-stage0",
         "--macro-k", "1",
-        "--k-max", "6",
+        "--k-max", "16",
+        "--strategy-noise-dim", "32",
         "--skill-gamma", "0.95",
         "--critic-history-frac", "0.25",
         "--critic-init-weight", "1.0",
@@ -1086,6 +1098,7 @@ def test_v19_wm_skill_closed_loop_rehearsal_and_end_to_end(tmp_path):
     assert len(recs_a) == 4 and len(recs_b) == 4
     assert recs_a[-1]["architect"].get("wm_imag_arch_active") == 1.0
     assert recs_b[-1]["architect"].get("wm_imag_arch_active") == 1.0
+    assert "cycle_pol_stoch" in recs_a[-1]
     assert recs_a[-1]["total_env_steps"] == recs_b[-1]["total_env_steps"]
     assert recs_a[-1]["eval"]["eval_mean"] == pytest.approx(recs_b[-1]["eval"]["eval_mean"], abs=1e-6)
     assert recs_a[-1]["architect"]["arch_loss"] == pytest.approx(

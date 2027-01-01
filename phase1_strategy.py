@@ -47,11 +47,23 @@ def build_strategy_spec(
     d_z: int,
     hidden_dim: int = 32,
     activation: str = "tanh",
+    noise_dim: int = 32,
 ) -> PolicyGraphSpec:
     """Build exact PolicyGraphSpec for a plain stateless 2-layer MLP Strategy S.
 
-    Topology: d_z -> hidden_dim -> hidden_dim -> 2 * d_z (mean raw + log_std raw).
+    - When `noise_dim > 0` (v21 default, e.g. `noise_dim=32`):
+      Noise-injected stochastic Strategy S(z, eps) -> Delta z with topology
+      `(d_z + noise_dim) -> hidden_dim -> hidden_dim -> d_z`.
+      Produces arbitrarily correlated, multi-modal latent displacements across all `d_z` dims.
+    - When `noise_dim == 0` (legacy diagonal Gaussian):
+      Topology `d_z -> hidden_dim -> hidden_dim -> 2 * d_z` (mean raw + log_std raw).
     """
+    n_dim = max(0, int(noise_dim))
+    if n_dim > 0:
+        return PolicyGraphSpec(
+            layer_dims=(int(d_z) + n_dim, int(hidden_dim), int(hidden_dim), int(d_z)),
+            activation=str(activation),
+        )
     return PolicyGraphSpec(
         layer_dims=(int(d_z), int(hidden_dim), int(hidden_dim), 2 * int(d_z)),
         activation=str(activation),
@@ -116,20 +128,23 @@ def batched_strategy_dist(
     r_k: float = 2.0,
     log_std_min: float = -3.0,
     log_std_max: float = -1.0,
+    eps: torch.Tensor | None = None,
+    shared_eps: bool = False,
+    deterministic: bool = False,
+    generator: torch.Generator | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Differentiable forward pass of B 2-layer MLP strategies over states z.
 
-    Args:
-        flat_params: [B, P] raw strategy MLP parameters (norm-bounded by bound_strategy_weights)
-        spec:        PolicyGraphSpec with layer_dims = (d_z, H, H, 2*d_z)
-        z:           [B, M, d_z] or [M, d_z] anchored belief states
-        r_k:         empirical 1-step latent displacement scale (used purely as a scale normalizer,
-                     NOT a hard sphere wall, so high-velocity/contact deltas > r_k remain reachable
-                     with constant radial gradients)
+    Supports both:
+      1. Noise-injected stochastic Strategy S(z, eps) -> Delta z (`spec.layer_dims[0] > d_z`),
+         where `eps ~ N(0, I_{noise_dim})` is concatenated to `z`. Pass `shared_eps=True` (or
+         an explicit `[1, M, noise_dim]` tensor `eps`) for Common Random Numbers (CRN) across
+         the B strategies so identical policies cannot cheat behavioral diversity via noise.
+      2. Legacy diagonal-Gaussian Strategy S(z) -> (mu, sigma) (`spec.layer_dims[0] == d_z`).
 
     Returns:
-        mu:    [B, M, d_z] linear scale-invariant mean displacement `raw_mu * (r_k / sqrt(d_z))`
-        sigma: [B, M, d_z] scale-invariant diagonal Gaussian std (E[||sigma*eps||_2] in [0.05, 0.37]*r_k)
+        `(dz, zeros)` for noise-injected S(z, eps) (already stochastic via `eps`), or
+        `(mu, sigma)` for legacy diagonal-Gaussian S(z).
     """
     if flat_params.ndim == 1:
         flat_params = flat_params.unsqueeze(0)
@@ -141,7 +156,29 @@ def batched_strategy_dist(
     else:
         raise ValueError(f"Expected z with 2 or 3 dims, got shape {tuple(z.shape)}")
 
-    d_z = spec.layer_dims[0]
+    M = x.shape[1]
+    d_z = int(x.shape[-1])
+    in_dim = int(spec.layer_dims[0])
+    out_dim = int(spec.layer_dims[-1])
+    noise_dim = in_dim - d_z
+
+    if noise_dim > 0:
+        if eps is not None:
+            if eps.ndim == 2:
+                eps_in = eps.unsqueeze(0).expand(B, M, noise_dim)
+            elif eps.shape[0] == 1 and B > 1:
+                eps_in = eps.expand(B, M, noise_dim)
+            else:
+                eps_in = eps
+        elif deterministic:
+            eps_in = torch.zeros(B, M, noise_dim, device=x.device, dtype=x.dtype)
+        elif shared_eps:
+            e1 = torch.randn(1, M, noise_dim, device=x.device, dtype=x.dtype, generator=generator)
+            eps_in = e1.expand(B, M, noise_dim)
+        else:
+            eps_in = torch.randn(B, M, noise_dim, device=x.device, dtype=x.dtype, generator=generator)
+        x = torch.cat([x, eps_in], dim=-1)
+
     num_slices = len(spec.param_slices)
     for idx, sl in enumerate(spec.param_slices):
         w = flat_params[:, sl.w_start : sl.w_end].view(B, sl.out_dim, sl.in_dim)
@@ -157,9 +194,13 @@ def batched_strategy_dist(
             elif spec.activation == "gelu":
                 x = F.gelu(x)
 
+    r_unit = float(r_k) / math.sqrt(float(d_z))
+    if out_dim == d_z:
+        dz = x * r_unit
+        return dz, torch.zeros_like(dz)
+
     raw_mu = x[..., :d_z]
     raw_log_std = x[..., d_z:]
-    r_unit = float(r_k) / math.sqrt(float(d_z))
     mu = raw_mu * r_unit
     log_std = log_std_min + 0.5 * (torch.tanh(raw_log_std) + 1.0) * (log_std_max - log_std_min)
     sigma = r_unit * torch.exp(log_std)
@@ -179,6 +220,12 @@ def sample_strategy_displacement(
     """Evaluate a single strategy S on state z_t ([d_z] or [1, d_z]) -> Delta z_t ([d_z])."""
     fp = flat_params.unsqueeze(0) if flat_params.ndim == 1 else flat_params
     z_in = z_t.view(1, 1, -1)
+    d_z = int(z_in.shape[-1])
+    if int(spec.layer_dims[0]) > d_z:
+        dz, _ = batched_strategy_dist(
+            fp, spec, z_in, r_k=r_k, deterministic=deterministic, generator=generator
+        )
+        return dz[0, 0]
     mu, sigma = batched_strategy_dist(fp, spec, z_in, r_k=r_k)
     if deterministic:
         dz = mu[0, 0]
@@ -1053,7 +1100,15 @@ def compute_architect_loss(
     # Synthesize B bounded 2-layer MLP strategies directly from A_phi(xi, d)
     theta_s = architect(xi, dial_ids)  # [B, P]
     z_exp = z_states.unsqueeze(0).expand(B, M, -1)  # [B, M, d_z]
-    mu_dz, _ = batched_strategy_dist(theta_s, architect.graph_spec, z_exp, r_k=r_k)  # [B, M, d_z]
+    noise_dim_a = max(0, int(architect.graph_spec.layer_dims[0]) - int(z_states.shape[-1]))
+    eps_crn_a = (
+        torch.randn(1, M, noise_dim_a, device=device, dtype=z_states.dtype)
+        if noise_dim_a > 0
+        else None
+    )
+    mu_dz, _ = batched_strategy_dist(
+        theta_s, architect.graph_spec, z_exp, r_k=r_k, eps=eps_crn_a
+    )  # [B, M, d_z]
     z_cmd = z_exp + mu_dz
 
     # Freeze critic and feasibility parameters during Architect backward pass (saves CPU & ensures no leakage)
@@ -1081,7 +1136,9 @@ def compute_architect_loss(
     with torch.no_grad():
         if elite_params is not None and elite_params.shape[0] > 0:
             e_z = z_states.unsqueeze(0).expand(elite_params.shape[0], M, -1)
-            ref_dz, _ = batched_strategy_dist(elite_params.to(device), architect.graph_spec, e_z, r_k=r_k)
+            ref_dz, _ = batched_strategy_dist(
+                elite_params.to(device), architect.graph_spec, e_z, r_k=r_k, eps=eps_crn_a
+            )
         else:
             ref_idx = [i for i, p in enumerate(profile_objs) if p.name in ("exploit", "safe-feasible")]
             ref_dz = mu_dz[ref_idx].detach() if ref_idx else None

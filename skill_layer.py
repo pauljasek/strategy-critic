@@ -88,11 +88,9 @@ class SkillController(nn.Module):
         )
         if self.action_type == "continuous":
             self.mean_head = nn.Linear(hidden_dim, self.action_dim)
-            self.log_std_head = nn.Linear(hidden_dim, self.action_dim)
+            self.log_std_head = None
             nn.init.normal_(self.mean_head.weight, std=0.02)
             nn.init.zeros_(self.mean_head.bias)
-            nn.init.zeros_(self.log_std_head.weight)
-            nn.init.constant_(self.log_std_head.bias, -0.7)
             self.logits_head = None
         elif self.action_type == "discrete":
             self.logits_head = nn.Linear(hidden_dim, self.action_dim)
@@ -112,7 +110,7 @@ class SkillController(nn.Module):
         h = self._encode_inputs(z_t, z_goal)
         if self.action_type == "continuous":
             mean = torch.tanh(self.mean_head(h))
-            log_std = torch.clamp(self.log_std_head(h), self.log_std_min, self.log_std_max)
+            log_std = torch.full_like(mean, -10.0)
             return mean, log_std
         logits = self.logits_head(h)
         return (logits,)
@@ -123,25 +121,20 @@ class SkillController(nn.Module):
         z_goal: torch.Tensor,
         *,
         discrete_temp: float = 1.0,
-        stochastic: bool = True,
+        stochastic: bool = False,
     ) -> torch.Tensor:
-        """Differentiable action vector `[..., action_dim]` for closed-loop WM imagination.
+        """Differentiable deterministic action vector `[..., action_dim]` for closed-loop WM imagination.
 
-        When `stochastic=True` (default):
-        - Continuous: reparameterized sample `clamp(mean + exp(log_std) * eps, -1, 1)` matching
-          real stochastic execution so the Architect directly feels Skill uncertainty (`log_std`).
-        - Discrete:   straight-through Gumbel-Softmax one-hot sample from `softmax(logits)`,
-          matching real stochastic categorical execution with smooth backward gradients.
-        When `stochastic=False`:
-        - Continuous: deterministic `mean` in [-1, 1].
-        - Discrete:   straight-through `argmax` one-hot with softmax backward gradient.
+        All policy stochasticity lives in Strategy S(z, eps); SkillController is a deterministic
+        goal-conditioned actuator mapping `(z_t, z_goal) -> a_t`:
+        - Continuous: deterministic `tanh(mean_head(h))` in (-1, 1).
+        - Discrete:   straight-through `argmax` one-hot (`one_hot - probs.detach() + probs`),
+                      feeding exact one-hot vectors into MoP-JEPA in the forward pass while
+                      propagating smooth softmax gradients in the backward pass.
         """
         if self.action_type == "continuous":
-            mean, log_std = self.distribution_params(z_t, z_goal)
-            if not stochastic:
-                return mean
-            eps = torch.randn_like(mean)
-            return torch.clamp(mean + torch.exp(log_std) * eps, -1.0, 1.0)
+            mean, _ = self.distribution_params(z_t, z_goal)
+            return mean
         (logits,) = self.distribution_params(z_t, z_goal)
         tau = max(float(discrete_temp), 1e-3)
         if stochastic:
@@ -152,13 +145,16 @@ class SkillController(nn.Module):
         return one_hot - probs.detach() + probs
 
     def log_prob(self, z_t: torch.Tensor, z_goal: torch.Tensor, action: torch.Tensor) -> torch.Tensor:
-        """Compute log pi_theta(a_t | z_t, z_goal) -> [B]."""
+        """Compute per-sample WGCSL negative loss score `[B]` (higher is better).
+
+        - Continuous: negative Smooth-L1 (Huber, beta=0.25) regression loss summed over action dims
+          so deterministic `SkillController` trains cleanly with zero forced noise floor and
+          outlier robustness at larger `k_max`.
+        - Discrete:   negative cross-entropy with `label_smoothing`.
+        """
         if self.action_type == "continuous":
-            mean, log_std = self.distribution_params(z_t, z_goal)
-            std = torch.exp(log_std)
-            var = std.pow(2)
-            lp = -0.5 * (((action - mean).pow(2) / (var + 1e-8)) + 2.0 * log_std + math.log(2.0 * math.pi))
-            return lp.sum(dim=-1)
+            pred, _ = self.distribution_params(z_t, z_goal)
+            return -F.smooth_l1_loss(pred, action, reduction="none", beta=0.25).sum(dim=-1)
         (logits,) = self.distribution_params(z_t, z_goal)
         if action.ndim == 2 and action.shape[-1] == self.action_dim:
             act_idx = action.argmax(dim=-1).long()
@@ -172,29 +168,23 @@ class SkillController(nn.Module):
         z_t: torch.Tensor,
         z_goal: torch.Tensor,
         *,
-        deterministic: bool = False,
+        deterministic: bool = True,
         generator: torch.Generator | None = None,
     ) -> torch.Tensor:
-        """Sample or take deterministic action for env execution.
+        """Deterministic goal-conditioned actuator execution (stochasticity lives in Strategy S(z, eps)).
 
         Returns:
-            continuous: [..., action_dim] in [-1, 1]
+            continuous: [..., action_dim] in (-1, 1)
             discrete:   [...] int64 action index
         """
         if self.action_type == "continuous":
-            mean, log_std = self.distribution_params(z_t, z_goal)
-            if deterministic:
-                return mean
-            if generator is not None:
-                eps = torch.randn(mean.shape, dtype=mean.dtype, device=mean.device, generator=generator)
-            else:
-                eps = torch.randn_like(mean)
-            return torch.clamp(mean + torch.exp(log_std) * eps, -1.0, 1.0)
+            mean, _ = self.distribution_params(z_t, z_goal)
+            return mean
         (logits,) = self.distribution_params(z_t, z_goal)
-        if deterministic:
-            return logits.argmax(dim=-1)
-        probs = F.softmax(logits, dim=-1)
-        return torch.multinomial(probs, num_samples=1, generator=generator).squeeze(-1)
+        if not deterministic:
+            probs = F.softmax(logits, dim=-1)
+            return torch.multinomial(probs, num_samples=1, generator=generator).squeeze(-1)
+        return logits.argmax(dim=-1)
 
 
 class ContrastiveActionLift(nn.Module):
@@ -692,14 +682,17 @@ def rollout_imagined_skill_branches(
                 -1.0,
                 1.0,
             )
-            a_pol = skill.act(z_cur, z_goals, deterministic=False)
+            a_pol = skill.act(z_cur, z_goals, deterministic=True)
             # Add mild exploration noise to policy branches too
             a_pol = torch.clamp(a_pol + 0.15 * torch.randn_like(a_pol), -1.0, 1.0)
             a_vec = torch.where(use_pol_mask.unsqueeze(-1), a_pol, a_rand_cur)
             a_raw = a_vec
         else:
             a_rand_int = torch.randint(0, d_act, (B,), device=device)
-            a_pol_int = skill.act(z_cur, z_goals, deterministic=False)
+            a_pol_int = skill.act(z_cur, z_goals, deterministic=True)
+            # 15% exploratory flip on discrete policy branches (matches continuous +0.15 noise)
+            flip_mask = torch.rand(B, device=device) < 0.15
+            a_pol_int = torch.where(flip_mask, a_rand_int, a_pol_int)
             a_raw = torch.where(use_pol_mask, a_pol_int, a_rand_int)
             a_vec = F.one_hot(a_raw, num_classes=d_act).to(dtype)
 

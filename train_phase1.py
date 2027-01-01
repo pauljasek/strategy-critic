@@ -695,7 +695,7 @@ def evaluate_phase1(
             gamma=gamma,
             dial_profile="eval",
             deterministic=False,
-            skill_deterministic=False,
+            skill_deterministic=True,
             eval_seed=int(base_seed + i),
         )
         returns.append(ep.total_return)
@@ -750,7 +750,7 @@ def evaluate_phase1_fresh(
        Synthesize `eval_candidates` fresh policies (50% `exploit`, 50% `safe-feasible`),
        pick top-1 via conservative Critic + Feasibility score on recent replay states,
        and evaluate that policy for `num_episodes` fixed-seed episodes (reproducible stochastic
-       Strategy and stochastic Skill matching training rollouts).
+       Strategy S(z, eps) and deterministic Skill matching training rollouts).
     2. Secondary generator consistency check (`eval_gen_*`):
        Evaluate `eval_gen_policies` fresh `eval_gen_dial` policies x `eval_gen_episodes`
        episodes each (default 4 x 4 = 16 eps) to track raw Architect quality & `pol_std`.
@@ -777,9 +777,14 @@ def evaluate_phase1_fresh(
         )
         M = z_eval.shape[0]
         z_rep = z_eval.unsqueeze(0).expand(k_cand, M, -1)
-        mu_dz, sig_dz = batched_strategy_dist(cands, strategy_spec, z_rep, r_k=r_k)
-        eps_dz = torch.randn(mu_dz.shape, dtype=mu_dz.dtype, device=dev, generator=gen_rng)
-        dz_eval = mu_dz + sig_dz * eps_dz
+        mu_dz, sig_dz = batched_strategy_dist(
+            cands, strategy_spec, z_rep, r_k=r_k, shared_eps=True, generator=gen_rng
+        )
+        if int(strategy_spec.layer_dims[0]) == int(z_eval.shape[-1]):
+            eps_dz = torch.randn(1, M, z_eval.shape[-1], dtype=mu_dz.dtype, device=dev, generator=gen_rng).expand(k_cand, M, -1)
+            dz_eval = mu_dz + sig_dz * eps_dz
+        else:
+            dz_eval = mu_dz
         q_mean, q_std = critic.forward_mean_std(cands, z_rep, dz_eval, use_target=False)
         q_m = q_mean.mean(dim=-1)
         q_s = q_std.mean(dim=-1)
@@ -840,7 +845,7 @@ def evaluate_phase1_fresh(
                     gamma=gamma,
                     dial_profile="eval_gen",
                     deterministic=False,
-                    skill_deterministic=False,
+                    skill_deterministic=True,
                     eval_seed=int(base_seed + ep_idx),
                 )
                 p_rets.append(ep.total_return)
@@ -927,8 +932,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--feas-batch-size", type=int, default=128)
     p.add_argument("--feas-lr", type=float, default=3e-4)
 
-    # Node 2: Strategy S & Node 3: Plain GT Strategy Critic Q (matched to main branch)
+    # Node 2: Strategy S & Node 3: Plain GT Strategy Critic V/Q (matched to main branch)
     p.add_argument("--strategy-hidden", type=int, default=32)
+    p.add_argument("--strategy-noise-dim", type=int, default=32, help="Random noise input dimension d_eps for correlated stochastic Strategy S(z, eps) (0 = legacy diag Gaussian)")
     p.add_argument("--strategy-max-row-norm", type=float, default=2.0)
     p.add_argument("--strategy-max-bias", type=float, default=1.0)
     p.add_argument("--critic-members", type=int, default=3)
@@ -1118,7 +1124,12 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
         r_max=args.r_max,
     ).to(device)
 
-    strategy_spec = build_strategy_spec(d_z=d_z, hidden_dim=args.strategy_hidden, activation="tanh")
+    strategy_spec = build_strategy_spec(
+        d_z=d_z,
+        hidden_dim=args.strategy_hidden,
+        activation="tanh",
+        noise_dim=int(getattr(args, "strategy_noise_dim", 32)),
+    )
 
     critic = Phase1StrategyCriticEnsemble(
         graph_spec=strategy_spec,
@@ -1362,6 +1373,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                             gamma=args.gamma,
                             dial_profile=prof_name,
                             deterministic=False,
+                            skill_deterministic=True,
                         )
                         buffer.add_episode(ep)
                         total_env_steps += ep.length
@@ -1436,6 +1448,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                             gamma=args.gamma,
                             dial_profile=prof.name,
                             deterministic=False,
+                            skill_deterministic=True,
                         )
                         buffer.add_episode(ep)
                         total_env_steps += ep.length
@@ -1472,7 +1485,15 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
 
                 q0_b, _ = critic.forward_mean_std(all_fps, z0_b, dz0_b)  # [B_p, 1]
                 pred_q0_list = q0_b.squeeze(-1).cpu().tolist()
-                s_dz_all, _ = batched_strategy_dist(all_fps, strategy_spec, shared_z, r_k=args.r_k)  # [B_p, M_s, d_z]
+                noise_dim_s = max(0, int(strategy_spec.layer_dims[0]) - int(shared_z.shape[-1]))
+                eps_crn_div = (
+                    torch.randn(1, shared_z.shape[0], noise_dim_s, device=device, dtype=shared_z.dtype)
+                    if noise_dim_s > 0
+                    else None
+                )
+                s_dz_all, _ = batched_strategy_dist(
+                    all_fps, strategy_spec, shared_z, r_k=args.r_k, eps=eps_crn_div
+                )  # [B_p, M_s, d_z]
                 shared_drift = compute_wm_zero_action_drift(
                     shared_z, wm, shared_anc["e"], shared_anc["h"], macro_k=args.macro_k
                 ).unsqueeze(0)  # [1, M_s, d_z]
@@ -1486,7 +1507,9 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                         ref_params_t = all_fps[ref_idx]
                 if ref_params_t is not None and ref_params_t.shape[0] > 0:
                     e_z = shared_z.unsqueeze(0).expand(ref_params_t.shape[0], -1, -1)
-                    ref_dz_shared, _ = batched_strategy_dist(ref_params_t, strategy_spec, e_z, r_k=args.r_k)
+                    ref_dz_shared, _ = batched_strategy_dist(
+                        ref_params_t, strategy_spec, e_z, r_k=args.r_k, eps=eps_crn_div
+                    )
                     ref_dz_eff = ref_dz_shared - shared_drift
                     u_ref = ref_dz_eff / torch.sqrt(ref_dz_eff.pow(2).sum(dim=-1, keepdim=True) + 1e-6)
                     cos_ref = (u_all.unsqueeze(1) * u_ref.unsqueeze(0)).sum(dim=-1).clamp(-1.0, 1.0)
@@ -1498,7 +1521,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                 else:
                     bdist_list = [0.0] * len(policy_groups)
 
-                # Online real executed action diversity (`act_div` in [0, 1]) across same-dial peers on shared_z
+                # Online real executed action diversity (`act_div` in [0, 1]) across same-dial peers on shared_z (CRN)
                 B_p, M_s, _ = s_dz_all.shape
                 z_rep_div = shared_z.unsqueeze(0).expand(B_p, M_s, -1).reshape(B_p * M_s, -1)
                 zc_rep_div = (shared_z.unsqueeze(0) + s_dz_all).reshape(B_p * M_s, -1)
@@ -1521,6 +1544,21 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                     cycle_act_div = float(pair_act[off_diag].mean().item())
                 else:
                     cycle_act_div = 0.0
+
+                # Within-policy stochasticity (`pol_stoch` in [0, 1]): action spread of SAME policy across 2 independent eps draws
+                if noise_dim_s > 0:
+                    eps_crn_div2 = torch.randn(1, M_s, noise_dim_s, device=device, dtype=shared_z.dtype)
+                    s_dz_all2, _ = batched_strategy_dist(
+                        all_fps, strategy_spec, shared_z, r_k=args.r_k, eps=eps_crn_div2
+                    )
+                    zc_rep_div2 = (shared_z.unsqueeze(0) + s_dz_all2).reshape(B_p * M_s, -1)
+                    acts_div2 = skill.act(z_rep_div, zc_rep_div2, deterministic=True)
+                    if env_spec["action_type"] == "discrete":
+                        cycle_pol_stoch = float((acts_div != acts_div2).float().mean().item())
+                    else:
+                        cycle_pol_stoch = float(0.5 * (acts_div - acts_div2).abs().mean().item())
+                else:
+                    cycle_pol_stoch = 0.0
 
                 # Snapshot pre-update Feasibility predictions on visited control-residual pairs (for Skill Frontier Yield)
                 pre_feas_preds: list[tuple[float, float]] = []
@@ -1586,7 +1624,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
             imag_active = (imag_mode != "none") and (imag_thresh <= 0.0 or last_wm_dyn <= imag_thresh)
             imag_h = int(getattr(args, "skill_imag_horizon", 0))
             if imag_h <= 0:
-                imag_h = max(int(args.macro_k), int(args.k_max))
+                imag_h = min(max(int(args.macro_k), int(args.k_max)), 8)
             imag_branches = None
 
             if imag_active and imag_mode in ("hindsight", "both"):
@@ -2187,6 +2225,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                 "cycle_ret_mean": float(np.mean(cycle_rets)) if cycle_rets else float("nan"),
                 "cycle_ret_max": float(np.max(cycle_rets)) if cycle_rets else float("nan"),
                 "cycle_act_div": float(cycle_act_div),
+                "cycle_pol_stoch": float(cycle_pol_stoch),
                 "cycle_dir_cos": float(cycle_dir_cos),
                 **(
                     {"cycle_ctrl_cos": float(np.mean([getattr(a, "ctrl_cos", 0.0) for a in cycle_atts]))}

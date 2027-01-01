@@ -90,6 +90,8 @@ def summarize_run(run_dir: str) -> None:
     real_e_s = f" real_e={real_e:.3f}" if isinstance(real_e, (int, float)) and real_e == real_e else ""
     pool_adiv = last.get("cycle_act_div", None)
     pool_adiv_s = f" act_div={pool_adiv:.3f}" if isinstance(pool_adiv, (int, float)) and pool_adiv == pool_adiv else ""
+    pol_stoch = last.get("cycle_pol_stoch", None)
+    pol_stoch_s = f" stoch={pol_stoch:.3f}" if isinstance(pol_stoch, (int, float)) and pol_stoch == pol_stoch else ""
     cmd_sat = last.get("cycle_cmd_sat", None)
     cmd_km = last.get("cycle_cmd_kmax_ratio", None)
     cmd_nr = last.get("cycle_cmd_norm_ratio", None)
@@ -114,7 +116,7 @@ def summarize_run(run_dir: str) -> None:
         f"arr={last.get('feas', {}).get('feas_true_mean', float('nan')):.3f} "
         f"f_mae={last.get('feas', {}).get('feas_mae', float('nan')):.3f} "
         f"q_td={last.get('critic', {}).get('q_td_mae', float('nan')):.2f}{q_corr_s} "
-        f"arch_J={arch_d.get('arch_J', float('nan')):.1f}{real_e_s}{pool_adiv_s}{cmd_nr_s}{cmd_sat_s}{imag_str}{wm_reh_s}"
+        f"arch_J={arch_d.get('arch_J', float('nan')):.1f}{real_e_s}{pool_adiv_s}{pol_stoch_s}{cmd_nr_s}{cmd_sat_s}{imag_str}{wm_reh_s}"
     )
 
     # Compact automatic collapse / pathology monitor (only flags real issues in Stage 1/2+)

@@ -311,14 +311,21 @@ def rehearse_strategies_micro(
 
     for hm in range(H_m):
         z_bm = z_cur.view(B, M, -1)
-        mu_bm, sig_bm = batched_strategy_dist(theta_s, strategy_spec, z_bm, r_k=r_k)
-        dz_bm = mu_bm + sig_bm * torch.randn_like(mu_bm)
+        mu_bm, sig_bm = batched_strategy_dist(
+            theta_s, strategy_spec, z_bm, r_k=r_k, shared_eps=True
+        )
+        # For legacy diagonal-Gaussian specs (sig_bm > 0), add CRN shared noise; for noise-injected S(z, eps), sig_bm == 0
+        if int(strategy_spec.layer_dims[0]) == int(z_bm.shape[-1]):
+            eps_crn = torch.randn(1, M, z_bm.shape[-1], device=device, dtype=dtype).expand(B, M, -1)
+            dz_bm = mu_bm + sig_bm * eps_crn
+        else:
+            dz_bm = mu_bm
         if hm == 0:
             dz0_out = dz_bm
         z_cmd = (z_bm + dz_bm).reshape(B * M, -1)
 
         for _ in range(int(macro_k)):
-            a_out = skill.act(z_cur, z_cmd, deterministic=False)
+            a_out = skill.act(z_cur, z_cmd, deterministic=True)
             if skill.action_type == "discrete":
                 a_vec = F.one_hot(a_out, num_classes=skill.action_dim).to(dtype)
             else:
@@ -334,7 +341,9 @@ def rehearse_strategies_micro(
 
     z_term = z_cur.view(B, M, -1)
     if getattr(critic, "use_dz", True):
-        mu_term, sig_term = batched_strategy_dist(theta_s, strategy_spec, z_term, r_k=r_k)
+        mu_term, sig_term = batched_strategy_dist(
+            theta_s, strategy_spec, z_term, r_k=r_k, shared_eps=True
+        )
         dz_term = mu_term + sig_term * torch.randn_like(mu_term)
     else:
         dz_term = None
@@ -367,17 +376,17 @@ def rehearse_strategies_wm_skill(
     discrete_temp: float = 1.0,
     stochastic: bool = True,
 ) -> dict[str, torch.Tensor]:
-    """Differentiable stochastic closed-loop MoP-JEPA rehearsal: Strategy S -> Skill pi_theta -> MoP-JEPA -> V/Q.
+    """Differentiable closed-loop MoP-JEPA rehearsal: Stochastic Strategy S(z, eps) -> Deterministic Skill -> MoP-JEPA -> V.
 
-    Freezes `wm`, `skill`, and `critic` parameters so gradients flow STRICTLY into `theta_s`
-    along the exact causal physics Jacobian d(r_hat, z_next)/da * da/d(Delta z) * d(Delta z)/d(theta_s).
-    When `stochastic=True` (default), both Strategy S and Skill pi_theta use reparameterized
-    stochastic sampling so the Architect directly feels Skill uncertainty (`log_std` / entropy).
+    Uses Common Random Numbers (CRN: `shared_eps=True`) across the B strategies in the batch so
+    each strategy experiences fresh stochasticity across steps/states while identical strategies
+    cannot cheat trajectory diversity by amplifying noise.
     """
     B = theta_s.shape[0]
     M = z0.shape[0]
     H_m = max(1, int(horizon_macro))
     device, dtype = z0.device, z0.dtype
+    is_noise_injected = int(strategy_spec.layer_dims[0]) > int(z0.shape[-1])
 
     wm_req = [p.requires_grad for p in wm.parameters()]
     sk_req = [p.requires_grad for p in skill.parameters()]
@@ -403,15 +412,26 @@ def rehearse_strategies_wm_skill(
 
         for hm in range(H_m):
             z_bm = z_cur.view(B, M, -1)
-            mu_bm, sig_bm = batched_strategy_dist(theta_s, strategy_spec, z_bm, r_k=r_k)
-            dz_bm = (mu_bm + sig_bm * torch.randn_like(mu_bm)) if stochastic else mu_bm
+            mu_bm, sig_bm = batched_strategy_dist(
+                theta_s,
+                strategy_spec,
+                z_bm,
+                r_k=r_k,
+                shared_eps=True,
+                deterministic=(not stochastic),
+            )
+            if (not is_noise_injected) and stochastic:
+                eps_crn = torch.randn(1, M, z_bm.shape[-1], device=device, dtype=dtype).expand(B, M, -1)
+                dz_bm = mu_bm + sig_bm * eps_crn
+            else:
+                dz_bm = mu_bm
             if hm == 0:
                 dz0_out = dz_bm
             z_cmd = (z_bm + dz_bm).reshape(B * M, -1)
 
             for _ in range(max(1, int(macro_k))):
                 a_vec = skill.differentiable_action(
-                    z_cur, z_cmd, discrete_temp=discrete_temp, stochastic=stochastic
+                    z_cur, z_cmd, discrete_temp=discrete_temp, stochastic=False
                 )
                 e_cur, h_cur, z_cur, r_hat, c_hat, wm_unc = wm.imagine_step_full(
                     e_cur, h_cur, z_cur, a_vec, mode_sampling="soft", detach_gru_action=True
@@ -424,8 +444,15 @@ def rehearse_strategies_wm_skill(
 
         z_term = z_cur.view(B, M, -1)
         if getattr(critic, "use_dz", True):
-            mu_term, sig_term = batched_strategy_dist(theta_s, strategy_spec, z_term, r_k=r_k)
-            dz_term = (mu_term + sig_term * torch.randn_like(mu_term)) if stochastic else mu_term
+            mu_term, sig_term = batched_strategy_dist(
+                theta_s,
+                strategy_spec,
+                z_term,
+                r_k=r_k,
+                shared_eps=True,
+                deterministic=(not stochastic),
+            )
+            dz_term = (mu_term + sig_term * torch.randn_like(mu_term)) if (not is_noise_injected and stochastic) else mu_term
         else:
             dz_term = None
         q_term, sigma_q_term = critic.forward_mean_std(theta_s, z_term, dz_term, use_target=False)
