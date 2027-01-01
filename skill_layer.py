@@ -136,6 +136,7 @@ class SkillController(nn.Module):
         z_goal: torch.Tensor,
         *,
         deterministic: bool = False,
+        generator: torch.Generator | None = None,
     ) -> torch.Tensor:
         """Sample or take deterministic action for env execution.
 
@@ -147,13 +148,16 @@ class SkillController(nn.Module):
             mean, log_std = self.distribution_params(z_t, z_goal)
             if deterministic:
                 return mean
-            eps = torch.randn_like(mean)
+            if generator is not None:
+                eps = torch.randn(mean.shape, dtype=mean.dtype, device=mean.device, generator=generator)
+            else:
+                eps = torch.randn_like(mean)
             return torch.clamp(mean + torch.exp(log_std) * eps, -1.0, 1.0)
         (logits,) = self.distribution_params(z_t, z_goal)
         if deterministic:
             return logits.argmax(dim=-1)
         probs = F.softmax(logits, dim=-1)
-        return torch.multinomial(probs, num_samples=1).squeeze(-1)
+        return torch.multinomial(probs, num_samples=1, generator=generator).squeeze(-1)
 
 
 class ContrastiveActionLift(nn.Module):

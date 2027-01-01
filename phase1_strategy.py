@@ -453,11 +453,11 @@ class Phase1StrategyCriticEnsemble(nn.Module):
         init_rtg: torch.Tensor | None = None,
         gamma: float = 1.0,
         mc_weight: float = 0.5,
-        td_weight: float = 0.25,
+        td_weight: float = 0.5,
         init_weight: float = 0.5,
         rank_loss_weight: float = 0.5,
         rank_margin_eps: float = 0.05,
-        td_lcb_beta: float = 0.1,
+        td_lcb_beta: float = 0.5,
         bootstrap_prob: float = 0.85,
         huber_delta: float = 2.0,
     ) -> tuple[torch.Tensor, dict[str, float]]:

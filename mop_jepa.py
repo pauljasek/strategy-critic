@@ -889,14 +889,22 @@ class Phase1ReplayBuffer:
         recency_episodes: int | None = None,
         device: torch.device | str = "cpu",
     ) -> dict[str, torch.Tensor]:
-        """Sample a minibatch of REAL commanded attempts for Feasibility Ensemble d_hat."""
-        attempts = self.get_recent_attempts(recency_episodes=recency_episodes)
-        if not attempts:
+        """Sample a minibatch of REAL commanded attempts for Feasibility Ensemble d_hat in O(episodes + B)."""
+        w = int(recency_episodes if recency_episodes is not None else self.feas_recency_episodes)
+        valid_eps = [ep for ep in self.episodes[-w:] if ep.attempts]
+        if not valid_eps:
             raise RuntimeError("No real commanded attempts stored yet.")
-        idx = rng.integers(0, len(attempts), size=batch_size)
-        z_start = np.stack([attempts[int(i)].z_start for i in idx], axis=0)
-        z_cmd = np.stack([attempts[int(i)].z_cmd for i in idx], axis=0)
-        dist = np.array([attempts[int(i)].arrival_dist for i in idx], dtype=np.float32)
+        counts = np.fromiter((len(ep.attempts) for ep in valid_eps), dtype=np.int64, count=len(valid_eps))
+        cum = np.cumsum(counts)
+        total = int(cum[-1])
+        flat_idx = rng.integers(0, total, size=int(batch_size))
+        ep_idxs = np.searchsorted(cum, flat_idx, side="right")
+        starts = cum - counts
+        local_idxs = flat_idx - starts[ep_idxs]
+        chosen = [valid_eps[int(ei)].attempts[int(li)] for ei, li in zip(ep_idxs, local_idxs)]
+        z_start = np.stack([a.z_start for a in chosen], axis=0)
+        z_cmd = np.stack([a.z_cmd for a in chosen], axis=0)
+        dist = np.array([a.arrival_dist for a in chosen], dtype=np.float32)
         dev = torch.device(device)
         return {
             "z_start": torch.from_numpy(z_start).to(dev),
@@ -923,13 +931,31 @@ class Phase1ReplayBuffer:
         recency_episodes: int | None = None,
         device: torch.device | str = "cpu",
     ) -> torch.Tensor:
-        """Sample recent macro-transition RTGs to keep linear Critic return standardization calibrated."""
-        trans = self.get_recent_macro_transitions(recency_episodes)
-        if not trans:
+        """Sample recent macro-transition RTGs in O(episodes + N) to calibrate linear Critic standardization."""
+        w = int(recency_episodes if recency_episodes is not None else self.critic_recency_episodes)
+        valid_eps = [
+            ep
+            for ep in self.episodes[-w:]
+            if ep.macro_transitions and ep.macro_transitions[0].strategy_id in self.strategy_params
+        ]
+        if not valid_eps:
             return torch.empty(0, dtype=torch.float32, device=torch.device(device))
-        n = min(int(num_samples), len(trans))
-        idxs = rng.integers(0, len(trans), size=n)
-        vals = np.array([float(getattr(trans[int(i)], "rtg", trans[int(i)].r_k)) for i in idxs], dtype=np.float32)
+        counts = np.fromiter((len(ep.macro_transitions) for ep in valid_eps), dtype=np.int64, count=len(valid_eps))
+        cum = np.cumsum(counts)
+        total = int(cum[-1])
+        n = min(int(num_samples), total)
+        flat_idx = rng.integers(0, total, size=n)
+        ep_idxs = np.searchsorted(cum, flat_idx, side="right")
+        starts = cum - counts
+        local_idxs = flat_idx - starts[ep_idxs]
+        vals = np.fromiter(
+            (
+                float(getattr(valid_eps[int(ei)].macro_transitions[int(li)], "rtg", valid_eps[int(ei)].macro_transitions[int(li)].r_k))
+                for ei, li in zip(ep_idxs, local_idxs)
+            ),
+            dtype=np.float32,
+            count=n,
+        )
         return torch.from_numpy(vals).to(torch.device(device))
 
     def sample_macro_batch(
@@ -941,30 +967,26 @@ class Phase1ReplayBuffer:
         recency_episodes: int | None = None,
         device: torch.device | str = "cpu",
     ) -> dict[str, torch.Tensor]:
-        """Sample a policy-grouped batch of k-step macro-transitions for Strategy Critic Q updates.
+        """Sample a policy-grouped batch of k-step macro-transitions in O(episodes + B * M).
 
         Samples distinct strategies without replacement when possible (maximizing pairwise
         RankNet contrast), returning both transition-level MC RTGs and initial-state (z_0, dz_0, G_0).
         """
         w = int(recency_episodes if recency_episodes is not None else self.critic_recency_episodes)
         recent = self.episodes[-w:]
-        by_sid: dict[int, list[MacroTransition]] = {}
-        init_by_sid: dict[int, list[MacroTransition]] = {}
+        eps_by_sid: dict[int, list[EpisodeTrajectory]] = {}
         for ep in recent:
             if not ep.macro_transitions:
                 continue
             sid0 = ep.macro_transitions[0].strategy_id
             if sid0 not in self.strategy_params:
                 continue
-            init_by_sid.setdefault(sid0, []).append(ep.macro_transitions[0])
-            for mt in ep.macro_transitions:
-                if mt.strategy_id in self.strategy_params:
-                    by_sid.setdefault(mt.strategy_id, []).append(mt)
+            eps_by_sid.setdefault(sid0, []).append(ep)
 
-        if not by_sid:
+        if not eps_by_sid:
             raise RuntimeError("No macro transitions stored in critic recency window.")
 
-        sids = list(by_sid.keys())
+        sids = list(eps_by_sid.keys())
         B = int(num_strategies)
         M = int(transitions_per_strategy)
         if len(sids) >= B:
@@ -973,7 +995,7 @@ class Phase1ReplayBuffer:
         else:
             chosen_sids = [sids[int(i)] for i in rng.integers(0, len(sids), size=B)]
 
-        d_z = by_sid[chosen_sids[0]][0].z_tau.shape[0]
+        d_z = eps_by_sid[chosen_sids[0]][0].macro_transitions[0].z_tau.shape[0]
         params_list = [self.strategy_params[sid] for sid in chosen_sids]
         flat_params = np.stack(params_list, axis=0)
 
@@ -990,20 +1012,38 @@ class Phase1ReplayBuffer:
         init_rtg = np.zeros((B,), dtype=np.float32)
 
         for bi, sid in enumerate(chosen_sids):
-            pool = by_sid[sid]
-            idxs = rng.integers(0, len(pool), size=M)
-            for mi, ti in enumerate(idxs):
-                mt = pool[int(ti)]
-                z_tau[bi, mi] = mt.z_tau
-                dz_tau[bi, mi] = mt.dz_tau
-                r_k[bi, mi] = mt.r_k
-                z_next[bi, mi] = mt.z_next
-                done[bi, mi] = mt.done
-                steps_taken[bi, mi] = float(mt.steps_taken)
-                rtg[bi, mi] = float(getattr(mt, "rtg", mt.r_k))
+            ep_pool = eps_by_sid[sid]
+            if len(ep_pool) == 1:
+                mts = ep_pool[0].macro_transitions
+                idxs = rng.integers(0, len(mts), size=M)
+                for mi, ti in enumerate(idxs):
+                    mt = mts[int(ti)]
+                    z_tau[bi, mi] = mt.z_tau
+                    dz_tau[bi, mi] = mt.dz_tau
+                    r_k[bi, mi] = mt.r_k
+                    z_next[bi, mi] = mt.z_next
+                    done[bi, mi] = mt.done
+                    steps_taken[bi, mi] = float(mt.steps_taken)
+                    rtg[bi, mi] = float(getattr(mt, "rtg", mt.r_k))
+                mt0 = mts[0]
+            else:
+                counts = np.fromiter((len(ep.macro_transitions) for ep in ep_pool), dtype=np.int64, count=len(ep_pool))
+                cum = np.cumsum(counts)
+                flat_idx = rng.integers(0, int(cum[-1]), size=M)
+                ep_idxs = np.searchsorted(cum, flat_idx, side="right")
+                starts = cum - counts
+                local_idxs = flat_idx - starts[ep_idxs]
+                for mi in range(M):
+                    mt = ep_pool[int(ep_idxs[mi])].macro_transitions[int(local_idxs[mi])]
+                    z_tau[bi, mi] = mt.z_tau
+                    dz_tau[bi, mi] = mt.dz_tau
+                    r_k[bi, mi] = mt.r_k
+                    z_next[bi, mi] = mt.z_next
+                    done[bi, mi] = mt.done
+                    steps_taken[bi, mi] = float(mt.steps_taken)
+                    rtg[bi, mi] = float(getattr(mt, "rtg", mt.r_k))
+                mt0 = ep_pool[int(rng.integers(0, len(ep_pool)))].macro_transitions[0]
 
-            ipool = init_by_sid.get(sid, pool)
-            mt0 = ipool[int(rng.integers(0, len(ipool)))]
             init_z[bi] = mt0.z_tau
             init_dz[bi] = mt0.dz_tau
             init_rtg[bi] = float(getattr(mt0, "rtg", mt0.r_k))
@@ -1031,17 +1071,28 @@ class Phase1ReplayBuffer:
         recency_episodes: int | None = None,
         device: torch.device | str = "cpu",
     ) -> dict[str, torch.Tensor]:
-        """Sample flat real k-step MacroTransitions for training the Jumpy Macro Predictor."""
-        transitions = self.get_recent_macro_transitions(recency_episodes=recency_episodes)
-        if not transitions:
+        """Sample flat real k-step MacroTransitions in O(episodes + B) for Jumpy Macro Predictor."""
+        w = int(recency_episodes if recency_episodes is not None else self.critic_recency_episodes)
+        valid_eps = [
+            ep
+            for ep in self.episodes[-w:]
+            if ep.macro_transitions and ep.macro_transitions[0].strategy_id in self.strategy_params
+        ]
+        if not valid_eps:
             raise RuntimeError("No macro transitions stored yet.")
-        idx = rng.integers(0, len(transitions), size=int(batch_size))
-        z_tau = np.stack([transitions[int(i)].z_tau for i in idx], axis=0)
-        dz_tau = np.stack([transitions[int(i)].dz_tau for i in idx], axis=0)
-        z_next = np.stack([transitions[int(i)].z_next for i in idx], axis=0)
-        r_k = np.array([transitions[int(i)].r_k for i in idx], dtype=np.float32)
-        done = np.array([transitions[int(i)].done for i in idx], dtype=np.float32)
-        steps_taken = np.array([float(transitions[int(i)].steps_taken) for i in idx], dtype=np.float32)
+        counts = np.fromiter((len(ep.macro_transitions) for ep in valid_eps), dtype=np.int64, count=len(valid_eps))
+        cum = np.cumsum(counts)
+        flat_idx = rng.integers(0, int(cum[-1]), size=int(batch_size))
+        ep_idxs = np.searchsorted(cum, flat_idx, side="right")
+        starts = cum - counts
+        local_idxs = flat_idx - starts[ep_idxs]
+        chosen = [valid_eps[int(ei)].macro_transitions[int(li)] for ei, li in zip(ep_idxs, local_idxs)]
+        z_tau = np.stack([mt.z_tau for mt in chosen], axis=0)
+        dz_tau = np.stack([mt.dz_tau for mt in chosen], axis=0)
+        z_next = np.stack([mt.z_next for mt in chosen], axis=0)
+        r_k = np.array([mt.r_k for mt in chosen], dtype=np.float32)
+        done = np.array([mt.done for mt in chosen], dtype=np.float32)
+        steps_taken = np.array([float(mt.steps_taken) for mt in chosen], dtype=np.float32)
         dev = torch.device(device)
         return {
             "z_tau": torch.from_numpy(z_tau).to(dev),
