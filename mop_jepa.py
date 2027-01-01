@@ -560,6 +560,7 @@ def compute_mop_jepa_loss(
     # 4. Hard-Assigned MoP-JEPA Multi-Step Dynamics + Scale-Invariant Relative/Directional Loss
     #    + Predicted-Delta LDAD + Plain Scalar k=1 Rew/Cont
     e_cur = e[:, :-1]
+    e_anchor = e_ema[:, :-1]
     h_cur = h[:, :-1]
     alive = ((1.0 - is_first[:, 1:]) > 0.5) & warm[:, :-1]
 
@@ -576,6 +577,7 @@ def compute_mop_jepa_loss(
         L_k = T - k
         if k > 1:
             e_cur = e_cur[:, :-1]
+            e_anchor = e_cur.detach()
             h_cur = h_cur[:, :-1]
             alive = alive[:, :-1] & ((1.0 - is_first[:, k:T]) > 0.5) & (cont[:, k - 2 : T - 2] > 0.5)
 
@@ -587,7 +589,9 @@ def compute_mop_jepa_loss(
 
         m_cur = torch.tanh(wm.m_proj(h_cur))
         d_cur = wm.dyn_mlp(torch.cat([e_cur, m_cur, act_k], dim=-1))
-        e_modes, r_logits = wm.predict_modes(e_cur.detach(), d_cur)
+        # Anchor residual prediction at e_ema(t) for k=1 (and e_win.detach() for k>1) so the
+        # predicted delta targets pure transition (e_ema(t+k) - e_ema(t)) without EMA-lag noise.
+        e_modes, r_logits = wm.predict_modes(e_anchor, d_cur)
 
         errs = (e_modes - e_tgt_k.unsqueeze(-2)).pow(2).mean(dim=-1)  # [B, L_k, K]
         win_idx = errs.detach().argmin(dim=-1)
@@ -597,12 +601,12 @@ def compute_mop_jepa_loss(
         win_oh = F.one_hot(win_idx, num_classes=wm.n_modes).to(e_modes.dtype)
         e_win = (e_modes * win_oh.unsqueeze(-1)).sum(dim=-2)
 
-        # Scale-invariant relative MSE (1 - R^2) + directional cosine loss on latent delta
-        # Prevents small-step continuous envs from cheating with lazy identity copies (e_hat ~= e_t).
+        # Bounded scale-invariant relative MSE + directional cosine loss on pure k-step latent deltas.
+        # log1p(MSE / step_var) keeps gradients O(1) on tiny-step envs while still punishing lazy copies.
         de_true = e_tgt_k[alive] - e_ema[:, :L_k][alive]
-        de_pred = e_win[alive] - e[:, :L_k][alive].detach()
+        de_pred = e_win[alive] - e_ema[:, :L_k][alive]
         step_var = de_true.pow(2).mean().detach().clamp(min=1e-4)
-        l_rel_mse_k = l_dyn_k / step_var
+        l_rel_mse_k = torch.log1p(l_dyn_k / step_var)
         cos_k = F.cosine_similarity(de_pred, de_true, dim=-1, eps=1e-6)
         l_dir_k = 0.5 * (1.0 - cos_k).mean()
         l_dyn_rel_k = l_rel_mse_k + l_dir_k
