@@ -578,7 +578,8 @@ class DialProfile:
     beta_q: float          # weight on clipped sigma_Q (negative = conservative, positive = explore)
     lambda_skill: float    # weight on U_skill
     skill_mode: str        # "none" | "safe_feasible" (-mu_skill) | "skill_frontier" (+sigma_skill)
-    lambda_div: float      # weight on output-space diversity R_div({Delta z(z)})
+    lambda_div: float      # weight on cross-basin originality R_div({Delta z(z)} vs ref)
+    lambda_peer_div: float = 0.0  # weight on within-profile xi peer repulsion (prevents mode collapse)
 
 
 DIAL_PROFILES: tuple[DialProfile, ...] = (
@@ -589,6 +590,7 @@ DIAL_PROFILES: tuple[DialProfile, ...] = (
         lambda_skill=0.0,
         skill_mode="none",
         lambda_div=0.0,
+        lambda_peer_div=0.15,
     ),
     DialProfile(
         name="safe-feasible",
@@ -597,6 +599,7 @@ DIAL_PROFILES: tuple[DialProfile, ...] = (
         lambda_skill=1.0,
         skill_mode="safe_feasible",
         lambda_div=0.0,
+        lambda_peer_div=0.15,
     ),
     DialProfile(
         name="strategy-explore",
@@ -605,6 +608,7 @@ DIAL_PROFILES: tuple[DialProfile, ...] = (
         lambda_skill=0.0,
         skill_mode="none",
         lambda_div=0.0,
+        lambda_peer_div=0.50,
     ),
     DialProfile(
         name="skill-frontier",
@@ -613,6 +617,7 @@ DIAL_PROFILES: tuple[DialProfile, ...] = (
         lambda_skill=1.0,
         skill_mode="skill_frontier",
         lambda_div=0.0,
+        lambda_peer_div=0.35,
     ),
     DialProfile(
         name="novel-basin",
@@ -621,12 +626,13 @@ DIAL_PROFILES: tuple[DialProfile, ...] = (
         lambda_skill=0.0,
         skill_mode="none",
         lambda_div=1.0,
+        lambda_peer_div=0.50,
     ),
 )
 
 DIAL_NAME_TO_PROFILE: dict[str, DialProfile] = {p.name: p for p in DIAL_PROFILES}
 NUM_DIAL_PROFILES: int = len(DIAL_PROFILES)
-DEFAULT_ACTIVE_DIALS: tuple[str, ...] = ("exploit", "safe-feasible", "strategy-explore")
+DEFAULT_ACTIVE_DIALS: tuple[str, ...] = ("exploit", "safe-feasible", "strategy-explore", "novel-basin")
 
 
 def resolve_active_profiles(names: str | Sequence[str] | None) -> tuple[DialProfile, ...]:
@@ -777,6 +783,34 @@ def compute_output_space_diversity(
     return peer_term
 
 
+def compute_within_profile_peer_diversity(
+    dz_batch: torch.Tensor,
+    dial_ids: torch.Tensor,
+    *,
+    r_k: float = 2.0,
+) -> torch.Tensor:
+    """Within-profile xi peer repulsion in Delta z(z) output space (zero self-comparison).
+
+    For each generated policy i with dial d_i, computes tanh(min_{j != i, d_j == d_i} E_z[||dz_i(z) - sg(dz_j(z))||_2] / r_k).
+    Prevents hypernetwork seed collapse across random seeds xi without pushing exploit/safe-feasible
+    away from high-Q basins.
+    """
+    B = dz_batch.shape[0]
+    if B < 2:
+        return torch.zeros(B, device=dz_batch.device, dtype=dz_batch.dtype)
+    scale = max(float(r_k), 1e-3)
+    diff_p = dz_batch.unsqueeze(1) - dz_batch.unsqueeze(0).detach()  # [B, B, M, d_z]
+    pair_d = torch.sqrt(diff_p.pow(2).sum(dim=-1) + 1e-6).mean(dim=-1)  # [B, B]
+    same_dial = dial_ids.unsqueeze(1) == dial_ids.unsqueeze(0)
+    eye = torch.eye(B, device=dz_batch.device, dtype=torch.bool)
+    valid_peer = same_dial & (~eye)
+    has_peer = valid_peer.any(dim=-1)
+    masked_d = pair_d.masked_fill(~valid_peer, 1e9)
+    nearest_peer = masked_d.min(dim=-1).values
+    peer_term = torch.tanh(nearest_peer / scale)
+    return torch.where(has_peer, peer_term, torch.zeros_like(peer_term))
+
+
 def compute_architect_loss(
     architect: StrategyArchitect,
     critic: Phase1StrategyCriticEnsemble,
@@ -788,7 +822,7 @@ def compute_architect_loss(
     r_k: float = 2.0,
     sigma_q_clip: float = 50.0,
     skill_weight_scale: float = 0.5,
-    div_weight_scale: float = 0.5,
+    div_weight_scale: float = 1.5,
     profiles: Sequence[DialProfile] = DIAL_PROFILES,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute negative Architect objective -J(phi) through frozen Q and Feasibility Ensemble.
@@ -796,7 +830,8 @@ def compute_architect_loss(
     J(phi) = E[ Q_mean(z, S(z), S)
                 + beta_d * clip(sigma_Q)
                 + lambda_skill_d * q_scale * U_skill(z, z + S(z))
-                + lambda_div_d * q_scale * R_div({S(z)}) ]
+                + lambda_div_d * q_scale * R_div({S(z)} vs ref)
+                + lambda_peer_div_d * q_scale * R_peer({S(z)} within dial) ]
     where U_skill is normalized by r_k and q_scale adapts to Q's batch magnitude/spread so
     auxiliary dials never swamp Q on low-return tasks or vanish on high-return tasks.
     """
@@ -855,10 +890,12 @@ def compute_architect_loss(
         ).clamp(min=1.0)
 
     div_b = compute_output_space_diversity(mu_dz, ref_dz, r_k=r_k)  # [B]
+    peer_div_b = compute_within_profile_peer_diversity(mu_dz, dial_ids, r_k=r_k)  # [B]
 
     beta_vec = torch.tensor([p.beta_q for p in profile_objs], device=device, dtype=z_states.dtype)
     l_skill_vec = torch.tensor([p.lambda_skill for p in profile_objs], device=device, dtype=z_states.dtype)
     l_div_vec = torch.tensor([p.lambda_div for p in profile_objs], device=device, dtype=z_states.dtype)
+    l_peer_div_vec = torch.tensor([p.lambda_peer_div for p in profile_objs], device=device, dtype=z_states.dtype)
 
     r_scale = max(float(r_k), 1e-3)
     u_skill_parts = []
@@ -876,6 +913,7 @@ def compute_architect_loss(
         + beta_vec * sigma_q_b
         + l_skill_vec * float(skill_weight_scale) * q_scale * u_skill_b
         + l_div_vec * float(div_weight_scale) * q_scale * div_b
+        + l_peer_div_vec * float(div_weight_scale) * q_scale * peer_div_b
     )
     loss = -j_per_sample.mean()
 
@@ -889,5 +927,6 @@ def compute_architect_loss(
             "arch_mu_skill": float(mu_skill_b.mean().item()),
             "arch_sigma_skill": float(sigma_skill_b.mean().item()),
             "arch_div": float(div_b.mean().item()),
+            "arch_peer_div": float(peer_div_b.mean().item()),
         }
     return loss, stats

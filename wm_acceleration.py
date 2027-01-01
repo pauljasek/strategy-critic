@@ -495,16 +495,18 @@ def compute_architect_rehearsal_loss(
                 else:
                     ref_dz = dz0[ref_idx].detach()
 
+    from phase1_strategy import compute_output_space_diversity, compute_within_profile_peer_diversity
+
     if use_traj_diversity:
         div_b = compute_trajectory_diversity(reh["z_traj"], ref_z_traj, r_k=r_k)
     else:
-        from phase1_strategy import compute_output_space_diversity
-
         div_b = compute_output_space_diversity(dz0, ref_dz, r_k=r_k)
+    peer_div_b = compute_within_profile_peer_diversity(dz0, dial_ids, r_k=r_k)
 
     beta_vec = torch.tensor([p.beta_q for p in profile_objs], device=device, dtype=z_states.dtype)
     l_skill_vec = torch.tensor([p.lambda_skill for p in profile_objs], device=device, dtype=z_states.dtype)
     l_div_vec = torch.tensor([p.lambda_div for p in profile_objs], device=device, dtype=z_states.dtype)
+    l_peer_div_vec = torch.tensor([p.lambda_peer_div for p in profile_objs], device=device, dtype=z_states.dtype)
     # World-Model Curiosity (sigma_WM) activates on exploratory profiles (strategy-explore, skill-frontier, novel-basin)
     wm_cur_vec = torch.tensor(
         [1.0 if p.name in ("strategy-explore", "skill-frontier", "novel-basin") else 0.0 for p in profile_objs],
@@ -531,6 +533,7 @@ def compute_architect_rehearsal_loss(
         + beta_vec * sigma_q_b
         + l_skill_vec * float(skill_weight_scale) * q_scale * u_skill_b
         + l_div_vec * float(div_weight_scale) * q_scale * div_b
+        + l_peer_div_vec * float(div_weight_scale) * q_scale * peer_div_b
         + wm_cur_vec * float(wm_curiosity_scale) * q_scale * wm_cur_term
     )
     loss = -j_per_sample.mean()

@@ -312,20 +312,32 @@ def test_architect_gradient_flow_frozen_critics_and_permutation_safe_diversity()
     div_cheat = compute_output_space_diversity(dz_perm, dz_orig, r_k=2.0)
     assert float(div_cheat.item()) < 1e-3, f"Permutation cheating gained diversity: {div_cheat.item()}"
 
+    from phase1_strategy import compute_within_profile_peer_diversity
+
+    # Verify within-profile peer diversity: identical clones get ~0, distinct peers get > 0, no cross-dial bleed
+    dz_clones = torch.cat([dz_orig, dz_perm, -dz_orig], dim=0)  # [3, M, d_z]: idx 0 & 1 same dial (clones), idx 2 different dial
+    dids = torch.tensor([0, 0, 1], dtype=torch.long)
+    pdiv_clone = compute_within_profile_peer_diversity(dz_clones, dids, r_k=2.0)
+    assert float(pdiv_clone[0].item()) < 1e-3 and float(pdiv_clone[1].item()) < 1e-3
+    assert float(pdiv_clone[2].item()) == 0.0  # single member in dial 1 -> 0 peer term
+    dz_distinct = torch.cat([dz_orig, -dz_orig], dim=0)
+    pdiv_dist = compute_within_profile_peer_diversity(dz_distinct, torch.tensor([0, 0], dtype=torch.long), r_k=2.0)
+    assert float(pdiv_dist.min().item()) > 0.05
+
     # Verify Architect gradient flows cleanly while Critic & Feasibility remain strictly frozen
     for p in critic.parameters():
         p.grad = None
     for p in feas.parameters():
         p.grad = None
     loss, stats = compute_architect_loss(
-        arch, critic, feas, z_states, elite_params=elite_fp, batch_per_profile=1, r_k=2.0
+        arch, critic, feas, z_states, elite_params=elite_fp, batch_per_profile=2, r_k=2.0
     )
     assert torch.isfinite(loss)
     loss.backward()
     assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in arch.parameters())
     assert all(p.grad is None for p in critic.parameters())
     assert all(p.grad is None for p in feas.parameters())
-    assert "arch_J" in stats and "arch_div" in stats
+    assert "arch_J" in stats and "arch_div" in stats and "arch_peer_div" in stats
 
 
 # ---------------------------------------------------------------------------
@@ -710,10 +722,10 @@ def test_phase1_jumpy_rehearsal_bit_exact_resume(tmp_path):
     assert "eval_gen_mean" in last_ev and "eval_gen_pol_std" in last_ev
     assert last_ev["eval_selected_dial"] in ("exploit", "safe-feasible")
     assert s_full["last_cycle"]["jumpy"]["jumpy_trusted"] == 1.0
-    # Default cuts mixed dials (skill-frontier, novel-basin) and runs main-matched MC+RankNet Critic
+    # Default runs 4 clean dials (including novel-basin, excluding skill-frontier) and main-matched MC+RankNet Critic
     profs = s_full["last_cycle"]["profiles"]
-    assert set(("exploit", "safe-feasible", "strategy-explore")).issubset(profs.keys())
-    assert "skill-frontier" not in profs and "novel-basin" not in profs
+    assert set(("exploit", "safe-feasible", "strategy-explore", "novel-basin")).issubset(profs.keys())
+    assert "skill-frontier" not in profs
     c_st = s_full["last_cycle"]["critic"]
     assert "q_mc_loss" in c_st and "q_rank_loss" in c_st and "q_init_loss" in c_st
     ck_a = torch.load(os.path.join(dir_full, "latest.pt"), map_location="cpu", weights_only=False)

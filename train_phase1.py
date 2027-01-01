@@ -903,8 +903,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--active-dials",
         type=str,
-        default="exploit,safe-feasible,strategy-explore",
-        help="Comma-separated active Architect dial profiles ('all' enables all 5; default cuts mixed skill-frontier & novel-basin)",
+        default="exploit,safe-feasible,strategy-explore,novel-basin",
+        help="Comma-separated active Architect dial profiles ('all' enables all 5; default uses 4 clean dials including novel-basin)",
     )
     p.add_argument("--arch-seed-dim", type=int, default=32)
     p.add_argument("--arch-hidden", type=int, default=256)
@@ -913,7 +913,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--arch-batch-per-profile", type=int, default=3)
     p.add_argument("--arch-sigma-q-clip", type=float, default=50.0)
     p.add_argument("--arch-skill-scale", type=float, default=0.5, help="Q-scale-normalized skill dial weight")
-    p.add_argument("--arch-div-scale", type=float, default=0.5, help="Q-scale-normalized output-space diversity dial weight")
+    p.add_argument("--arch-div-scale", type=float, default=1.5, help="Q-scale-normalized output-space diversity & peer repulsion weight")
 
     # General World-Model (MoP-JEPA / Jumpy Macro) Accelerations (all 1-flag ablatable, default OFF)
     p.add_argument("--wm-rehearsal-horizon", type=int, default=0, help="Jumpy macro rehearsal horizon H for Architect (0 = single-step Q)")
@@ -936,7 +936,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--stage0-cycles", type=int, default=10, help="Seed & motor warmup cycles")
     p.add_argument("--stage1-cycles", type=int, default=10, help="Critic warmup cycles (A_phi frozen)")
     p.add_argument("--seed-random-episodes", type=int, default=24, help="Initial random-action seed episodes before Stage 0")
-    p.add_argument("--rollouts-per-profile", type=int, default=10, help="Distinct policies per active dial profile per cycle (x3 dials = 30 policies)")
+    p.add_argument("--rollouts-per-profile", type=int, default=8, help="Distinct policies per active dial profile per cycle (x4 dials = 32 policies)")
     p.add_argument("--episodes-per-policy", type=int, default=1, help="Rollout episodes averaged per policy")
     p.add_argument("--n-q", type=int, default=32, help="Baseline Critic & Feasibility gradient steps per cycle (N_Q)")
     p.add_argument("--skill-ratio", type=float, default=3.0, help="Skill Layer steps = int(skill_ratio * N_Q) (2x-4x)")
@@ -1403,6 +1403,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                 q0_b, _ = critic.forward_mean_std(all_fps, z0_b, dz0_b)  # [B_p, 1]
                 pred_q0_list = q0_b.squeeze(-1).cpu().tolist()
                 ref_params_t = elite_params_t
+                ref_idx: list[int] | None = None
                 if ref_params_t is None:
                     ref_idx = [i for i, g in enumerate(policy_groups) if g[3] in ("exploit", "safe-feasible")]
                     if ref_idx:
@@ -1413,8 +1414,11 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                     s_dz_all, _ = batched_strategy_dist(all_fps, strategy_spec, shared_z, r_k=args.r_k)
                     d_el = torch.sqrt(
                         (s_dz_all.unsqueeze(1) - ref_dz_shared.unsqueeze(0)).pow(2).sum(dim=-1) + 1e-6
-                    )  # [B_p, R, M]
-                    bdist_list = d_el.mean(dim=-1).min(dim=-1).values.cpu().tolist()
+                    ).mean(dim=-1)  # [B_p, R]
+                    if ref_idx is not None and len(ref_idx) > 1:
+                        for j_ref, i_pol in enumerate(ref_idx):
+                            d_el[i_pol, j_ref] = 1e9
+                    bdist_list = d_el.min(dim=-1).values.cpu().tolist()
                 else:
                     bdist_list = [0.0] * len(policy_groups)
 
