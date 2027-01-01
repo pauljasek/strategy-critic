@@ -880,10 +880,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--critic-lr", type=float, default=5e-4)
     p.add_argument("--critic-target-tau", type=float, default=0.01)
     p.add_argument("--critic-mc-weight", type=float, default=0.5)
-    p.add_argument("--critic-td-weight", type=float, default=0.5)
+    p.add_argument("--critic-td-weight", type=float, default=0.25)
     p.add_argument("--critic-init-weight", type=float, default=0.5)
     p.add_argument("--critic-rank-weight", type=float, default=0.5)
-    p.add_argument("--critic-td-lcb-beta", type=float, default=0.5)
+    p.add_argument("--critic-td-lcb-beta", type=float, default=0.1)
     p.add_argument("--critic-bootstrap-prob", type=float, default=0.85)
     p.add_argument("--gamma", type=float, default=1.0, help="Reward discount factor (1.0 = undiscounted full-episode return, matching main)")
     p.add_argument("--skill-gamma", type=float, default=0.99, help="Geometric step weighting gamma^Delta for Skill Layer WGCSL hindsight only")
@@ -1692,10 +1692,10 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                     else None
                 )
                 mc_w = float(getattr(args, "critic_mc_weight", 0.5))
-                td_w = float(getattr(args, "critic_td_weight", 0.5))
+                td_w = float(getattr(args, "critic_td_weight", 0.25))
                 init_w = float(getattr(args, "critic_init_weight", 0.5))
                 rank_w = float(getattr(args, "critic_rank_weight", 0.5))
-                td_lcb_b = float(getattr(args, "critic_td_lcb_beta", 0.5))
+                td_lcb_b = float(getattr(args, "critic_td_lcb_beta", 0.1))
                 boot_p = float(getattr(args, "critic_bootstrap_prob", 0.85))
                 for q_step in range(n_q):
                     cb = buffer.sample_macro_batch(
