@@ -868,6 +868,28 @@ def test_scale_invariant_strategy_and_wm_manifold_realism():
             )
             assert float(err_after.item()) < float(err_off.item())
 
+        # 4. Zero-action WM drift centering recovers full directional separation under strong passive drift
+        err_ret, dz_drift = compute_wm_manifold_realism_error(
+            dz_on.unsqueeze(0), z_anc, wm, e_anc, h_anc, skill=skill, anchor_dz_real=dz_on, r_k=1.0, macro_k=1, return_drift=True
+        )
+        assert dz_drift.shape == (6, wm.d_z)
+        assert float(err_ret.item()) < 0.02
+        big_drift = 10.0 * torch.randn(6, wm.d_z)
+        ctrl = torch.randn(6, wm.d_z)
+        dz_pair = torch.stack([big_drift + ctrl, big_drift - ctrl], dim=0)  # [2, 6, d_z]
+        div_uncentered = compute_output_space_diversity(dz_pair, None, dz_drift=None)
+        div_centered = compute_output_space_diversity(dz_pair, None, dz_drift=big_drift)
+        assert float(div_uncentered.mean().item()) < 0.10
+        assert float(div_centered.mean().item()) > 0.99
+
+    # 5. Unclamped FeasibilityEnsemble preserves radial gradient even well beyond r_max
+    feas = FeasibilityEnsemble(d_z=d_z, num_members=3, hidden_dim=32, r_max=0.25)
+    z0 = torch.randn(4, d_z)
+    z_cmd_far = (z0 + 5.0 * torch.randn(4, d_z)).detach().requires_grad_(True)
+    mu_f, _ = feas.predict_mean_std(z0, z_cmd_far)
+    mu_f.sum().backward()
+    assert z_cmd_far.grad is not None and float(z_cmd_far.grad.norm().item()) > 1e-4
+
 
 
 

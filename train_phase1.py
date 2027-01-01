@@ -1267,7 +1267,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                     dk_all = np.concatenate(dk_list, axis=0)
                     r_k_auto = float(np.clip(np.percentile(dk_all, 90), 0.1, 10.0))
                     args.r_k = r_k_auto
-                    args.r_max = 2.0 * r_k_auto
+                    args.r_max = r_k_auto
                     config_dict["r_k"] = args.r_k
                     config_dict["r_max"] = args.r_max
                     critic.r_k = args.r_k
@@ -1276,7 +1276,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                     if jumpy is not None:
                         jumpy.r_max = args.r_max
                     print(
-                        f"[Phase1] Auto-calibrated r_k={args.r_k:.2f}, r_max={args.r_max:.2f} "
+                        f"[Phase1] Auto-calibrated r_k={args.r_k:.2f}, r_scale={args.r_max:.2f} "
                         f"(from real {k_step}-step latent p90 over {len(dk_all)} transitions)",
                         flush=True,
                     )
@@ -1397,12 +1397,15 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
 
             # Vectorized pre-update telemetry pass across all policies in one batch
             use_elite_archive = bool(getattr(args, "use_elite_archive", False))
-            shared_z = buffer.sample_recent_states(
+            shared_anc = buffer.sample_recent_wm_anchors(
+                wm,
                 min(32, max(8, args.arch_states)),
                 np_rng,
                 recency_episodes=args.critic_recency_episodes,
+                macro_k=args.macro_k,
                 device=device,
             )
+            shared_z = shared_anc["z"]
             elite_params_t = elites.params_tensor(device=device) if use_elite_archive else None
             all_fps = torch.stack([g[1] for g in policy_groups], dim=0).to(device)  # [B_p, P]
             z0_list = []
@@ -1418,10 +1421,16 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
             dz0_b = torch.stack(dz0_list, dim=0).unsqueeze(1).to(device)  # [B_p, 1, d_z]
 
             with torch.no_grad():
+                from phase1_strategy import compute_wm_zero_action_drift
+
                 q0_b, _ = critic.forward_mean_std(all_fps, z0_b, dz0_b)  # [B_p, 1]
                 pred_q0_list = q0_b.squeeze(-1).cpu().tolist()
                 s_dz_all, _ = batched_strategy_dist(all_fps, strategy_spec, shared_z, r_k=args.r_k)  # [B_p, M_s, d_z]
-                u_all = s_dz_all / torch.sqrt(s_dz_all.pow(2).sum(dim=-1, keepdim=True) + 1e-6)
+                shared_drift = compute_wm_zero_action_drift(
+                    shared_z, wm, shared_anc["e"], shared_anc["h"], macro_k=args.macro_k
+                ).unsqueeze(0)  # [1, M_s, d_z]
+                s_dz_eff = s_dz_all - shared_drift
+                u_all = s_dz_eff / torch.sqrt(s_dz_eff.pow(2).sum(dim=-1, keepdim=True) + 1e-6)
                 ref_params_t = elite_params_t
                 ref_idx: list[int] | None = None
                 if ref_params_t is None:
@@ -1431,7 +1440,8 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                 if ref_params_t is not None and ref_params_t.shape[0] > 0:
                     e_z = shared_z.unsqueeze(0).expand(ref_params_t.shape[0], -1, -1)
                     ref_dz_shared, _ = batched_strategy_dist(ref_params_t, strategy_spec, e_z, r_k=args.r_k)
-                    u_ref = ref_dz_shared / torch.sqrt(ref_dz_shared.pow(2).sum(dim=-1, keepdim=True) + 1e-6)
+                    ref_dz_eff = ref_dz_shared - shared_drift
+                    u_ref = ref_dz_eff / torch.sqrt(ref_dz_eff.pow(2).sum(dim=-1, keepdim=True) + 1e-6)
                     cos_ref = (u_all.unsqueeze(1) * u_ref.unsqueeze(0)).sum(dim=-1).clamp(-1.0, 1.0)
                     d_el = (0.5 * (1.0 - cos_ref)).mean(dim=-1)  # [B_p, R] in [0, 1]
                     if ref_idx is not None and len(ref_idx) > 1:

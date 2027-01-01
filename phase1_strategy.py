@@ -756,8 +756,49 @@ class StrategyArchitect(nn.Module):
 
 
 def _unit_delta_z(dz: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
-    """Normalize latent displacement vectors to unit directions matching SkillController's unit_dir."""
+    """Normalize latent displacement vectors to unit directions."""
     return dz / torch.sqrt(dz.pow(2).sum(dim=-1, keepdim=True) + eps)
+
+
+def compute_wm_zero_action_drift(
+    z_states: torch.Tensor,
+    wm,
+    anchor_e: torch.Tensor,
+    anchor_h: torch.Tensor,
+    *,
+    macro_k: int = 1,
+) -> torch.Tensor:
+    """Compute passive zero-action world-model drift `dz_drift = f_WM(z_t, 0) - z_t` -> `[M, d_z]`.
+
+    - Continuous envs: exact zero-torque/zero-thrust `a = 0` forward rollout (`k` steps).
+    - Discrete envs: mean over all `|A|` in-distribution one-hot actions (cancels symmetric
+      control forces and isolates passive gravity/momentum drift without feeding OOD all-zero actions).
+    Strictly detached (no gradients into WM).
+    """
+    M, d_z = z_states.shape
+    device, dtype = z_states.device, z_states.dtype
+    k_step = max(1, int(macro_k))
+    with torch.no_grad():
+        if wm.action_type == "discrete":
+            K = int(wm.d_act)
+            eye_a = torch.eye(K, device=device, dtype=dtype)
+            a_cand = eye_a.unsqueeze(0).expand(M, K, K).reshape(M * K, K)
+            e_cur = anchor_e.unsqueeze(1).expand(M, K, -1).reshape(M * K, -1)
+            h_cur = anchor_h.unsqueeze(1).expand(M, K, -1).reshape(M * K, -1)
+            z_cur = z_states.unsqueeze(1).expand(M, K, -1).reshape(M * K, -1)
+            for _ in range(k_step):
+                e_cur, h_cur, z_cur, _ = wm.imagine_step(
+                    e_cur, h_cur, z_cur, a_cand, mode_sampling="argmax"
+                )
+            dz_wm = z_cur.view(M, K, d_z) - z_states.unsqueeze(1)
+            return dz_wm.mean(dim=1)
+        a_zero = torch.zeros((M, wm.d_act), device=device, dtype=dtype)
+        e_cur, h_cur, z_cur = anchor_e, anchor_h, z_states
+        for _ in range(k_step):
+            e_cur, h_cur, z_cur, _ = wm.imagine_step(
+                e_cur, h_cur, z_cur, a_zero, mode_sampling="soft"
+            )
+        return z_cur - z_states
 
 
 def compute_output_space_diversity(
@@ -765,26 +806,35 @@ def compute_output_space_diversity(
     elite_dz: torch.Tensor | None,
     *,
     r_k: float = 2.0,
+    dz_drift: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Repel strategies strictly in latent Delta z(z) DIRECTION space (NEVER raw weight or action space).
+
+    When `dz_drift` (`[M, d_z]`, zero-action WM passive drift) is provided, centers each command
+    on the passive drift (`mu_dz - dz_drift`) before taking unit directions so diversity pushes
+    strategies apart along causal control effects rather than fighting passive gravity/momentum.
 
     Uses magnitude-invariant cosine directional distance `0.5 * (1 - cos(u_i, u_j))` in `[0, 1]`:
       - Eliminates magnitude cheating (inflating ||dz|| gives 0 extra diversity).
       - Preserves full diversity gradient for small realistic on-manifold deltas.
-      - Matches SkillController's `unit_dir` decomposition.
 
     Args:
         dz_batch: [B, M, d_z] generated strategy outputs on shared replay states
         elite_dz: [E, M, d_z] or None (current reference/elite outputs on the same M states)
+        dz_drift: [M, d_z] or None passive zero-action WM drift
 
     Returns:
         div_score: [B] bounded directional diversity reward in [0, 1]
     """
     _ = r_k  # retained for signature compatibility; directional cosine distance is scale-free
     B = dz_batch.shape[0]
-    u_batch = _unit_delta_z(dz_batch)  # [B, M, d_z]
+    drift_b = dz_drift.detach().unsqueeze(0) if dz_drift is not None else None
+    dz_eff = dz_batch - drift_b if drift_b is not None else dz_batch
+    u_batch = _unit_delta_z(dz_eff)  # [B, M, d_z]
     if elite_dz is not None and elite_dz.shape[0] > 0:
-        u_ref = _unit_delta_z(elite_dz.detach())  # [E, M, d_z]
+        ref_raw = elite_dz.detach()
+        ref_eff = ref_raw - drift_b if drift_b is not None else ref_raw
+        u_ref = _unit_delta_z(ref_eff)  # [E, M, d_z]
         cos_ref = (u_batch.unsqueeze(1) * u_ref.unsqueeze(0)).sum(dim=-1).clamp(-1.0, 1.0)  # [B, E, M]
         dir_dist_ref = (0.5 * (1.0 - cos_ref)).mean(dim=-1)  # [B, E] in [0, 1]
         elite_term = dir_dist_ref.min(dim=-1).values  # [B]
@@ -810,19 +860,20 @@ def compute_within_profile_peer_diversity(
     dial_ids: torch.Tensor,
     *,
     r_k: float = 2.0,
+    dz_drift: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Within-profile xi directional peer repulsion in latent Delta z(z) space (zero self-comparison).
+    """Within-profile xi directional peer repulsion in drift-centered latent space (zero self-comparison).
 
     For each generated policy i with dial d_i, computes
-    `min_{j != i, d_j == d_i} E_z[0.5 * (1 - cos(u_i(z), sg(u_j(z))))]` in `[0, 1]`.
-    Prevents hypernetwork seed collapse across random seeds xi without pushing exploit/safe-feasible
-    away from high-Q basins or encouraging magnitude inflation.
+    `min_{j != i, d_j == d_i} E_z[0.5 * (1 - cos(u_i(z), sg(u_j(z))))]` in `[0, 1]`,
+    where `u_i(z) = unit(dz_i(z) - dz_drift(z))` when `dz_drift` is provided.
     """
     _ = r_k
     B = dz_batch.shape[0]
     if B < 2:
         return torch.zeros(B, device=dz_batch.device, dtype=dz_batch.dtype)
-    u_batch = _unit_delta_z(dz_batch)  # [B, M, d_z]
+    dz_eff = dz_batch - dz_drift.detach().unsqueeze(0) if dz_drift is not None else dz_batch
+    u_batch = _unit_delta_z(dz_eff)  # [B, M, d_z]
     cos_p = (u_batch.unsqueeze(1) * u_batch.unsqueeze(0).detach()).sum(dim=-1).clamp(-1.0, 1.0)  # [B, B, M]
     pair_d = (0.5 * (1.0 - cos_p)).mean(dim=-1)  # [B, B] in [0, 1]
     same_dial = dial_ids.unsqueeze(1) == dial_ids.unsqueeze(0)
@@ -846,7 +897,8 @@ def compute_wm_manifold_realism_error(
     r_k: float = 2.0,
     macro_k: int = 1,
     num_action_samples: int = 8,
-) -> torch.Tensor:
+    return_drift: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Compute nearest-achievable MoP-JEPA manifold distance d_real(z, mu_dz) / r_k -> `[B]`.
 
     Uses frozen MoP-JEPA forward dynamics (strictly stop-grad targets) to project Strategy
@@ -855,6 +907,9 @@ def compute_wm_manifold_realism_error(
       - Discrete envs: evaluates ALL `|A|` exact actions (+ real replay delta).
       - Continuous envs: evaluates `K` sampled actions + zero action + real replay delta
         + O(1) cycle-consistent `f_WM(z_t, pi_theta(z_t, z_t + mu_dz))` (scales to high-DOF).
+
+    When `return_drift=True`, also returns detached passive zero-action WM drift `[M, d_z]`
+    at zero extra forward-pass cost.
     """
     B, M, d_z = mu_dz.shape
     device, dtype = mu_dz.device, mu_dz.dtype
@@ -874,6 +929,7 @@ def compute_wm_manifold_realism_error(
                     e_cur, h_cur, z_cur, a_cand, mode_sampling="argmax"
                 )
             dz_wm = z_cur.view(M, K, d_z) - z_states.unsqueeze(1)  # [M, K, d_z]
+            dz_drift = dz_wm.mean(dim=1)  # [M, d_z] in-distribution passive drift across |A| actions
         else:
             K = max(1, int(num_action_samples))
             a_rand = torch.empty((M, K, wm.d_act), device=device, dtype=dtype).uniform_(-1.0, 1.0)
@@ -889,6 +945,7 @@ def compute_wm_manifold_realism_error(
                     e_cur, h_cur, z_cur, a_flat, mode_sampling="soft"
                 )
             dz_wm = z_cur.view(M, Kc, d_z) - z_states.unsqueeze(1)  # [M, K+1, d_z]
+            dz_drift = dz_wm[:, -1, :]  # [M, d_z] exact zero-action passive drift
 
         if anchor_dz_real is not None:
             shared_cands = torch.cat([dz_wm, anchor_dz_real.detach().unsqueeze(1)], dim=1)  # [M, K_s, d_z]
@@ -912,7 +969,10 @@ def compute_wm_manifold_realism_error(
     if dz_cycle is not None:
         d_cyc = torch.sqrt((mu_dz - dz_cycle).pow(2).sum(dim=-1) + 1e-6)  # [B, M]
         d_min = torch.minimum(d_min, d_cyc)
-    return d_min.mean(dim=-1) / r_scale  # [B]
+    err = d_min.mean(dim=-1) / r_scale  # [B]
+    if return_drift:
+        return err, dz_drift.detach()
+    return err
 
 
 def compute_architect_loss(
@@ -1002,21 +1062,14 @@ def compute_architect_loss(
             0.1 * q_mean_b.abs().mean(),
         ).clamp(min=1.0)
 
-    div_b = compute_output_space_diversity(mu_dz, ref_dz, r_k=r_k)  # [B]
-    peer_div_b = compute_within_profile_peer_diversity(mu_dz, dial_ids, r_k=r_k)  # [B]
-
-    beta_vec = torch.tensor([p.beta_q for p in profile_objs], device=device, dtype=z_states.dtype)
-    l_skill_vec = torch.tensor([p.lambda_skill for p in profile_objs], device=device, dtype=z_states.dtype)
-    l_div_vec = torch.tensor([p.lambda_div for p in profile_objs], device=device, dtype=z_states.dtype)
-    l_peer_div_vec = torch.tensor([p.lambda_peer_div for p in profile_objs], device=device, dtype=z_states.dtype)
-    div_raw_b = l_div_vec * div_b + l_peer_div_vec * peer_div_b
-
     r_scale = max(float(r_k), 1e-3)
     real_mult_val = float(q_scale.item())
     div_mult_val = float(q_scale.item())
-    use_realism = float(realism_weight_scale) > 0.0 and wm is not None and anchor_e is not None and anchor_h is not None
+    has_wm_anchors = wm is not None and anchor_e is not None and anchor_h is not None
+    use_realism = float(realism_weight_scale) > 0.0 and has_wm_anchors
+    dz_drift: torch.Tensor | None = None
     if use_realism:
-        realism_err_b = compute_wm_manifold_realism_error(
+        realism_err_b, dz_drift = compute_wm_manifold_realism_error(
             mu_dz,
             z_states,
             wm,
@@ -1027,9 +1080,23 @@ def compute_architect_loss(
             r_k=r_k,
             macro_k=macro_k,
             num_action_samples=realism_action_samples,
-        )  # [B]
+            return_drift=True,
+        )  # [B], [M, d_z]
     else:
         realism_err_b = torch.zeros(B, device=device, dtype=z_states.dtype)
+        if has_wm_anchors:
+            dz_drift = compute_wm_zero_action_drift(
+                z_states, wm, anchor_e, anchor_h, macro_k=macro_k
+            )
+
+    div_b = compute_output_space_diversity(mu_dz, ref_dz, r_k=r_k, dz_drift=dz_drift)  # [B]
+    peer_div_b = compute_within_profile_peer_diversity(mu_dz, dial_ids, r_k=r_k, dz_drift=dz_drift)  # [B]
+
+    beta_vec = torch.tensor([p.beta_q for p in profile_objs], device=device, dtype=z_states.dtype)
+    l_skill_vec = torch.tensor([p.lambda_skill for p in profile_objs], device=device, dtype=z_states.dtype)
+    l_div_vec = torch.tensor([p.lambda_div for p in profile_objs], device=device, dtype=z_states.dtype)
+    l_peer_div_vec = torch.tensor([p.lambda_peer_div for p in profile_objs], device=device, dtype=z_states.dtype)
+    div_raw_b = l_div_vec * div_b + l_peer_div_vec * peer_div_b
 
     # Exact mu_dz-level gradient-norm balancing for both realism and directional diversity
     g_q_dz = torch.autograd.grad(-q_mean_b.mean(), mu_dz, retain_graph=True, allow_unused=True)[0]

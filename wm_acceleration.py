@@ -83,7 +83,7 @@ class JumpyMacroPredictor(nn.Module):
         self.num_members = max(2, int(num_members))
         self.r_max = float(r_max)
 
-        in_dim = 2 * self.d_z + 1  # [z_tau, unit_dir(dz), clamped_r(dz)]
+        in_dim = 2 * self.d_z  # [z_tau, dz_tau / r_scale]
         self.trunks = nn.ModuleList(
             [
                 nn.Sequential(
@@ -109,8 +109,8 @@ class JumpyMacroPredictor(nn.Module):
             nn.init.zeros_(h.bias)
 
     def _featurize(self, z_tau: torch.Tensor, dz_tau: torch.Tensor) -> torch.Tensor:
-        unit_dir, clamped_r = decompose_delta_z(z_tau, z_tau + dz_tau, r_max=self.r_max)
-        return torch.cat([z_tau, unit_dir, clamped_r], dim=-1)
+        r_scale = max(float(self.r_max), 1e-3)
+        return torch.cat([z_tau, dz_tau / r_scale], dim=-1)
 
     def forward_all(
         self, z_tau: torch.Tensor, dz_tau: torch.Tensor
@@ -504,13 +504,12 @@ def compute_architect_rehearsal_loss(
                 else:
                     ref_dz = dz0[ref_idx].detach()
 
-    from phase1_strategy import compute_output_space_diversity, compute_within_profile_peer_diversity
-
-    if use_traj_diversity:
-        div_b = compute_trajectory_diversity(reh["z_traj"], ref_z_traj, r_k=r_k)
-    else:
-        div_b = compute_output_space_diversity(dz0, ref_dz, r_k=r_k)
-    peer_div_b = compute_within_profile_peer_diversity(dz0, dial_ids, r_k=r_k)
+    from phase1_strategy import (
+        compute_output_space_diversity,
+        compute_within_profile_peer_diversity,
+        compute_wm_manifold_realism_error,
+        compute_wm_zero_action_drift,
+    )
 
     beta_vec = torch.tensor([p.beta_q for p in profile_objs], device=device, dtype=z_states.dtype)
     l_skill_vec = torch.tensor([p.lambda_skill for p in profile_objs], device=device, dtype=z_states.dtype)
@@ -536,15 +535,14 @@ def compute_architect_rehearsal_loss(
 
     # Smoothly bounded curiosity bonus in [0, 1] * q_scale
     wm_cur_term = torch.tanh(sigma_wm_b / r_scale)
-    div_raw_b = l_div_vec * div_b + l_peer_div_vec * peer_div_b
 
     real_mult_val = float(q_scale.item())
     div_mult_val = float(q_scale.item())
-    use_realism = float(realism_weight_scale) > 0.0 and wm is not None and anchor_e is not None and anchor_h is not None
+    has_wm_anchors = wm is not None and anchor_e is not None and anchor_h is not None
+    use_realism = float(realism_weight_scale) > 0.0 and has_wm_anchors
+    dz_drift: torch.Tensor | None = None
     if use_realism:
-        from phase1_strategy import compute_wm_manifold_realism_error
-
-        realism_err_b = compute_wm_manifold_realism_error(
+        realism_err_b, dz_drift = compute_wm_manifold_realism_error(
             dz0,
             z_states,
             wm,
@@ -555,9 +553,21 @@ def compute_architect_rehearsal_loss(
             r_k=r_k,
             macro_k=macro_k,
             num_action_samples=realism_action_samples,
+            return_drift=True,
         )
     else:
         realism_err_b = torch.zeros(B, device=device, dtype=z_states.dtype)
+        if has_wm_anchors:
+            dz_drift = compute_wm_zero_action_drift(
+                z_states, wm, anchor_e, anchor_h, macro_k=macro_k
+            )
+
+    if use_traj_diversity:
+        div_b = compute_trajectory_diversity(reh["z_traj"], ref_z_traj, r_k=r_k)
+    else:
+        div_b = compute_output_space_diversity(dz0, ref_dz, r_k=r_k, dz_drift=dz_drift)
+    peer_div_b = compute_within_profile_peer_diversity(dz0, dial_ids, r_k=r_k, dz_drift=dz_drift)
+    div_raw_b = l_div_vec * div_b + l_peer_div_vec * peer_div_b
 
     g_q_dz = torch.autograd.grad(-g_hat_b.mean(), dz0, retain_graph=True, allow_unused=True)[0]
     if g_q_dz is not None:

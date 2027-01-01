@@ -75,7 +75,7 @@ class SkillController(nn.Module):
         self.log_std_min = float(log_std_min)
         self.log_std_max = float(log_std_max)
 
-        in_dim = 2 * self.d_z + 1  # [z_t, unit_dir, clamped_r]
+        in_dim = 2 * self.d_z  # [z_t, (z_goal - z_t) / r_scale]
         self.trunk = nn.Sequential(
             nn.Linear(in_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
@@ -102,8 +102,9 @@ class SkillController(nn.Module):
             raise ValueError(f"Unsupported action_type '{self.action_type}'.")
 
     def _encode_inputs(self, z_t: torch.Tensor, z_goal: torch.Tensor) -> torch.Tensor:
-        unit_dir, clamped_r = decompose_delta_z(z_t, z_goal, r_max=self.r_max)
-        return self.trunk(torch.cat([z_t, unit_dir, clamped_r], dim=-1))
+        r_scale = max(float(self.r_max), 1e-3)
+        dz_norm = (z_goal - z_t) / r_scale
+        return self.trunk(torch.cat([z_t, dz_norm], dim=-1))
 
     def distribution_params(self, z_t: torch.Tensor, z_goal: torch.Tensor):
         h = self._encode_inputs(z_t, z_goal)
@@ -524,7 +525,7 @@ class FeasibilityEnsemble(nn.Module):
         self.num_members = max(2, int(num_members))
         self.r_max = float(r_max)
 
-        in_dim = 2 * self.d_z + 1  # [z_t, unit_dir, clamped_r]
+        in_dim = 2 * self.d_z  # [z_start, (z_cmd - z_start) / r_scale]
         self.members = nn.ModuleList(
             [
                 nn.Sequential(
@@ -541,8 +542,8 @@ class FeasibilityEnsemble(nn.Module):
         )
 
     def _featurize(self, z_start: torch.Tensor, z_cmd: torch.Tensor) -> torch.Tensor:
-        unit_dir, clamped_r = decompose_delta_z(z_start, z_cmd, r_max=self.r_max)
-        return torch.cat([z_start, unit_dir, clamped_r], dim=-1)
+        r_scale = max(float(self.r_max), 1e-3)
+        return torch.cat([z_start, (z_cmd - z_start) / r_scale], dim=-1)
 
     def forward_all(self, z_start: torch.Tensor, z_cmd: torch.Tensor) -> torch.Tensor:
         """Return non-negative predicted arrival distances `[..., E]` (differentiable w.r.t. z_cmd)."""
