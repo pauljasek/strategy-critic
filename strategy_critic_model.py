@@ -226,17 +226,30 @@ class NodeEncoder(nn.Module):
         d_model: int,
         use_node_probes: bool = False,
         arch_agnostic: bool = False,
+        noise_input_dim: int = 0,
     ):
         super().__init__()
         self.spec = spec
         self.d_model = d_model
         self.use_node_probes = bool(use_node_probes)
         self.arch_agnostic = bool(arch_agnostic)
+        self.noise_input_dim = max(0, int(noise_input_dim))
+        self.state_in_dim = int(spec.layer_dims[0]) - self.noise_input_dim
+        if self.state_in_dim <= 0:
+            raise ValueError(
+                f"noise_input_dim ({self.noise_input_dim}) must be strictly less than input layer dim ({spec.layer_dims[0]})."
+            )
 
-        self.input_id_emb = nn.Embedding(spec.layer_dims[0], d_model)
+        self.input_id_emb = nn.Embedding(self.state_in_dim, d_model)
         self.output_id_emb = nn.Embedding(spec.layer_dims[-1], d_model)
         nn.init.orthogonal_(self.input_id_emb.weight)
         nn.init.orthogonal_(self.output_id_emb.weight)
+        if self.noise_input_dim > 0:
+            # All isotropic noise inputs eps_0..eps_{d_eps-1} share ONE identical embedding
+            # so GraphCritic is strictly permutation-invariant over columns of W_eps.
+            self.noise_in_emb = nn.Parameter(torch.randn(1, 1, d_model) * 0.1)
+        else:
+            self.noise_in_emb = None
 
         if self.arch_agnostic:
             self.bias_lin_vec = nn.Parameter(torch.randn(1, 1, d_model) * 0.5)
@@ -282,9 +295,17 @@ class NodeEncoder(nn.Module):
         out_s, out_e = active_spec.layer_offsets[-1]
 
         cls = self.cls_token.expand(batch_size, -1, -1)
-        in_ids = active_spec.node_input_ids[in_s:in_e].to(device=device)
         out_ids = active_spec.node_output_ids[out_s:out_e].to(device=device)
-        h_in = self.input_id_emb(in_ids).unsqueeze(0).expand(batch_size, -1, -1)
+        if self.noise_input_dim > 0:
+            state_end = in_s + self.state_in_dim
+            state_in_ids = active_spec.node_input_ids[in_s:state_end].to(device=device)
+            h_state_in = self.input_id_emb(state_in_ids).unsqueeze(0).expand(batch_size, -1, -1)
+            n_noise = in_e - state_end
+            h_noise_in = self.noise_in_emb.expand(batch_size, n_noise, -1)
+            h_in = torch.cat([h_state_in, h_noise_in], dim=1)
+        else:
+            in_ids = active_spec.node_input_ids[in_s:in_e].to(device=device)
+            h_in = self.input_id_emb(in_ids).unsqueeze(0).expand(batch_size, -1, -1)
 
         if self.arch_agnostic:
             out_emb = self.output_id_emb(out_ids).unsqueeze(0)
@@ -1471,6 +1492,7 @@ class StrategyCriticModel(nn.Module):
         state_hidden_dim: int = 128,
         dueling_state_head: bool = False,
         arch_agnostic: bool | None = None,
+        noise_input_dim: int = 0,
     ):
         super().__init__()
         if return_transform not in ("raw", "symlog", "log1p"):
@@ -1498,6 +1520,12 @@ class StrategyCriticModel(nn.Module):
         self.state_action_dim = int(state_action_dim)
         self.state_action_type = str(state_action_type)
         self.dueling_state_head = bool(dueling_state_head)
+        self.noise_input_dim = max(0, int(noise_input_dim))
+        self.state_in_dim = int(graph_spec.layer_dims[0]) - self.noise_input_dim
+        if self.state_in_dim <= 0:
+            raise ValueError(
+                f"noise_input_dim ({self.noise_input_dim}) must be < input layer dim ({graph_spec.layer_dims[0]})."
+            )
         self.arch_agnostic = (critic_arch == "fast_gt") if arch_agnostic is None else bool(arch_agnostic)
         # Only use topology-agnostic shared-weight blocks when arch_agnostic=True (NAS / variable depth).
         # For fixed architectures (arch_agnostic=False), fast_gt uses the exact optimized hier_gt path!
@@ -1511,6 +1539,7 @@ class StrategyCriticModel(nn.Module):
             d_model=d_model,
             use_node_probes=self.use_node_probes,
             arch_agnostic=self.is_fast_gt,
+            noise_input_dim=self.noise_input_dim,
         )
         if self.use_node_probes:
             self.register_buffer("probe_obs", torch.zeros(self.num_probe_states, graph_spec.layer_dims[0], dtype=torch.float32))
@@ -1579,9 +1608,10 @@ class StrategyCriticModel(nn.Module):
                 ]
             )
 
-        self.d_io = min(d_model, max(8, 128 // max(1, graph_spec.layer_dims[0] + graph_spec.layer_dims[-1])))
+        self.d_io = min(d_model, max(8, 128 // max(1, self.state_in_dim + graph_spec.layer_dims[-1])))
         self.input_readout_proj = nn.Linear(d_model, self.d_io) if self.d_io < d_model else nn.Identity()
         self.output_readout_proj = nn.Linear(d_model, self.d_io) if self.d_io < d_model else nn.Identity()
+        noise_pool_dim = (2 * d_model) if self.noise_input_dim > 0 else 0
 
         if self.is_fast_gt:
             # 100% fixed-size IO-anchored readout independent of policy depth, hidden widths, and skip connections,
@@ -1589,7 +1619,8 @@ class StrategyCriticModel(nn.Module):
             readout_dim = (
                 3 * d_model
                 + 4 * self.num_layer_tokens * d_model
-                + graph_spec.layer_dims[0] * self.d_io
+                + self.state_in_dim * self.d_io
+                + noise_pool_dim
                 + graph_spec.layer_dims[-1] * self.d_io
             )
         else:
@@ -1598,7 +1629,8 @@ class StrategyCriticModel(nn.Module):
             readout_dim = (
                 d_model
                 + hier_tok_dim
-                + graph_spec.layer_dims[0] * self.d_io
+                + self.state_in_dim * self.d_io
+                + noise_pool_dim
                 + graph_spec.layer_dims[-1] * self.d_io
                 + 2 * num_hidden_layers * d_model
             )
@@ -1809,7 +1841,7 @@ class StrategyCriticModel(nn.Module):
                 hid_tok_max = x.new_zeros(batch_size, self.num_layer_tokens * self.d_model)
                 hid_node_mean = x.new_zeros(batch_size, self.d_model)
                 hid_node_rms = x.new_zeros(batch_size, self.d_model)
-            in_repr = self.input_readout_proj(h_layers[0]).reshape(batch_size, -1)
+            in_repr = self._encode_input_readout(h_layers[0])
             out_repr = self.output_readout_proj(h_layers[-1]).reshape(batch_size, -1)
             return torch.cat(
                 [cls_repr, in_tok_repr, out_tok_repr, hid_tok_mean, hid_tok_max, hid_node_mean, hid_node_rms, in_repr, out_repr],
@@ -1850,7 +1882,7 @@ class StrategyCriticModel(nn.Module):
                 )
             cls_repr = cls_token[:, 0, :]
             layer_tok_repr = torch.cat(layer_tokens, dim=1).reshape(batch_size, -1)
-            in_repr = self.input_readout_proj(h_layers[0]).reshape(batch_size, -1)
+            in_repr = self._encode_input_readout(h_layers[0])
             out_repr = self.output_readout_proj(h_layers[-1]).reshape(batch_size, -1)
             pool_parts = [cls_repr, layer_tok_repr, in_repr, out_repr]
             for layer_idx in range(1, active_spec.num_layers - 1):
@@ -1866,7 +1898,7 @@ class StrategyCriticModel(nn.Module):
         cls_repr = x[:, 0, :]
         in_s, in_e = active_spec.seq_layer_offsets[0]
         out_s, out_e = active_spec.seq_layer_offsets[-1]
-        in_repr = self.input_readout_proj(x[:, in_s:in_e, :]).reshape(batch_size, -1)
+        in_repr = self._encode_input_readout(x[:, in_s:in_e, :])
         out_repr = self.output_readout_proj(x[:, out_s:out_e, :]).reshape(batch_size, -1)
 
         pool_parts = [cls_repr, in_repr, out_repr]
@@ -1877,6 +1909,18 @@ class StrategyCriticModel(nn.Module):
             pool_parts.append(torch.sqrt(h_layer.pow(2).mean(dim=1) + 1e-6))
 
         return torch.cat(pool_parts, dim=-1)
+
+    def _encode_input_readout(self, h_in: torch.Tensor) -> torch.Tensor:
+        """Readout input layer tokens: per-index for state dims, symmetric mean+RMS pool for noise dims."""
+        batch_size = h_in.shape[0]
+        if self.noise_input_dim <= 0:
+            return self.input_readout_proj(h_in).reshape(batch_size, -1)
+        h_state = h_in[:, : self.state_in_dim, :]
+        h_noise = h_in[:, self.state_in_dim :, :]
+        state_repr = self.input_readout_proj(h_state).reshape(batch_size, -1)
+        noise_mean = h_noise.mean(dim=1)
+        noise_rms = torch.sqrt(h_noise.pow(2).mean(dim=1) + 1e-6)
+        return torch.cat([state_repr, noise_mean, noise_rms], dim=-1)
 
     def encode_policy_hetero(
         self,

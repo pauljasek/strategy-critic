@@ -934,7 +934,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     # Node 2: Strategy S & Node 3: Plain GT Strategy Critic V/Q (matched to main branch)
     p.add_argument("--strategy-hidden", type=int, default=32)
-    p.add_argument("--strategy-noise-dim", type=int, default=32, help="Random noise input dimension d_eps for correlated stochastic Strategy S(z, eps) (0 = legacy diag Gaussian)")
+    p.add_argument("--strategy-noise-dim", type=int, default=8, help="Random noise input dimension d_eps for correlated stochastic Strategy S(z, eps) (0 = legacy diag Gaussian)")
+    p.add_argument("--strategy-noise-scale", type=float, default=0.25, help="Per-dim std of Strategy noise input eps ~ N(0, sigma_eps^2 I) so eps matches state scale at init")
     p.add_argument("--strategy-max-row-norm", type=float, default=2.0)
     p.add_argument("--strategy-max-bias", type=float, default=1.0)
     p.add_argument("--critic-members", type=int, default=3)
@@ -1128,7 +1129,8 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
         d_z=d_z,
         hidden_dim=args.strategy_hidden,
         activation="tanh",
-        noise_dim=int(getattr(args, "strategy_noise_dim", 32)),
+        noise_dim=int(getattr(args, "strategy_noise_dim", 8)),
+        noise_scale=float(getattr(args, "strategy_noise_scale", 0.25)),
     )
 
     critic = Phase1StrategyCriticEnsemble(
@@ -1486,13 +1488,10 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                 q0_b, _ = critic.forward_mean_std(all_fps, z0_b, dz0_b)  # [B_p, 1]
                 pred_q0_list = q0_b.squeeze(-1).cpu().tolist()
                 noise_dim_s = max(0, int(strategy_spec.layer_dims[0]) - int(shared_z.shape[-1]))
-                eps_crn_div = (
-                    torch.randn(1, shared_z.shape[0], noise_dim_s, device=device, dtype=shared_z.dtype)
-                    if noise_dim_s > 0
-                    else None
-                )
+                # Evaluate between-policy diversity on the deterministic core strategy S(z, 0)
+                # so policies cannot look diverse solely via orthogonal W_eps noise mappings.
                 s_dz_all, _ = batched_strategy_dist(
-                    all_fps, strategy_spec, shared_z, r_k=args.r_k, eps=eps_crn_div
+                    all_fps, strategy_spec, shared_z, r_k=args.r_k, deterministic=True
                 )  # [B_p, M_s, d_z]
                 shared_drift = compute_wm_zero_action_drift(
                     shared_z, wm, shared_anc["e"], shared_anc["h"], macro_k=args.macro_k
@@ -1508,7 +1507,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                 if ref_params_t is not None and ref_params_t.shape[0] > 0:
                     e_z = shared_z.unsqueeze(0).expand(ref_params_t.shape[0], -1, -1)
                     ref_dz_shared, _ = batched_strategy_dist(
-                        ref_params_t, strategy_spec, e_z, r_k=args.r_k, eps=eps_crn_div
+                        ref_params_t, strategy_spec, e_z, r_k=args.r_k, deterministic=True
                     )
                     ref_dz_eff = ref_dz_shared - shared_drift
                     u_ref = ref_dz_eff / torch.sqrt(ref_dz_eff.pow(2).sum(dim=-1, keepdim=True) + 1e-6)
@@ -1521,7 +1520,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                 else:
                     bdist_list = [0.0] * len(policy_groups)
 
-                # Online real executed action diversity (`act_div` in [0, 1]) across same-dial peers on shared_z (CRN)
+                # Online real executed action diversity (`act_div` in [0, 1]) across peers on shared_z at eps=0
                 B_p, M_s, _ = s_dz_all.shape
                 z_rep_div = shared_z.unsqueeze(0).expand(B_p, M_s, -1).reshape(B_p * M_s, -1)
                 zc_rep_div = (shared_z.unsqueeze(0) + s_dz_all).reshape(B_p * M_s, -1)
@@ -1545,18 +1544,28 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                 else:
                     cycle_act_div = 0.0
 
-                # Within-policy stochasticity (`pol_stoch` in [0, 1]): action spread of SAME policy across 2 independent eps draws
+                # Within-policy stochasticity (`pol_stoch` in [0, 1]): action spread of SAME policy across 2 independent scaled eps draws
                 if noise_dim_s > 0:
-                    eps_crn_div2 = torch.randn(1, M_s, noise_dim_s, device=device, dtype=shared_z.dtype)
-                    s_dz_all2, _ = batched_strategy_dist(
-                        all_fps, strategy_spec, shared_z, r_k=args.r_k, eps=eps_crn_div2
+                    s_dz_sto1, _ = batched_strategy_dist(
+                        all_fps, strategy_spec, shared_z, r_k=args.r_k, shared_eps=True
                     )
-                    zc_rep_div2 = (shared_z.unsqueeze(0) + s_dz_all2).reshape(B_p * M_s, -1)
-                    acts_div2 = skill.act(z_rep_div, zc_rep_div2, deterministic=True)
+                    s_dz_sto2, _ = batched_strategy_dist(
+                        all_fps, strategy_spec, shared_z, r_k=args.r_k, shared_eps=True
+                    )
+                    acts_sto1 = skill.act(
+                        z_rep_div,
+                        (shared_z.unsqueeze(0) + s_dz_sto1).reshape(B_p * M_s, -1),
+                        deterministic=True,
+                    )
+                    acts_sto2 = skill.act(
+                        z_rep_div,
+                        (shared_z.unsqueeze(0) + s_dz_sto2).reshape(B_p * M_s, -1),
+                        deterministic=True,
+                    )
                     if env_spec["action_type"] == "discrete":
-                        cycle_pol_stoch = float((acts_div != acts_div2).float().mean().item())
+                        cycle_pol_stoch = float((acts_sto1 != acts_sto2).float().mean().item())
                     else:
-                        cycle_pol_stoch = float(0.5 * (acts_div - acts_div2).abs().mean().item())
+                        cycle_pol_stoch = float(0.5 * (acts_sto1 - acts_sto2).abs().mean().item())
                 else:
                     cycle_pol_stoch = 0.0
 

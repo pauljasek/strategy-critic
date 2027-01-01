@@ -47,27 +47,34 @@ def build_strategy_spec(
     d_z: int,
     hidden_dim: int = 32,
     activation: str = "tanh",
-    noise_dim: int = 32,
+    noise_dim: int = 8,
+    noise_scale: float = 0.25,
 ) -> PolicyGraphSpec:
     """Build exact PolicyGraphSpec for a plain stateless 2-layer MLP Strategy S.
 
-    - When `noise_dim > 0` (v21 default, e.g. `noise_dim=32`):
+    - When `noise_dim > 0` (v22 default: `noise_dim=8, noise_scale=0.25`):
       Noise-injected stochastic Strategy S(z, eps) -> Delta z with topology
-      `(d_z + noise_dim) -> hidden_dim -> hidden_dim -> d_z`.
-      Produces arbitrarily correlated, multi-modal latent displacements across all `d_z` dims.
+      `(d_z + noise_dim) -> hidden_dim -> hidden_dim -> d_z`, where
+      `eps ~ N(0, noise_scale^2 I_{noise_dim})`.
+      Produces arbitrarily correlated, multi-modal latent displacements across all `d_z` dims
+      while matching state variation scale so `eps` does not drown out `z` at initialization.
     - When `noise_dim == 0` (legacy diagonal Gaussian):
       Topology `d_z -> hidden_dim -> hidden_dim -> 2 * d_z` (mean raw + log_std raw).
     """
     n_dim = max(0, int(noise_dim))
     if n_dim > 0:
-        return PolicyGraphSpec(
+        spec = PolicyGraphSpec(
             layer_dims=(int(d_z) + n_dim, int(hidden_dim), int(hidden_dim), int(d_z)),
             activation=str(activation),
         )
-    return PolicyGraphSpec(
-        layer_dims=(int(d_z), int(hidden_dim), int(hidden_dim), 2 * int(d_z)),
-        activation=str(activation),
-    )
+    else:
+        spec = PolicyGraphSpec(
+            layer_dims=(int(d_z), int(hidden_dim), int(hidden_dim), 2 * int(d_z)),
+            activation=str(activation),
+        )
+    spec.strategy_noise_dim = n_dim
+    spec.strategy_noise_scale = float(noise_scale)
+    return spec
 
 
 def squash_to_ball(raw_mu: torch.Tensor, r_k: float, eps: float = 1e-6) -> torch.Tensor:
@@ -131,15 +138,16 @@ def batched_strategy_dist(
     eps: torch.Tensor | None = None,
     shared_eps: bool = False,
     deterministic: bool = False,
+    noise_scale: float | None = None,
     generator: torch.Generator | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Differentiable forward pass of B 2-layer MLP strategies over states z.
 
     Supports both:
       1. Noise-injected stochastic Strategy S(z, eps) -> Delta z (`spec.layer_dims[0] > d_z`),
-         where `eps ~ N(0, I_{noise_dim})` is concatenated to `z`. Pass `shared_eps=True` (or
-         an explicit `[1, M, noise_dim]` tensor `eps`) for Common Random Numbers (CRN) across
-         the B strategies so identical policies cannot cheat behavioral diversity via noise.
+         where `eps ~ N(0, noise_scale^2 * I_{noise_dim})` is concatenated to `z`. Pass
+         `shared_eps=True` (or an explicit `[1, M, noise_dim]` tensor `eps`) for Common Random
+         Numbers (CRN) across the B strategies.
       2. Legacy diagonal-Gaussian Strategy S(z) -> (mu, sigma) (`spec.layer_dims[0] == d_z`).
 
     Returns:
@@ -163,6 +171,7 @@ def batched_strategy_dist(
     noise_dim = in_dim - d_z
 
     if noise_dim > 0:
+        n_scale = float(noise_scale if noise_scale is not None else getattr(spec, "strategy_noise_scale", 0.25))
         if eps is not None:
             if eps.ndim == 2:
                 eps_in = eps.unsqueeze(0).expand(B, M, noise_dim)
@@ -173,10 +182,10 @@ def batched_strategy_dist(
         elif deterministic:
             eps_in = torch.zeros(B, M, noise_dim, device=x.device, dtype=x.dtype)
         elif shared_eps:
-            e1 = torch.randn(1, M, noise_dim, device=x.device, dtype=x.dtype, generator=generator)
+            e1 = torch.randn(1, M, noise_dim, device=x.device, dtype=x.dtype, generator=generator) * n_scale
             eps_in = e1.expand(B, M, noise_dim)
         else:
-            eps_in = torch.randn(B, M, noise_dim, device=x.device, dtype=x.dtype, generator=generator)
+            eps_in = torch.randn(B, M, noise_dim, device=x.device, dtype=x.dtype, generator=generator) * n_scale
         x = torch.cat([x, eps_in], dim=-1)
 
     num_slices = len(spec.param_slices)
@@ -335,8 +344,9 @@ class PlainScalarGTCriticMember(nn.Module):
     ):
         super().__init__()
         self.use_dz = bool(use_dz)
+        noise_in_dim = max(0, int(graph_spec.layer_dims[0]) - int(d_z))
         # Reuse original v1's empirically validated raw-weight Graph Transformer encoder
-        # (permutation-invariant over hidden neurons of S, zero behavioral probe encoders).
+        # (permutation-invariant over hidden neurons AND trailing noise inputs of S, zero behavioral probe encoders).
         self.gt_encoder = StrategyCriticModel(
             graph_spec=graph_spec,
             d_model=int(d_model),
@@ -355,6 +365,7 @@ class PlainScalarGTCriticMember(nn.Module):
             use_node_probes=False,
             enable_state_critic=False,
             arch_agnostic=False,
+            noise_input_dim=noise_in_dim,
         )
         # Drop unused scalar readout heads from StrategyCriticModel to keep params lean
         self.gt_encoder.readout_heads = None
@@ -1101,14 +1112,17 @@ def compute_architect_loss(
     theta_s = architect(xi, dial_ids)  # [B, P]
     z_exp = z_states.unsqueeze(0).expand(B, M, -1)  # [B, M, d_z]
     noise_dim_a = max(0, int(architect.graph_spec.layer_dims[0]) - int(z_states.shape[-1]))
-    eps_crn_a = (
-        torch.randn(1, M, noise_dim_a, device=device, dtype=z_states.dtype)
-        if noise_dim_a > 0
-        else None
-    )
     mu_dz, _ = batched_strategy_dist(
-        theta_s, architect.graph_spec, z_exp, r_k=r_k, eps=eps_crn_a
+        theta_s, architect.graph_spec, z_exp, r_k=r_k, shared_eps=True
     )  # [B, M, d_z]
+    # Measure behavioral diversity on the deterministic core strategy S(z, 0) so policies cannot
+    # earn diversity reward by mapping orthogonal W_eps weights onto random noise eps.
+    if noise_dim_a > 0:
+        dz_div, _ = batched_strategy_dist(
+            theta_s, architect.graph_spec, z_exp, r_k=r_k, deterministic=True
+        )
+    else:
+        dz_div = mu_dz
     z_cmd = z_exp + mu_dz
 
     # Freeze critic and feasibility parameters during Architect backward pass (saves CPU & ensures no leakage)
@@ -1137,11 +1151,11 @@ def compute_architect_loss(
         if elite_params is not None and elite_params.shape[0] > 0:
             e_z = z_states.unsqueeze(0).expand(elite_params.shape[0], M, -1)
             ref_dz, _ = batched_strategy_dist(
-                elite_params.to(device), architect.graph_spec, e_z, r_k=r_k, eps=eps_crn_a
+                elite_params.to(device), architect.graph_spec, e_z, r_k=r_k, deterministic=True
             )
         else:
             ref_idx = [i for i, p in enumerate(profile_objs) if p.name in ("exploit", "safe-feasible")]
-            ref_dz = mu_dz[ref_idx].detach() if ref_idx else None
+            ref_dz = dz_div[ref_idx].detach() if ref_idx else None
         # Detached scale factor adapts auxiliary dials cleanly across all env return magnitudes
         q_scale = torch.maximum(
             q_mean_b.std(unbiased=False),
@@ -1175,8 +1189,8 @@ def compute_architect_loss(
                 z_states, wm, anchor_e, anchor_h, macro_k=macro_k
             )
 
-    div_b = compute_output_space_diversity(mu_dz, ref_dz, r_k=r_k, dz_drift=dz_drift)  # [B]
-    peer_div_b = compute_within_profile_peer_diversity(mu_dz, dial_ids, r_k=r_k, dz_drift=dz_drift)  # [B]
+    div_b = compute_output_space_diversity(dz_div, ref_dz, r_k=r_k, dz_drift=dz_drift)  # [B]
+    peer_div_b = compute_within_profile_peer_diversity(dz_div, dial_ids, r_k=r_k, dz_drift=dz_drift)  # [B]
 
     beta_vec = torch.tensor([p.beta_q for p in profile_objs], device=device, dtype=z_states.dtype)
     l_skill_vec = torch.tensor([p.lambda_skill for p in profile_objs], device=device, dtype=z_states.dtype)
@@ -1195,7 +1209,7 @@ def compute_architect_loss(
                 gr_n = max(float(g_r_dz.detach().norm().item()), gr_floor)
                 real_mult_val = max(float(q_scale.item()), min(gq_n / gr_n, 50.0 * float(q_scale.item())))
         if float(div_weight_scale) > 0.0 and float((l_div_vec + l_peer_div_vec).sum().item()) > 0.0:
-            g_d_dz = torch.autograd.grad(-div_raw_b.mean(), mu_dz, retain_graph=True, allow_unused=True)[0]
+            g_d_dz = torch.autograd.grad(-div_raw_b.mean(), dz_div, retain_graph=True, allow_unused=True)[0]
             if g_d_dz is not None:
                 gd_floor = 0.05 / (math.sqrt(float(B * M)) * r_scale)
                 gd_n = max(float(g_d_dz.detach().norm().item()), gd_floor)

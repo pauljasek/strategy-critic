@@ -275,6 +275,28 @@ def test_strategy_bounds_and_critic_permutation_invariance_and_unbounded_scalar(
     assert torch.allclose(q1, q2, atol=1e-4), f"Critic not permutation-invariant: max diff={(q1-q2).abs().max()}"
     assert torch.allclose(s1, s2, atol=1e-4)
 
+    # Check exact eps-column permutation invariance (W_eps columns correspond to isotropic noise inputs)
+    sl0 = spec.param_slices[0]
+    noise_dim = int(spec.layer_dims[0]) - d_z
+    assert noise_dim == 8
+    fp_eps_perm = fp.clone()
+    w0 = fp_eps_perm[sl0.w_start : sl0.w_end].view(sl0.out_dim, sl0.in_dim).clone()
+    perm_eps = torch.randperm(noise_dim)
+    w0[:, d_z:] = w0[:, d_z:][:, perm_eps]
+    fp_eps_perm[sl0.w_start : sl0.w_end] = w0.reshape(-1)
+    q3, s3 = critic.forward_mean_std(fp_eps_perm.unsqueeze(0), z_q, dz_q)
+    assert torch.allclose(q1, q3, atol=1e-4), f"Critic not eps-permutation-invariant: max diff={(q1-q3).abs().max()}"
+    assert torch.allclose(s1, s3, atol=1e-4)
+
+    # Verify gentle initial noise/state variance ratio (< 0.35x on realistic state std~0.35)
+    spec48 = build_strategy_spec(d_z=48, hidden_dim=32)
+    th48 = torch.stack([sample_random_strategy_params(spec48) for _ in range(8)], dim=0)
+    z48 = 0.35 * torch.randn(32, 48) + 0.7
+    dz_samps = torch.stack([batched_strategy_dist(th48, spec48, z48, r_k=1.0)[0] for _ in range(12)], dim=0)
+    var_eps = float(dz_samps.var(dim=0).mean().item())
+    var_z = float(dz_samps.mean(dim=0).var(dim=1).mean().item())
+    assert 0.0 < var_eps < 0.35 * var_z, f"Initial noise/state ratio out of range: {var_eps / max(var_z, 1e-8):.3f}x"
+
     # Verify plain unbounded scalar Q can fit targets > 12 (confirming no +/-12 symlog clamp!)
     opt = torch.optim.Adam(critic.members.parameters(), lr=1e-2)
     r_big = torch.full((2, 4), 100.0)
