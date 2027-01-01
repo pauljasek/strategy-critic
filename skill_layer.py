@@ -64,8 +64,10 @@ class SkillController(nn.Module):
         action_type: str = "continuous",
         hidden_dim: int = 128,
         r_max: float = 4.0,
-        log_std_min: float = -3.0,
+        log_std_min: float = -1.8,
         log_std_max: float = 0.5,
+        command_mode: str = "delta_z",
+        d_cmd: int | None = None,
     ):
         super().__init__()
         self.d_z = int(d_z)
@@ -74,8 +76,10 @@ class SkillController(nn.Module):
         self.r_max = float(r_max)
         self.log_std_min = float(log_std_min)
         self.log_std_max = float(log_std_max)
+        self.command_mode = str(command_mode)
+        self.d_cmd = int(d_cmd) if d_cmd is not None else self.d_z
 
-        in_dim = 2 * self.d_z  # [z_t, (z_goal - z_t) / r_scale]
+        in_dim = (self.d_z + self.d_cmd) if self.command_mode == "latent_action" else (2 * self.d_z)
         self.trunk = nn.Sequential(
             nn.Linear(in_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
@@ -102,6 +106,8 @@ class SkillController(nn.Module):
             raise ValueError(f"Unsupported action_type '{self.action_type}'.")
 
     def _encode_inputs(self, z_t: torch.Tensor, z_goal: torch.Tensor) -> torch.Tensor:
+        if self.command_mode == "latent_action":
+            return self.trunk(torch.cat([z_t, z_goal], dim=-1))
         r_scale = max(float(self.r_max), 1e-3)
         dz_norm = (z_goal - z_t) / r_scale
         return self.trunk(torch.cat([z_t, dz_norm], dim=-1))
@@ -470,6 +476,7 @@ def compute_skill_wgcsl_loss(
     tau: float = 1.0,
     w_max: float = 10.0,
     use_action_lift: bool = True,
+    wm=None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Advantage-weighted hindsight behavioral cloning loss (WGCSL + BCE Action Lift)."""
     z_t = batch["z_t"]
@@ -488,8 +495,17 @@ def compute_skill_wgcsl_loss(
             exp_w = torch.ones_like(gamma_pow)
         weights = gamma_pow * exp_w
 
+        if skill.command_mode == "latent_action":
+            if wm is None:
+                raise ValueError("wm is required for compute_skill_wgcsl_loss in latent_action mode.")
+            de_pos = z_pos[:, : wm.d_e] - z_t[:, : wm.d_e]
+            u_cmd, _, _ = wm.sample_latent_action(z_t, de_pos, deterministic=False)
+            cmd_in = torch.clamp(u_cmd + 0.05 * torch.randn_like(u_cmd), -1.0, 1.0)
+        else:
+            cmd_in = z_pos_jit
+
     act_target = act_raw if skill.action_type == "discrete" else act_vec
-    logp = skill.log_prob(z_t, z_pos_jit, act_target)
+    logp = skill.log_prob(z_t, cmd_in, act_target)
     loss = -(weights * logp).mean()
 
     stats = {
@@ -505,11 +521,11 @@ def compute_skill_wgcsl_loss(
 class FeasibilityEnsemble(nn.Module):
     """Node 1.2: Arrival-Distance Feasibility Ensemble (d_hat_e).
 
-    Predicts expected latent L2 arrival distance mu_skill(z_t, z') (competence) and
-    epistemic uncertainty sigma_skill(z_t, z') (skill frontier).
+    Predicts expected latent L2 arrival distance mu_skill(z_t, cmd) (competence) and
+    epistemic uncertainty sigma_skill(z_t, cmd) (skill frontier).
 
     STRICT DATA BOUNDARY: Must ONLY be trained on REAL commanded skill attempts
-    (z_t, z'_cmd, ||z_{t+k} - z'_cmd||_2). Never feed hindsight pairs.
+    (z_t, cmd, arrival_dist). Never feed hindsight pairs.
     """
 
     def __init__(
@@ -519,13 +535,17 @@ class FeasibilityEnsemble(nn.Module):
         num_members: int = 5,
         hidden_dim: int = 128,
         r_max: float = 4.0,
+        command_mode: str = "delta_z",
+        d_cmd: int | None = None,
     ):
         super().__init__()
         self.d_z = int(d_z)
         self.num_members = max(2, int(num_members))
         self.r_max = float(r_max)
+        self.command_mode = str(command_mode)
+        self.d_cmd = int(d_cmd) if d_cmd is not None else self.d_z
 
-        in_dim = 2 * self.d_z  # [z_start, (z_cmd - z_start) / r_scale]
+        in_dim = (self.d_z + self.d_cmd) if self.command_mode == "latent_action" else (2 * self.d_z)
         self.members = nn.ModuleList(
             [
                 nn.Sequential(
@@ -542,6 +562,8 @@ class FeasibilityEnsemble(nn.Module):
         )
 
     def _featurize(self, z_start: torch.Tensor, z_cmd: torch.Tensor) -> torch.Tensor:
+        if self.command_mode == "latent_action":
+            return torch.cat([z_start, z_cmd], dim=-1)
         r_scale = max(float(self.r_max), 1e-3)
         return torch.cat([z_start, (z_cmd - z_start) / r_scale], dim=-1)
 

@@ -47,13 +47,15 @@ def build_strategy_spec(
     d_z: int,
     hidden_dim: int = 32,
     activation: str = "tanh",
+    d_out: int | None = None,
 ) -> PolicyGraphSpec:
     """Build exact PolicyGraphSpec for a plain stateless 2-layer MLP Strategy S.
 
-    Topology: d_z -> hidden_dim -> hidden_dim -> 2 * d_z (mean raw + log_std raw).
+    Topology: d_z -> hidden_dim -> hidden_dim -> 2 * d_out (mean raw + log_std raw).
     """
+    out_dim = int(d_out) if d_out is not None else int(d_z)
     return PolicyGraphSpec(
-        layer_dims=(int(d_z), int(hidden_dim), int(hidden_dim), 2 * int(d_z)),
+        layer_dims=(int(d_z), int(hidden_dim), int(hidden_dim), 2 * out_dim),
         activation=str(activation),
     )
 
@@ -116,20 +118,20 @@ def batched_strategy_dist(
     r_k: float = 2.0,
     log_std_min: float = -3.0,
     log_std_max: float = -1.0,
+    bounded_latent_action: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Differentiable forward pass of B 2-layer MLP strategies over states z.
 
     Args:
-        flat_params: [B, P] raw strategy MLP parameters (norm-bounded by bound_strategy_weights)
-        spec:        PolicyGraphSpec with layer_dims = (d_z, H, H, 2*d_z)
-        z:           [B, M, d_z] or [M, d_z] anchored belief states
-        r_k:         empirical 1-step latent displacement scale (used purely as a scale normalizer,
-                     NOT a hard sphere wall, so high-velocity/contact deltas > r_k remain reachable
-                     with constant radial gradients)
+        flat_params:           [B, P] raw strategy MLP parameters (norm-bounded by bound_strategy_weights)
+        spec:                  PolicyGraphSpec with layer_dims = (d_z, H, H, 2*d_out)
+        z:                     [B, M, d_z] or [M, d_z] anchored belief states
+        r_k:                   empirical 1-step latent displacement scale (for delta_z mode)
+        bounded_latent_action: if True, maps raw_mu -> tanh(raw_mu) in (-1, 1)^{d_u}
 
     Returns:
-        mu:    [B, M, d_z] linear scale-invariant mean displacement `raw_mu * (r_k / sqrt(d_z))`
-        sigma: [B, M, d_z] scale-invariant diagonal Gaussian std (E[||sigma*eps||_2] in [0.05, 0.37]*r_k)
+        mu:    [B, M, d_out]
+        sigma: [B, M, d_out]
     """
     if flat_params.ndim == 1:
         flat_params = flat_params.unsqueeze(0)
@@ -141,7 +143,7 @@ def batched_strategy_dist(
     else:
         raise ValueError(f"Expected z with 2 or 3 dims, got shape {tuple(z.shape)}")
 
-    d_z = spec.layer_dims[0]
+    d_out = spec.layer_dims[-1] // 2
     num_slices = len(spec.param_slices)
     for idx, sl in enumerate(spec.param_slices):
         w = flat_params[:, sl.w_start : sl.w_end].view(B, sl.out_dim, sl.in_dim)
@@ -157,9 +159,13 @@ def batched_strategy_dist(
             elif spec.activation == "gelu":
                 x = F.gelu(x)
 
-    raw_mu = x[..., :d_z]
-    raw_log_std = x[..., d_z:]
-    r_unit = float(r_k) / math.sqrt(float(d_z))
+    raw_mu = x[..., :d_out]
+    raw_log_std = x[..., d_out:]
+    if bounded_latent_action:
+        mu = torch.tanh(raw_mu)
+        sigma = 0.05 + 0.25 * torch.sigmoid(raw_log_std)
+        return mu, sigma
+    r_unit = float(r_k) / math.sqrt(float(d_out))
     mu = raw_mu * r_unit
     log_std = log_std_min + 0.5 * (torch.tanh(raw_log_std) + 1.0) * (log_std_max - log_std_min)
     sigma = r_unit * torch.exp(log_std)
@@ -174,16 +180,21 @@ def sample_strategy_displacement(
     *,
     r_k: float = 2.0,
     deterministic: bool = False,
+    bounded_latent_action: bool = False,
 ) -> torch.Tensor:
-    """Evaluate a single strategy S on state z_t ([d_z] or [1, d_z]) -> Delta z_t ([d_z])."""
+    """Evaluate a single strategy S on state z_t ([d_z] or [1, d_z]) -> command ([d_out])."""
     fp = flat_params.unsqueeze(0) if flat_params.ndim == 1 else flat_params
     z_in = z_t.view(1, 1, -1)
-    mu, sigma = batched_strategy_dist(fp, spec, z_in, r_k=r_k)
+    mu, sigma = batched_strategy_dist(
+        fp, spec, z_in, r_k=r_k, bounded_latent_action=bounded_latent_action
+    )
     if deterministic:
-        dz = mu[0, 0]
+        cmd = mu[0, 0]
     else:
-        dz = mu[0, 0] + sigma[0, 0] * torch.randn_like(mu[0, 0])
-    return dz
+        cmd = mu[0, 0] + sigma[0, 0] * torch.randn_like(mu[0, 0])
+        if bounded_latent_action:
+            cmd = torch.clamp(cmd, -1.0, 1.0)
+    return cmd
 
 
 def sample_random_strategy_params(
@@ -220,20 +231,21 @@ def sample_random_strategy_params(
 
 
 class PlainScalarQHead(nn.Module):
-    """Unbounded plain scalar Q_m(z_tau, Delta z_tau, readout(S)) head.
+    """Unbounded plain scalar Q_m(z_tau, cmd_tau, readout(S)) head.
 
     Strictly plain scalar output in R (no PopArt, no symlog two-hot, no +/-12 clamp).
     """
 
-    def __init__(self, readout_dim: int, d_z: int, hidden_dim: int = 128):
+    def __init__(self, readout_dim: int, d_z: int, hidden_dim: int = 128, d_cmd: int | None = None):
         super().__init__()
+        cmd_dim = int(d_cmd) if d_cmd is not None else int(d_z)
         self.policy_proj = nn.Sequential(
             nn.Linear(readout_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
             nn.SiLU(),
         )
         self.sa_proj = nn.Sequential(
-            nn.Linear(2 * d_z, hidden_dim),
+            nn.Linear(int(d_z) + cmd_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
             nn.SiLU(),
         )
@@ -247,7 +259,7 @@ class PlainScalarQHead(nn.Module):
         )
 
     def forward(self, readout: torch.Tensor, z: torch.Tensor, dz: torch.Tensor) -> torch.Tensor:
-        """Compute scalar Q [B, M] given readout [B, D_ro], z [B, M, d_z], dz [B, M, d_z]."""
+        """Compute scalar Q [B, M] given readout [B, D_ro], z [B, M, d_z], dz [B, M, d_cmd]."""
         B, M, _ = z.shape
         z_pol = self.policy_proj(readout).unsqueeze(1).expand(B, M, -1)
         z_sa = self.sa_proj(torch.cat([z, dz], dim=-1))
@@ -294,10 +306,12 @@ class PlainScalarGTCriticMember(nn.Module):
         # Drop unused scalar readout heads from StrategyCriticModel to keep params lean
         self.gt_encoder.readout_heads = None
         self.gt_encoder.prior_heads = None
+        d_cmd = graph_spec.layer_dims[-1] // 2
         self.q_head = PlainScalarQHead(
             readout_dim=self.gt_encoder.readout_dim,
             d_z=int(d_z),
             hidden_dim=int(q_hidden_dim),
+            d_cmd=d_cmd,
         )
 
     def encode_strategy(self, flat_params: torch.Tensor) -> torch.Tensor:
@@ -314,7 +328,7 @@ class PlainScalarGTCriticMember(nn.Module):
 
 
 class Phase1StrategyCriticEnsemble(nn.Module):
-    """Node 3: Plain Scalar k-Step Graph Transformer Strategy Critic Ensemble Q(z_tau, Delta z_tau, S).
+    """Node 3: Plain Scalar k-Step Graph Transformer Strategy Critic Ensemble Q(z_tau, cmd_tau, S).
 
     Operates directly on the raw 2-layer MLP weights of S.
     Provides ensemble mean Q_mean, epistemic disagreement sigma_Q, EMA target ensemble, and
@@ -333,12 +347,14 @@ class Phase1StrategyCriticEnsemble(nn.Module):
         q_hidden_dim: int = 128,
         critic_arch: str = "hier_gt",
         r_k: float = 2.0,
+        command_mode: str = "delta_z",
     ):
         super().__init__()
         self.graph_spec = graph_spec
         self.d_z = int(d_z)
         self.num_members = max(2, int(num_members))
         self.r_k = float(r_k)
+        self.command_mode = str(command_mode)
 
         self.members = nn.ModuleList(
             [
@@ -542,7 +558,13 @@ class Phase1StrategyCriticEnsemble(nn.Module):
         td_loss_term = torch.tensor(0.0, device=device)
         eff_td_w = float(td_weight) if (rtg is not None) else 1.0
         with torch.no_grad():
-            mu_next, _ = batched_strategy_dist(flat_params, self.graph_spec, z_next, r_k=self.r_k)
+            mu_next, _ = batched_strategy_dist(
+                flat_params,
+                self.graph_spec,
+                z_next,
+                r_k=self.r_k,
+                bounded_latent_action=(self.command_mode == "latent_action"),
+            )
             q_next_raw = self.forward_all(flat_params, z_next, mu_next, use_target=True)  # [B, M, E]
             qn_mean = q_next_raw.mean(dim=-1)
             qn_std = (
@@ -596,6 +618,7 @@ class DialProfile:
     skill_mode: str        # "none" | "safe_feasible" (-mu_skill) | "skill_frontier" (+sigma_skill)
     lambda_div: float      # weight on cross-basin originality R_div({Delta z(z)} vs ref)
     lambda_peer_div: float = 0.0  # weight on within-profile xi peer repulsion (prevents mode collapse)
+    q_weight: float = 1.0  # weight on Q_mean (lower on novel-basin to guarantee non-collapsed exploration)
 
 
 DIAL_PROFILES: tuple[DialProfile, ...] = (
@@ -607,6 +630,7 @@ DIAL_PROFILES: tuple[DialProfile, ...] = (
         skill_mode="none",
         lambda_div=0.0,
         lambda_peer_div=0.15,
+        q_weight=1.0,
     ),
     DialProfile(
         name="safe-feasible",
@@ -616,6 +640,7 @@ DIAL_PROFILES: tuple[DialProfile, ...] = (
         skill_mode="safe_feasible",
         lambda_div=0.0,
         lambda_peer_div=0.15,
+        q_weight=1.0,
     ),
     DialProfile(
         name="strategy-explore",
@@ -625,6 +650,7 @@ DIAL_PROFILES: tuple[DialProfile, ...] = (
         skill_mode="none",
         lambda_div=0.0,
         lambda_peer_div=0.50,
+        q_weight=1.0,
     ),
     DialProfile(
         name="skill-frontier",
@@ -634,6 +660,7 @@ DIAL_PROFILES: tuple[DialProfile, ...] = (
         skill_mode="skill_frontier",
         lambda_div=0.0,
         lambda_peer_div=0.35,
+        q_weight=1.0,
     ),
     DialProfile(
         name="novel-basin",
@@ -643,6 +670,7 @@ DIAL_PROFILES: tuple[DialProfile, ...] = (
         skill_mode="none",
         lambda_div=1.0,
         lambda_peer_div=0.50,
+        q_weight=0.25,
     ),
 )
 
@@ -997,17 +1025,11 @@ def compute_architect_loss(
     realism_weight_scale: float = 0.0,
     realism_action_samples: int = 8,
     macro_k: int = 1,
+    action_decomp: str = "delta_z",
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Compute negative Architect objective -J(phi) through frozen Q and Feasibility Ensemble.
-
-    J(phi) = E[ Q_mean(z, S(z), S)
-                + beta_d * clip(sigma_Q)
-                + lambda_skill_d * q_scale * U_skill(z, z + S(z))
-                + lambda_div_d * div_mult * R_div({S(z) - dz_drift} vs ref)
-                + lambda_peer_div_d * div_mult * R_peer({S(z) - dz_drift} within dial)
-                - realism_weight_scale * real_mult * d_real(z, S(z)) / r_k ]
-    """
+    """Compute negative Architect objective -J(phi) through frozen Q and Feasibility Ensemble."""
     device = z_states.device
+    is_la = str(action_decomp) == "latent_action"
     dial_list: list[int] = []
     profile_objs: list[DialProfile] = []
     for prof in profiles:
@@ -1023,10 +1045,12 @@ def compute_architect_loss(
     # Synthesize B bounded 2-layer MLP strategies directly from A_phi(xi, d)
     theta_s = architect(xi, dial_ids)  # [B, P]
     z_exp = z_states.unsqueeze(0).expand(B, M, -1)  # [B, M, d_z]
-    mu_dz, _ = batched_strategy_dist(theta_s, architect.graph_spec, z_exp, r_k=r_k)  # [B, M, d_z]
-    z_cmd = z_exp + mu_dz
+    mu_cmd, _ = batched_strategy_dist(
+        theta_s, architect.graph_spec, z_exp, r_k=r_k, bounded_latent_action=is_la
+    )  # [B, M, d_u] or [B, M, d_z]
+    feas_cmd = mu_cmd if is_la else (z_exp + mu_cmd)
 
-    # Freeze critic and feasibility parameters during Architect backward pass (saves CPU & ensures no leakage)
+    # Freeze critic and feasibility parameters during Architect backward pass
     critic_req = [p.requires_grad for p in critic.parameters()]
     feas_req = [p.requires_grad for p in feasibility.parameters()]
     for p in critic.parameters():
@@ -1035,8 +1059,8 @@ def compute_architect_loss(
         p.requires_grad_(False)
 
     try:
-        q_mean, sigma_q = critic.forward_mean_std(theta_s, z_exp, mu_dz, use_target=False)  # [B, M]
-        mu_skill, sigma_skill = feasibility.predict_mean_std(z_exp, z_cmd)  # [B, M]
+        q_mean, sigma_q = critic.forward_mean_std(theta_s, z_exp, mu_cmd, use_target=False)  # [B, M]
+        mu_skill, sigma_skill = feasibility.predict_mean_std(z_exp, feas_cmd)  # [B, M]
     finally:
         for p, r in zip(critic.parameters(), critic_req):
             p.requires_grad_(r)
@@ -1048,71 +1072,102 @@ def compute_architect_loss(
     mu_skill_b = mu_skill.mean(dim=-1)  # [B]
     sigma_skill_b = sigma_skill.mean(dim=-1)  # [B]
 
+    r_scale = max(float(r_k), 1e-3)
     with torch.no_grad():
-        if elite_params is not None and elite_params.shape[0] > 0:
-            e_z = z_states.unsqueeze(0).expand(elite_params.shape[0], M, -1)
-            ref_dz, _ = batched_strategy_dist(elite_params.to(device), architect.graph_spec, e_z, r_k=r_k)
-        else:
-            ref_idx = [i for i, p in enumerate(profile_objs) if p.name in ("exploit", "safe-feasible")]
-            ref_dz = mu_dz[ref_idx].detach() if ref_idx else None
-        # Detached scale factor adapts auxiliary dials cleanly across all env return magnitudes
         q_scale = torch.maximum(
             q_mean_b.std(unbiased=False),
             0.1 * q_mean_b.abs().mean(),
         ).clamp(min=1.0)
 
-    r_scale = max(float(r_k), 1e-3)
     real_mult_val = float(q_scale.item())
     div_mult_val = float(q_scale.item())
     has_wm_anchors = wm is not None and anchor_e is not None and anchor_h is not None
-    use_realism = float(realism_weight_scale) > 0.0 and has_wm_anchors
+    # In latent_action mode, u in (-1, 1)^{d_u} is already on the KL-regularized control manifold,
+    # so 40D state-space WM realism is disabled and diversity runs on differentiable predicted effects de_hat(z, u).
+    use_realism = (not is_la) and float(realism_weight_scale) > 0.0 and has_wm_anchors
     dz_drift: torch.Tensor | None = None
-    if use_realism:
-        realism_err_b, dz_drift = compute_wm_manifold_realism_error(
-            mu_dz,
-            z_states,
-            wm,
-            anchor_e,
-            anchor_h,
-            skill=skill,
-            anchor_dz_real=anchor_dz_real,
-            r_k=r_k,
-            macro_k=macro_k,
-            num_action_samples=realism_action_samples,
-            return_drift=True,
-        )  # [B], [M, d_z]
-    else:
+    if is_la:
         realism_err_b = torch.zeros(B, device=device, dtype=z_states.dtype)
-        if has_wm_anchors:
-            dz_drift = compute_wm_zero_action_drift(
-                z_states, wm, anchor_e, anchor_h, macro_k=macro_k
+        if wm is not None:
+            wm_req = [p.requires_grad for p in wm.parameters()]
+            for p in wm.parameters():
+                p.requires_grad_(False)
+            try:
+                div_repr = wm.predict_delta_from_la(z_exp, mu_cmd)  # [B, M, d_e], differentiable w.r.t. mu_cmd
+            finally:
+                for p, r in zip(wm.parameters(), wm_req):
+                    p.requires_grad_(r)
+            if has_wm_anchors:
+                dz_drift = compute_wm_zero_action_drift(
+                    z_states, wm, anchor_e, anchor_h, macro_k=macro_k
+                )[:, : wm.d_e]
+        else:
+            div_repr = mu_cmd
+    else:
+        div_repr = mu_cmd
+        if use_realism:
+            realism_err_b, dz_drift = compute_wm_manifold_realism_error(
+                mu_cmd,
+                z_states,
+                wm,
+                anchor_e,
+                anchor_h,
+                skill=skill,
+                anchor_dz_real=anchor_dz_real,
+                r_k=r_k,
+                macro_k=macro_k,
+                num_action_samples=realism_action_samples,
+                return_drift=True,
+            )  # [B], [M, d_z]
+        else:
+            realism_err_b = torch.zeros(B, device=device, dtype=z_states.dtype)
+            if has_wm_anchors:
+                dz_drift = compute_wm_zero_action_drift(
+                    z_states, wm, anchor_e, anchor_h, macro_k=macro_k
+                )
+
+    with torch.no_grad():
+        if elite_params is not None and elite_params.shape[0] > 0:
+            e_z = z_states.unsqueeze(0).expand(elite_params.shape[0], M, -1)
+            ref_cmd, _ = batched_strategy_dist(
+                elite_params.to(device),
+                architect.graph_spec,
+                e_z,
+                r_k=r_k,
+                bounded_latent_action=is_la,
             )
+            ref_repr = wm.predict_delta_from_la(e_z, ref_cmd) if (is_la and wm is not None) else ref_cmd
+        else:
+            ref_idx = [i for i, p in enumerate(profile_objs) if p.name in ("exploit", "safe-feasible")]
+            ref_repr = div_repr[ref_idx].detach() if ref_idx else None
 
-    div_b = compute_output_space_diversity(mu_dz, ref_dz, r_k=r_k, dz_drift=dz_drift)  # [B]
-    peer_div_b = compute_within_profile_peer_diversity(mu_dz, dial_ids, r_k=r_k, dz_drift=dz_drift)  # [B]
+    div_b = compute_output_space_diversity(div_repr, ref_repr, r_k=r_k, dz_drift=dz_drift)  # [B]
+    peer_div_b = compute_within_profile_peer_diversity(div_repr, dial_ids, r_k=r_k, dz_drift=dz_drift)  # [B]
 
+    q_w_vec = torch.tensor([p.q_weight for p in profile_objs], device=device, dtype=z_states.dtype)
     beta_vec = torch.tensor([p.beta_q for p in profile_objs], device=device, dtype=z_states.dtype)
     l_skill_vec = torch.tensor([p.lambda_skill for p in profile_objs], device=device, dtype=z_states.dtype)
     l_div_vec = torch.tensor([p.lambda_div for p in profile_objs], device=device, dtype=z_states.dtype)
     l_peer_div_vec = torch.tensor([p.lambda_peer_div for p in profile_objs], device=device, dtype=z_states.dtype)
     div_raw_b = l_div_vec * div_b + l_peer_div_vec * peer_div_b
 
-    # Exact mu_dz-level gradient-norm balancing for both realism and directional diversity
-    g_q_dz = torch.autograd.grad(-q_mean_b.mean(), mu_dz, retain_graph=True, allow_unused=True)[0]
-    if g_q_dz is not None:
-        gq_n = float(g_q_dz.detach().norm().item())
+    # Exact theta_s-level gradient-norm balancing for both realism and directional diversity.
+    # Differentiating w.r.t. theta_s (Architect output) captures BOTH dQ/d(theta_s) (Graph Transformer)
+    # and dQ/d(mu_dz), preventing Q from overpowering diversity/realism by 10x-25x in parameter space.
+    q_obj_mean = (q_w_vec * q_mean_b).mean()
+    g_q_th = torch.autograd.grad(-q_obj_mean, theta_s, retain_graph=True, allow_unused=True)[0]
+    if g_q_th is not None:
+        gq_n = float(g_q_th.detach().norm().item())
         if use_realism:
-            g_r_dz = torch.autograd.grad(realism_err_b.mean(), mu_dz, retain_graph=True, allow_unused=True)[0]
-            if g_r_dz is not None:
-                gr_floor = 0.25 / (math.sqrt(float(B * M)) * r_scale)
-                gr_n = max(float(g_r_dz.detach().norm().item()), gr_floor)
-                real_mult_val = max(float(q_scale.item()), min(gq_n / gr_n, 50.0 * float(q_scale.item())))
+            g_r_th = torch.autograd.grad(realism_err_b.mean(), theta_s, retain_graph=True, allow_unused=True)[0]
+            if g_r_th is not None:
+                gr_n = max(float(g_r_th.detach().norm().item()), 1e-4)
+                real_mult_val = max(float(q_scale.item()), min(gq_n / gr_n, 200.0 * float(q_scale.item())))
         if float(div_weight_scale) > 0.0 and float((l_div_vec + l_peer_div_vec).sum().item()) > 0.0:
-            g_d_dz = torch.autograd.grad(-div_raw_b.mean(), mu_dz, retain_graph=True, allow_unused=True)[0]
-            if g_d_dz is not None:
-                gd_floor = 0.05 / (math.sqrt(float(B * M)) * r_scale)
-                gd_n = max(float(g_d_dz.detach().norm().item()), gd_floor)
-                div_mult_val = max(float(q_scale.item()), min(gq_n / gd_n, 50.0 * float(q_scale.item())))
+            g_d_th = torch.autograd.grad(-div_raw_b.mean(), theta_s, retain_graph=True, allow_unused=True)[0]
+            if g_d_th is not None:
+                gd_n = max(float(g_d_th.detach().norm().item()), 1e-4)
+                div_mult_val = max(float(q_scale.item()), min(gq_n / gd_n, 200.0 * float(q_scale.item())))
 
     u_skill_parts = []
     for i, prof in enumerate(profile_objs):
@@ -1125,7 +1180,7 @@ def compute_architect_loss(
     u_skill_b = torch.stack(u_skill_parts, dim=0)
 
     j_per_sample = (
-        q_mean_b
+        q_w_vec * q_mean_b
         + beta_vec * sigma_q_b
         + l_skill_vec * float(skill_weight_scale) * q_scale * u_skill_b
         + float(div_weight_scale) * float(div_mult_val) * div_raw_b

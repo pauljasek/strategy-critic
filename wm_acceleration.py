@@ -569,24 +569,24 @@ def compute_architect_rehearsal_loss(
     peer_div_b = compute_within_profile_peer_diversity(dz0, dial_ids, r_k=r_k, dz_drift=dz_drift)
     div_raw_b = l_div_vec * div_b + l_peer_div_vec * peer_div_b
 
-    g_q_dz = torch.autograd.grad(-g_hat_b.mean(), dz0, retain_graph=True, allow_unused=True)[0]
-    if g_q_dz is not None:
-        gq_n = float(g_q_dz.detach().norm().item())
+    q_w_vec = torch.tensor([p.q_weight for p in profile_objs], device=device, dtype=z_states.dtype)
+    q_obj_mean = (q_w_vec * g_hat_b).mean()
+    g_q_th = torch.autograd.grad(-q_obj_mean, theta_s, retain_graph=True, allow_unused=True)[0]
+    if g_q_th is not None:
+        gq_n = float(g_q_th.detach().norm().item())
         if use_realism:
-            g_r_dz = torch.autograd.grad(realism_err_b.mean(), dz0, retain_graph=True, allow_unused=True)[0]
-            if g_r_dz is not None:
-                gr_floor = 0.25 / (math.sqrt(float(B * M)) * r_scale)
-                gr_n = max(float(g_r_dz.detach().norm().item()), gr_floor)
-                real_mult_val = max(float(q_scale.item()), min(gq_n / gr_n, 50.0 * float(q_scale.item())))
+            g_r_th = torch.autograd.grad(realism_err_b.mean(), theta_s, retain_graph=True, allow_unused=True)[0]
+            if g_r_th is not None:
+                gr_n = max(float(g_r_th.detach().norm().item()), 1e-4)
+                real_mult_val = max(float(q_scale.item()), min(gq_n / gr_n, 200.0 * float(q_scale.item())))
         if float(div_weight_scale) > 0.0 and float((l_div_vec + l_peer_div_vec).sum().item()) > 0.0:
-            g_d_dz = torch.autograd.grad(-div_raw_b.mean(), dz0, retain_graph=True, allow_unused=True)[0]
-            if g_d_dz is not None:
-                gd_floor = 0.05 / (math.sqrt(float(B * M)) * r_scale)
-                gd_n = max(float(g_d_dz.detach().norm().item()), gd_floor)
-                div_mult_val = max(float(q_scale.item()), min(gq_n / gd_n, 50.0 * float(q_scale.item())))
+            g_d_th = torch.autograd.grad(-div_raw_b.mean(), theta_s, retain_graph=True, allow_unused=True)[0]
+            if g_d_th is not None:
+                gd_n = max(float(g_d_th.detach().norm().item()), 1e-4)
+                div_mult_val = max(float(q_scale.item()), min(gq_n / gd_n, 200.0 * float(q_scale.item())))
 
     j_per_sample = (
-        g_hat_b
+        q_w_vec * g_hat_b
         + beta_vec * sigma_q_b
         + l_skill_vec * float(skill_weight_scale) * q_scale * u_skill_b
         + float(div_weight_scale) * float(div_mult_val) * div_raw_b

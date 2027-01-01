@@ -898,5 +898,48 @@ def test_scale_invariant_strategy_and_wm_manifold_realism():
     assert z_cmd_far.grad is not None and float(z_cmd_far.grad.norm().item()) > 1e-4
 
 
+def test_latent_action_decomposition_end_to_end(tmp_path):
+    """Verify --action-decomp latent_action end-to-end across Stage 0->1->2, eval, and checkpoint resume."""
+    out_dir = tmp_path / "la_run"
+    base_args = [
+        "--env", "CartPole-v1",
+        "--action-decomp", "latent_action",
+        "--latent-action-dim", "6",
+        "--seed", "11",
+        "--threads", "1",
+        "--stage0-cycles", "1",
+        "--stage1-cycles", "1",
+        "--seed-random-episodes", "4",
+        "--rollouts-per-profile", "1",
+        "--episodes-per-policy", "1",
+        "--wm-stage0-steps", "4",
+        "--jepa-slow-steps", "2",
+        "--n-q", "2",
+        "--skill-ratio", "1.0",
+        "--arch-steps", "2",
+        "--eval-every", "2",
+        "--eval-episodes", "2",
+        "--eval-candidates", "4",
+        "--eval-gen-policies", "2",
+        "--eval-gen-episodes", "1",
+        "--ckpt-every", "2",
+        "--out-dir", str(out_dir),
+    ]
+    res1 = train_phase1(base_args + ["--total-cycles", "3"])
+    assert res1["total_env_steps"] > 0
+    assert (out_dir / "latest.pt").exists()
+    last = res1["last_cycle"]
+    assert last["stage"] == 2
+    assert "wm_la_dyn" in last["wm"] and "wm_la_act" in last["wm"] and "wm_la_kl" in last["wm"]
+    assert np.isfinite(last["architect"]["arch_loss"])
+    assert 0.0 <= last["cycle_cmd_norm_ratio"] <= 1.05
+
+    # Verify clean resume from checkpoint in latent_action mode
+    res2 = train_phase1(["--resume-ckpt", str(out_dir / "latest.pt"), "--total-cycles", "4", "--out-dir", str(out_dir)])
+    assert res2["last_cycle"]["cycle"] == 3
+    assert res2["total_env_steps"] > res1["total_env_steps"]
+
+
+
 
 
