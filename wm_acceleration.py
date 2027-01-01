@@ -413,10 +413,17 @@ def compute_architect_rehearsal_loss(
     gamma: float = 0.99,
     sigma_q_clip: float = 50.0,
     skill_weight_scale: float = 0.5,
-    div_weight_scale: float = 0.5,
+    div_weight_scale: float = 1.5,
     wm_curiosity_scale: float = 0.3,
     use_traj_diversity: bool = True,
     profiles: Sequence[DialProfile] = DIAL_PROFILES,
+    wm=None,
+    skill=None,
+    anchor_e: torch.Tensor | None = None,
+    anchor_h: torch.Tensor | None = None,
+    anchor_dz_real: torch.Tensor | None = None,
+    realism_weight_scale: float = 0.0,
+    realism_action_samples: int = 8,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Train Strategy Architect A_phi via multi-step Critic-bootstrapped Jumpy Rehearsal,
     Trajectory-Level Diversity, and World-Model Curiosity (sigma_WM)."""
@@ -528,6 +535,24 @@ def compute_architect_rehearsal_loss(
     # Smoothly bounded curiosity bonus in [0, 1] * q_scale
     wm_cur_term = torch.tanh(sigma_wm_b / r_scale)
 
+    if float(realism_weight_scale) > 0.0 and wm is not None and anchor_e is not None and anchor_h is not None:
+        from phase1_strategy import compute_wm_manifold_realism_error
+
+        realism_err_b = compute_wm_manifold_realism_error(
+            dz0,
+            z_states,
+            wm,
+            anchor_e,
+            anchor_h,
+            skill=skill,
+            anchor_dz_real=anchor_dz_real,
+            r_k=r_k,
+            macro_k=macro_k,
+            num_action_samples=realism_action_samples,
+        )
+    else:
+        realism_err_b = torch.zeros(B, device=device, dtype=z_states.dtype)
+
     j_per_sample = (
         g_hat_b
         + beta_vec * sigma_q_b
@@ -535,6 +560,7 @@ def compute_architect_rehearsal_loss(
         + l_div_vec * float(div_weight_scale) * q_scale * div_b
         + l_peer_div_vec * float(div_weight_scale) * q_scale * peer_div_b
         + wm_cur_vec * float(wm_curiosity_scale) * q_scale * wm_cur_term
+        - float(realism_weight_scale) * q_scale * realism_err_b
     )
     loss = -j_per_sample.mean()
 
@@ -549,6 +575,8 @@ def compute_architect_rehearsal_loss(
             "arch_mu_skill": float(mu_skill_b.mean().item()),
             "arch_sigma_skill": float(sigma_skill_b.mean().item()),
             "arch_div": float(div_b.mean().item()),
+            "arch_peer_div": float(peer_div_b.mean().item()),
+            "arch_realism_err": float(realism_err_b.mean().item()),
         }
     return loss, stats
 

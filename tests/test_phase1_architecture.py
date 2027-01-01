@@ -790,4 +790,77 @@ def test_phase1_jumpy_trust_gate_blocks_premature_exploitation(tmp_path):
     assert "jumpy_z_rel_err" in summary["last_cycle"]["jumpy"]
 
 
+def test_scale_invariant_strategy_and_wm_manifold_realism():
+    """Verify scale-invariant Strategy squash/sigma at small r_k & high d_z and WM manifold-realism pull."""
+    from phase1_strategy import compute_wm_manifold_realism_error, squash_to_ball
+
+    torch.manual_seed(11)
+    d_z, r_k = 48, 0.25
+    spec = build_strategy_spec(d_z=d_z, hidden_dim=32)
+    fp = sample_random_strategy_params(spec)
+    z = torch.randn(16, d_z)
+    mu, sigma = batched_strategy_dist(fp, spec, z, r_k=r_k)
+    # 1. Scale-invariant sigma: expected L2 noise norm must be well below r_k (not 5x r_k!)
+    noise_l2 = torch.sqrt(sigma.pow(2).sum(dim=-1))
+    assert float(noise_l2.max().item()) <= 0.45 * r_k
+    assert float(mu.norm(dim=-1).max().item()) <= r_k + 1e-5
+    # 2. RMS-scaled squash_to_ball stays smoothly unsaturated with nonzero radial grad even at small r_k
+    raw = torch.randn(8, d_z, requires_grad=True)
+    sq = squash_to_ball(raw, r_k=r_k)
+    assert float(sq.norm(dim=-1).mean().item()) < 0.95 * r_k
+    sq.norm(dim=-1).sum().backward()
+    assert float(raw.grad.norm().item()) > 1e-3
+
+    # 3. WM manifold realism error: ~0 on-manifold, >0 off-manifold, gradient pulls strictly closer, zero WM/Skill grad
+    for action_type in ("discrete", "continuous"):
+        d_act = 3 if action_type == "discrete" else 2
+        wm = MoPJEPAWorldModel(d_obs=6, d_act=d_act, d_e=12, d_m=4, d_h=16, n_modes=2, action_type=action_type)
+        skill = SkillController(d_z=wm.d_z, action_dim=d_act, action_type=action_type, hidden_dim=24, r_max=2.0)
+        obs = torch.randn(6, 4, 6)
+        act = torch.zeros(6, 4, d_act)
+        if action_type == "discrete":
+            act[:, :, 0] = 1.0
+        is_first = torch.zeros(6, 4)
+        is_first[:, 0] = 1.0
+        with torch.no_grad():
+            z_seq, h_seq, e_seq, _ = wm.encode_sequence(obs, act, is_first, use_ema=True)
+            z_anc, h_anc, e_anc = z_seq[:, -1], h_seq[:, -1], e_seq[:, -1]
+            a_test = torch.zeros(6, d_act)
+            if action_type == "discrete":
+                a_test[:, 0] = 1.0
+            _, _, z_next_on, _ = wm.imagine_step(
+                e_anc, h_anc, z_anc, a_test, mode_sampling="argmax" if action_type == "discrete" else "soft"
+            )
+            dz_on = z_next_on - z_anc
+
+        # On-manifold delta -> near-zero realism error
+        err_on = compute_wm_manifold_realism_error(
+            dz_on.unsqueeze(0), z_anc, wm, e_anc, h_anc, skill=skill, anchor_dz_real=dz_on, r_k=1.0, macro_k=1
+        )
+        assert float(err_on.item()) < 0.02
+
+        # Off-manifold delta -> large realism error & gradient reduces error without leaking into WM/Skill
+        for p in wm.parameters():
+            p.grad = None
+        for p in skill.parameters():
+            p.grad = None
+        mu_off = (dz_on + 2.0 * torch.randn_like(dz_on)).unsqueeze(0).detach().requires_grad_(True)
+        err_off = compute_wm_manifold_realism_error(
+            mu_off, z_anc, wm, e_anc, h_anc, skill=skill, anchor_dz_real=dz_on, r_k=1.0, macro_k=1
+        )
+        assert float(err_off.item()) > 0.5
+        err_off.sum().backward()
+        assert mu_off.grad is not None and float(mu_off.grad.norm().item()) > 1e-3
+        assert all(p.grad is None for p in wm.parameters())
+        assert all(p.grad is None for p in skill.parameters())
+        # One inward gradient step moves strictly closer to the manifold
+        with torch.no_grad():
+            mu_step = mu_off - 0.1 * mu_off.grad
+            err_after = compute_wm_manifold_realism_error(
+                mu_step, z_anc, wm, e_anc, h_anc, skill=skill, anchor_dz_real=dz_on, r_k=1.0, macro_k=1
+            )
+            assert float(err_after.item()) < float(err_off.item())
+
+
+
 

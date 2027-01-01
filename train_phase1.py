@@ -914,6 +914,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--arch-sigma-q-clip", type=float, default=50.0)
     p.add_argument("--arch-skill-scale", type=float, default=0.5, help="Q-scale-normalized skill dial weight")
     p.add_argument("--arch-div-scale", type=float, default=1.5, help="Q-scale-normalized output-space diversity & peer repulsion weight")
+    p.add_argument("--arch-realism-scale", type=float, default=2.0, help="Q-scale-normalized MoP-JEPA manifold-realism weight across all dials (<=0 disables)")
+    p.add_argument("--arch-realism-samples", type=int, default=8, help="Number of sampled actions per state for continuous MoP-JEPA manifold realism")
 
     # General World-Model (MoP-JEPA / Jumpy Macro) Accelerations (all 1-flag ablatable, default OFF)
     p.add_argument("--wm-rehearsal-horizon", type=int, default=0, help="Jumpy macro rehearsal horizon H for Architect (0 = single-step Q)")
@@ -1778,15 +1780,30 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
             arch_stats: dict[str, float] = {}
             reh_h = int(getattr(args, "wm_rehearsal_horizon", 0))
             wm_cur_scale = float(getattr(args, "wm_curiosity_scale", 0.0))
+            arch_real_scale = float(getattr(args, "arch_realism_scale", 0.0))
+            arch_real_samples = int(getattr(args, "arch_realism_samples", 8))
             if stage >= 2:
                 elite_params_arch = elites.params_tensor(device=device) if use_elite_archive else None
                 for _ in range(arch_steps):
-                    z_arch = buffer.sample_recent_states(
-                        args.arch_states,
-                        np_rng,
-                        recency_episodes=args.critic_recency_episodes,
-                        device=device,
-                    )
+                    if arch_real_scale > 0.0:
+                        anc = buffer.sample_recent_wm_anchors(
+                            wm,
+                            args.arch_states,
+                            np_rng,
+                            recency_episodes=args.critic_recency_episodes,
+                            macro_k=args.macro_k,
+                            device=device,
+                        )
+                        z_arch = anc["z"]
+                        anc_e, anc_h, anc_dz_real = anc["e"], anc["h"], anc["dz_real"]
+                    else:
+                        z_arch = buffer.sample_recent_states(
+                            args.arch_states,
+                            np_rng,
+                            recency_episodes=args.critic_recency_episodes,
+                            device=device,
+                        )
+                        anc_e, anc_h, anc_dz_real = None, None, None
                     optimizers["architect"].zero_grad(set_to_none=True)
                     if jumpy_trusted and (reh_h > 0 or wm_cur_scale > 0.0):
                         a_loss, arch_stats = compute_architect_rehearsal_loss(
@@ -1807,6 +1824,13 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                             wm_curiosity_scale=wm_cur_scale,
                             use_traj_diversity=bool(getattr(args, "traj_diversity", True)),
                             profiles=active_profiles,
+                            wm=wm if arch_real_scale > 0.0 else None,
+                            skill=skill if arch_real_scale > 0.0 else None,
+                            anchor_e=anc_e,
+                            anchor_h=anc_h,
+                            anchor_dz_real=anc_dz_real,
+                            realism_weight_scale=arch_real_scale,
+                            realism_action_samples=arch_real_samples,
                         )
                     else:
                         a_loss, arch_stats = compute_architect_loss(
@@ -1821,6 +1845,14 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                             skill_weight_scale=args.arch_skill_scale,
                             div_weight_scale=args.arch_div_scale,
                             profiles=active_profiles,
+                            wm=wm if arch_real_scale > 0.0 else None,
+                            skill=skill if arch_real_scale > 0.0 else None,
+                            anchor_e=anc_e,
+                            anchor_h=anc_h,
+                            anchor_dz_real=anc_dz_real,
+                            realism_weight_scale=arch_real_scale,
+                            realism_action_samples=arch_real_samples,
+                            macro_k=args.macro_k,
                         )
                     a_loss.backward()
                     nn.utils.clip_grad_norm_(architect.parameters(), 5.0)

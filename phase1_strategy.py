@@ -59,9 +59,15 @@ def build_strategy_spec(
 
 
 def squash_to_ball(raw_mu: torch.Tensor, r_k: float, eps: float = 1e-6) -> torch.Tensor:
-    """Smoothly squash displacement vector into Euclidean ball ||Delta z||_2 <= r_k."""
+    """Smoothly squash displacement vector into Euclidean ball ||Delta z||_2 <= r_k.
+
+    Uses dimension-invariant RMS norm (`norm / sqrt(d_z)`) inside `tanh` so radial gradients
+    never vanish when `r_k` is small (e.g. 0.27) or latent dimension `d_z` is large.
+    """
+    d_z = max(1, int(raw_mu.shape[-1]))
     norm = torch.sqrt(raw_mu.pow(2).sum(dim=-1, keepdim=True) + eps * eps)
-    scale = (float(r_k) * torch.tanh(norm / max(float(r_k), eps))) / (norm + eps)
+    rms = norm / math.sqrt(float(d_z))
+    scale = (float(r_k) * torch.tanh(rms)) / (norm + eps)
     return raw_mu * scale
 
 
@@ -109,7 +115,7 @@ def batched_strategy_dist(
     *,
     r_k: float = 2.0,
     log_std_min: float = -3.0,
-    log_std_max: float = -0.3,
+    log_std_max: float = -1.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Differentiable forward pass of B 2-layer MLP strategies over states z.
 
@@ -121,7 +127,7 @@ def batched_strategy_dist(
 
     Returns:
         mu:    [B, M, d_z] bounded mean displacement ||mu||_2 <= r_k
-        sigma: [B, M, d_z] positive diagonal Gaussian std
+        sigma: [B, M, d_z] scale-invariant diagonal Gaussian std (E[||sigma*eps||_2] in [0.05, 0.37]*r_k)
     """
     if flat_params.ndim == 1:
         flat_params = flat_params.unsqueeze(0)
@@ -153,7 +159,7 @@ def batched_strategy_dist(
     raw_log_std = x[..., d_z:]
     mu = squash_to_ball(raw_mu, r_k=r_k)
     log_std = log_std_min + 0.5 * (torch.tanh(raw_log_std) + 1.0) * (log_std_max - log_std_min)
-    sigma = torch.exp(log_std)
+    sigma = (float(r_k) / math.sqrt(float(d_z))) * torch.exp(log_std)
     return mu, sigma
 
 
@@ -811,6 +817,87 @@ def compute_within_profile_peer_diversity(
     return torch.where(has_peer, peer_term, torch.zeros_like(peer_term))
 
 
+def compute_wm_manifold_realism_error(
+    mu_dz: torch.Tensor,
+    z_states: torch.Tensor,
+    wm,
+    anchor_e: torch.Tensor,
+    anchor_h: torch.Tensor,
+    *,
+    skill=None,
+    anchor_dz_real: torch.Tensor | None = None,
+    r_k: float = 2.0,
+    macro_k: int = 1,
+    num_action_samples: int = 8,
+) -> torch.Tensor:
+    """Compute nearest-achievable MoP-JEPA manifold distance d_real(z, mu_dz) / r_k -> `[B]`.
+
+    Uses frozen MoP-JEPA forward dynamics (strictly stop-grad targets) to project Strategy
+    commands `mu_dz` onto physically realizable `macro_k`-step latent displacements in ANY
+    latent dimension `d_z` and ANY discrete or continuous action space:
+      - Discrete envs: evaluates ALL `|A|` exact actions (+ real replay delta).
+      - Continuous envs: evaluates `K` sampled actions + zero action + real replay delta
+        + O(1) cycle-consistent `f_WM(z_t, pi_theta(z_t, z_t + mu_dz))` (scales to high-DOF).
+    """
+    B, M, d_z = mu_dz.shape
+    device, dtype = mu_dz.device, mu_dz.dtype
+    k_step = max(1, int(macro_k))
+    r_scale = max(float(r_k), 1e-3)
+
+    with torch.no_grad():
+        if wm.action_type == "discrete":
+            K = int(wm.d_act)
+            eye_a = torch.eye(K, device=device, dtype=dtype)  # [K, d_act]
+            a_cand = eye_a.unsqueeze(0).expand(M, K, K).reshape(M * K, K)
+            e_cur = anchor_e.unsqueeze(1).expand(M, K, -1).reshape(M * K, -1)
+            h_cur = anchor_h.unsqueeze(1).expand(M, K, -1).reshape(M * K, -1)
+            z_cur = z_states.unsqueeze(1).expand(M, K, -1).reshape(M * K, -1)
+            for _ in range(k_step):
+                e_cur, h_cur, z_cur, _ = wm.imagine_step(
+                    e_cur, h_cur, z_cur, a_cand, mode_sampling="argmax"
+                )
+            dz_wm = z_cur.view(M, K, d_z) - z_states.unsqueeze(1)  # [M, K, d_z]
+        else:
+            K = max(1, int(num_action_samples))
+            a_rand = torch.empty((M, K, wm.d_act), device=device, dtype=dtype).uniform_(-1.0, 1.0)
+            a_zero = torch.zeros((M, 1, wm.d_act), device=device, dtype=dtype)
+            a_all = torch.cat([a_rand, a_zero], dim=1)  # [M, K+1, d_act]
+            Kc = K + 1
+            a_flat = a_all.reshape(M * Kc, wm.d_act)
+            e_cur = anchor_e.unsqueeze(1).expand(M, Kc, -1).reshape(M * Kc, -1)
+            h_cur = anchor_h.unsqueeze(1).expand(M, Kc, -1).reshape(M * Kc, -1)
+            z_cur = z_states.unsqueeze(1).expand(M, Kc, -1).reshape(M * Kc, -1)
+            for _ in range(k_step):
+                e_cur, h_cur, z_cur, _ = wm.imagine_step(
+                    e_cur, h_cur, z_cur, a_flat, mode_sampling="soft"
+                )
+            dz_wm = z_cur.view(M, Kc, d_z) - z_states.unsqueeze(1)  # [M, K+1, d_z]
+
+        if anchor_dz_real is not None:
+            shared_cands = torch.cat([dz_wm, anchor_dz_real.detach().unsqueeze(1)], dim=1)  # [M, K_s, d_z]
+        else:
+            shared_cands = dz_wm
+
+        dz_cycle: torch.Tensor | None = None
+        if skill is not None and wm.action_type == "continuous":
+            e_c = anchor_e.unsqueeze(0).expand(B, M, -1).reshape(B * M, -1)
+            h_c = anchor_h.unsqueeze(0).expand(B, M, -1).reshape(B * M, -1)
+            z_c = z_states.unsqueeze(0).expand(B, M, -1).reshape(B * M, -1)
+            z_goal = z_c + mu_dz.detach().reshape(B * M, d_z)
+            for _ in range(k_step):
+                a_sk = skill.act(z_c, z_goal, deterministic=True)
+                e_c, h_c, z_c, _ = wm.imagine_step(e_c, h_c, z_c, a_sk, mode_sampling="soft")
+            dz_cycle = (z_c - z_states.unsqueeze(0).expand(B, M, -1).reshape(B * M, -1)).view(B, M, d_z)
+
+    # Differentiable L2 distance from mu_dz [B, M, d_z] to nearest detached realizable delta
+    diff_s = mu_dz.unsqueeze(2) - shared_cands.unsqueeze(0)  # [B, M, K_s, d_z]
+    d_min = torch.sqrt(diff_s.pow(2).sum(dim=-1) + 1e-6).min(dim=-1).values  # [B, M]
+    if dz_cycle is not None:
+        d_cyc = torch.sqrt((mu_dz - dz_cycle).pow(2).sum(dim=-1) + 1e-6)  # [B, M]
+        d_min = torch.minimum(d_min, d_cyc)
+    return d_min.mean(dim=-1) / r_scale  # [B]
+
+
 def compute_architect_loss(
     architect: StrategyArchitect,
     critic: Phase1StrategyCriticEnsemble,
@@ -824,6 +911,14 @@ def compute_architect_loss(
     skill_weight_scale: float = 0.5,
     div_weight_scale: float = 1.5,
     profiles: Sequence[DialProfile] = DIAL_PROFILES,
+    wm=None,
+    skill=None,
+    anchor_e: torch.Tensor | None = None,
+    anchor_h: torch.Tensor | None = None,
+    anchor_dz_real: torch.Tensor | None = None,
+    realism_weight_scale: float = 0.0,
+    realism_action_samples: int = 8,
+    macro_k: int = 1,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute negative Architect objective -J(phi) through frozen Q and Feasibility Ensemble.
 
@@ -831,9 +926,10 @@ def compute_architect_loss(
                 + beta_d * clip(sigma_Q)
                 + lambda_skill_d * q_scale * U_skill(z, z + S(z))
                 + lambda_div_d * q_scale * R_div({S(z)} vs ref)
-                + lambda_peer_div_d * q_scale * R_peer({S(z)} within dial) ]
-    where U_skill is normalized by r_k and q_scale adapts to Q's batch magnitude/spread so
-    auxiliary dials never swamp Q on low-return tasks or vanish on high-return tasks.
+                + lambda_peer_div_d * q_scale * R_peer({S(z)} within dial)
+                - realism_weight_scale * q_scale * d_real(z, S(z)) / r_k ]
+    where U_skill and d_real are normalized by r_k and q_scale adapts to Q's batch magnitude/spread
+    so auxiliary terms never swamp Q on low-return tasks or vanish on high-return tasks.
     """
     device = z_states.device
     dial_list: list[int] = []
@@ -892,6 +988,22 @@ def compute_architect_loss(
     div_b = compute_output_space_diversity(mu_dz, ref_dz, r_k=r_k)  # [B]
     peer_div_b = compute_within_profile_peer_diversity(mu_dz, dial_ids, r_k=r_k)  # [B]
 
+    if float(realism_weight_scale) > 0.0 and wm is not None and anchor_e is not None and anchor_h is not None:
+        realism_err_b = compute_wm_manifold_realism_error(
+            mu_dz,
+            z_states,
+            wm,
+            anchor_e,
+            anchor_h,
+            skill=skill,
+            anchor_dz_real=anchor_dz_real,
+            r_k=r_k,
+            macro_k=macro_k,
+            num_action_samples=realism_action_samples,
+        )  # [B]
+    else:
+        realism_err_b = torch.zeros(B, device=device, dtype=z_states.dtype)
+
     beta_vec = torch.tensor([p.beta_q for p in profile_objs], device=device, dtype=z_states.dtype)
     l_skill_vec = torch.tensor([p.lambda_skill for p in profile_objs], device=device, dtype=z_states.dtype)
     l_div_vec = torch.tensor([p.lambda_div for p in profile_objs], device=device, dtype=z_states.dtype)
@@ -914,6 +1026,7 @@ def compute_architect_loss(
         + l_skill_vec * float(skill_weight_scale) * q_scale * u_skill_b
         + l_div_vec * float(div_weight_scale) * q_scale * div_b
         + l_peer_div_vec * float(div_weight_scale) * q_scale * peer_div_b
+        - float(realism_weight_scale) * q_scale * realism_err_b
     )
     loss = -j_per_sample.mean()
 
@@ -928,5 +1041,6 @@ def compute_architect_loss(
             "arch_sigma_skill": float(sigma_skill_b.mean().item()),
             "arch_div": float(div_b.mean().item()),
             "arch_peer_div": float(peer_div_b.mean().item()),
+            "arch_realism_err": float(realism_err_b.mean().item()),
         }
     return loss, stats

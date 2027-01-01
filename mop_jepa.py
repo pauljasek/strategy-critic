@@ -872,6 +872,70 @@ class Phase1ReplayBuffer:
             out[i] = ep.z[t]
         return torch.from_numpy(out).to(torch.device(device))
 
+    @torch.no_grad()
+    def sample_recent_wm_anchors(
+        self,
+        wm: MoPJEPAWorldModel,
+        num_states: int,
+        rng: np.random.Generator,
+        *,
+        recency_episodes: int | None = None,
+        warmup_len: int = 6,
+        macro_k: int = 1,
+        device: torch.device | str = "cpu",
+    ) -> dict[str, torch.Tensor]:
+        """Sample recent real anchor states with MoP-JEPA EMA belief `(z, e, h)` and real `dz_real`.
+
+        Used by the Strategy Architect's MoP-JEPA Manifold-Realism Pull so generated `Delta z`
+        commands are grounded onto physically reachable transitions in any latent dimension.
+        """
+        win = self.episodes[-int(recency_episodes) :] if recency_episodes else self.episodes
+        valid = [ep for ep in win if ep.length >= 1]
+        if not valid:
+            raise RuntimeError("No valid episodes in replay buffer.")
+        M = int(num_states)
+        L = max(1, int(warmup_len))
+        k_step = max(1, int(macro_k))
+        d_obs = valid[0].obs.shape[1]
+        d_act = valid[0].act_vec.shape[1]
+        d_z = valid[0].z.shape[1]
+
+        obs_b = np.zeros((M, L, d_obs), dtype=np.float32)
+        act_b = np.zeros((M, L, d_act), dtype=np.float32)
+        is_first_b = np.zeros((M, L), dtype=np.float32)
+        dz_real_b = np.zeros((M, d_z), dtype=np.float32)
+        act_real_b = np.zeros((M, d_act), dtype=np.float32)
+
+        ep_idx = rng.integers(0, len(valid), size=M)
+        for i, ei in enumerate(ep_idx):
+            ep = valid[int(ei)]
+            t = int(rng.integers(0, ep.length))
+            take = min(t + 1, L)
+            start = t + 1 - take
+            pad = L - take
+            obs_b[i, pad:] = ep.obs[start : t + 1]
+            if take > 1:
+                act_b[i, pad : L - 1] = ep.act_vec[start:t]
+            is_first_b[i, pad] = 1.0
+            t_next = min(t + k_step, ep.length)
+            dz_real_b[i] = ep.z[t_next] - ep.z[t]
+            act_real_b[i] = ep.act_vec[t]
+
+        dev = torch.device(device)
+        z_seq, h_seq, e_seq, _ = wm.encode_sequence(
+            torch.from_numpy(obs_b).to(dev),
+            torch.from_numpy(act_b).to(dev),
+            torch.from_numpy(is_first_b).to(dev),
+            use_ema=True,
+        )
+        return {
+            "z": z_seq[:, -1],
+            "e": e_seq[:, -1],
+            "h": h_seq[:, -1],
+            "dz_real": torch.from_numpy(dz_real_b).to(dev),
+            "act_real": torch.from_numpy(act_real_b).to(dev),
+        }
+
     def get_recent_attempts(self, recency_episodes: int | None = None) -> list[CommandedAttempt]:
         """Return ONLY real commanded attempts from the recency window (zero hindsight pairs)."""
         w = int(recency_episodes if recency_episodes is not None else self.feas_recency_episodes)
