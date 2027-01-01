@@ -752,42 +752,48 @@ class StrategyArchitect(nn.Module):
         return self.forward(xi, d)
 
 
+def _unit_delta_z(dz: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Normalize latent displacement vectors to unit directions matching SkillController's unit_dir."""
+    return dz / torch.sqrt(dz.pow(2).sum(dim=-1, keepdim=True) + eps)
+
+
 def compute_output_space_diversity(
     dz_batch: torch.Tensor,
     elite_dz: torch.Tensor | None,
     *,
     r_k: float = 2.0,
 ) -> torch.Tensor:
-    """Repel strategies strictly in Delta z(z) output space (NEVER raw weight space).
+    """Repel strategies strictly in latent Delta z(z) DIRECTION space (NEVER raw weight or action space).
+
+    Uses magnitude-invariant cosine directional distance `0.5 * (1 - cos(u_i, u_j))` in `[0, 1]`:
+      - Eliminates magnitude cheating (inflating ||dz|| gives 0 extra diversity).
+      - Preserves full diversity gradient for small realistic on-manifold deltas.
+      - Matches SkillController's `unit_dir` decomposition.
 
     Args:
         dz_batch: [B, M, d_z] generated strategy outputs on shared replay states
-        elite_dz: [E, M, d_z] or None (current elite archive outputs on the same M states)
+        elite_dz: [E, M, d_z] or None (current reference/elite outputs on the same M states)
 
     Returns:
-        div_score: [B] bounded output-space behavioral distance reward in [0, 1]
+        div_score: [B] bounded directional diversity reward in [0, 1]
     """
+    _ = r_k  # retained for signature compatibility; directional cosine distance is scale-free
     B = dz_batch.shape[0]
-    scale = max(float(r_k), 1e-3)
+    u_batch = _unit_delta_z(dz_batch)  # [B, M, d_z]
     if elite_dz is not None and elite_dz.shape[0] > 0:
-        # Mean L2 behavioral distance to nearest elite (encourages leaving existing elite basins)
-        # diff: [B, E, M, d_z]
-        diff = dz_batch.unsqueeze(1) - elite_dz.unsqueeze(0).detach()
-        per_state_l2 = torch.sqrt(diff.pow(2).sum(dim=-1) + 1e-6)  # [B, E, M]
-        dist_to_elites = per_state_l2.mean(dim=-1)  # [B, E]
-        min_elite_dist = dist_to_elites.min(dim=-1).values  # [B]
-        elite_term = torch.tanh(min_elite_dist / scale)
+        u_ref = _unit_delta_z(elite_dz.detach())  # [E, M, d_z]
+        cos_ref = (u_batch.unsqueeze(1) * u_ref.unsqueeze(0)).sum(dim=-1).clamp(-1.0, 1.0)  # [B, E, M]
+        dir_dist_ref = (0.5 * (1.0 - cos_ref)).mean(dim=-1)  # [B, E] in [0, 1]
+        elite_term = dir_dist_ref.min(dim=-1).values  # [B]
     else:
         elite_term = torch.zeros(B, device=dz_batch.device, dtype=dz_batch.dtype)
 
     if B >= 2:
-        # Pairwise repulsion across generated batch members so seeds don't collapse to one point
-        diff_p = dz_batch.unsqueeze(1) - dz_batch.unsqueeze(0).detach()  # [B, B, M, d_z]
-        per_state_p = torch.sqrt(diff_p.pow(2).sum(dim=-1) + 1e-6).mean(dim=-1)  # [B, B]
+        cos_p = (u_batch.unsqueeze(1) * u_batch.unsqueeze(0).detach()).sum(dim=-1).clamp(-1.0, 1.0)  # [B, B, M]
+        dir_dist_p = (0.5 * (1.0 - cos_p)).mean(dim=-1)  # [B, B] in [0, 1]
         eye = torch.eye(B, device=dz_batch.device, dtype=torch.bool)
-        per_state_p = per_state_p.masked_fill(eye, 1e9)
-        nearest_peer = per_state_p.min(dim=-1).values
-        peer_term = torch.tanh(nearest_peer / scale)
+        dir_dist_p = dir_dist_p.masked_fill(eye, 1e9)
+        peer_term = dir_dist_p.min(dim=-1).values  # [B]
     else:
         peer_term = torch.zeros(B, device=dz_batch.device, dtype=dz_batch.dtype)
 
@@ -802,26 +808,27 @@ def compute_within_profile_peer_diversity(
     *,
     r_k: float = 2.0,
 ) -> torch.Tensor:
-    """Within-profile xi peer repulsion in Delta z(z) output space (zero self-comparison).
+    """Within-profile xi directional peer repulsion in latent Delta z(z) space (zero self-comparison).
 
-    For each generated policy i with dial d_i, computes tanh(min_{j != i, d_j == d_i} E_z[||dz_i(z) - sg(dz_j(z))||_2] / r_k).
+    For each generated policy i with dial d_i, computes
+    `min_{j != i, d_j == d_i} E_z[0.5 * (1 - cos(u_i(z), sg(u_j(z))))]` in `[0, 1]`.
     Prevents hypernetwork seed collapse across random seeds xi without pushing exploit/safe-feasible
-    away from high-Q basins.
+    away from high-Q basins or encouraging magnitude inflation.
     """
+    _ = r_k
     B = dz_batch.shape[0]
     if B < 2:
         return torch.zeros(B, device=dz_batch.device, dtype=dz_batch.dtype)
-    scale = max(float(r_k), 1e-3)
-    diff_p = dz_batch.unsqueeze(1) - dz_batch.unsqueeze(0).detach()  # [B, B, M, d_z]
-    pair_d = torch.sqrt(diff_p.pow(2).sum(dim=-1) + 1e-6).mean(dim=-1)  # [B, B]
+    u_batch = _unit_delta_z(dz_batch)  # [B, M, d_z]
+    cos_p = (u_batch.unsqueeze(1) * u_batch.unsqueeze(0).detach()).sum(dim=-1).clamp(-1.0, 1.0)  # [B, B, M]
+    pair_d = (0.5 * (1.0 - cos_p)).mean(dim=-1)  # [B, B] in [0, 1]
     same_dial = dial_ids.unsqueeze(1) == dial_ids.unsqueeze(0)
     eye = torch.eye(B, device=dz_batch.device, dtype=torch.bool)
     valid_peer = same_dial & (~eye)
     has_peer = valid_peer.any(dim=-1)
     masked_d = pair_d.masked_fill(~valid_peer, 1e9)
     nearest_peer = masked_d.min(dim=-1).values
-    peer_term = torch.tanh(nearest_peer / scale)
-    return torch.where(has_peer, peer_term, torch.zeros_like(peer_term))
+    return torch.where(has_peer, nearest_peer, torch.zeros_like(nearest_peer))
 
 
 def compute_wm_manifold_realism_error(
@@ -995,9 +1002,17 @@ def compute_architect_loss(
     div_b = compute_output_space_diversity(mu_dz, ref_dz, r_k=r_k)  # [B]
     peer_div_b = compute_within_profile_peer_diversity(mu_dz, dial_ids, r_k=r_k)  # [B]
 
+    beta_vec = torch.tensor([p.beta_q for p in profile_objs], device=device, dtype=z_states.dtype)
+    l_skill_vec = torch.tensor([p.lambda_skill for p in profile_objs], device=device, dtype=z_states.dtype)
+    l_div_vec = torch.tensor([p.lambda_div for p in profile_objs], device=device, dtype=z_states.dtype)
+    l_peer_div_vec = torch.tensor([p.lambda_peer_div for p in profile_objs], device=device, dtype=z_states.dtype)
+    div_raw_b = l_div_vec * div_b + l_peer_div_vec * peer_div_b
+
     r_scale = max(float(r_k), 1e-3)
     real_mult_val = float(q_scale.item())
-    if float(realism_weight_scale) > 0.0 and wm is not None and anchor_e is not None and anchor_h is not None:
+    div_mult_val = float(q_scale.item())
+    use_realism = float(realism_weight_scale) > 0.0 and wm is not None and anchor_e is not None and anchor_h is not None
+    if use_realism:
         realism_err_b = compute_wm_manifold_realism_error(
             mu_dz,
             z_states,
@@ -1010,23 +1025,25 @@ def compute_architect_loss(
             macro_k=macro_k,
             num_action_samples=realism_action_samples,
         )  # [B]
-        # Exact mu_dz-level gradient-norm balancing so ||g_real|| matches realism_weight_scale * ||g_Q||
-        # regardless of r_k (0.25 vs 3.0) or return scale (-10 vs 9000), with safe analytical floor near 0.
-        g_q_dz = torch.autograd.grad(-q_mean_b.mean(), mu_dz, retain_graph=True, allow_unused=True)[0]
-        g_r_dz = torch.autograd.grad(realism_err_b.mean(), mu_dz, retain_graph=True, allow_unused=True)[0]
-        if g_q_dz is not None and g_r_dz is not None:
-            with torch.no_grad():
-                gq_n = float(g_q_dz.norm().item())
-                gr_floor = 0.25 / (math.sqrt(float(B * M)) * r_scale)
-                gr_n = max(float(g_r_dz.norm().item()), gr_floor)
-                real_mult_val = max(float(q_scale.item()), min(gq_n / gr_n, 50.0 * float(q_scale.item())))
     else:
         realism_err_b = torch.zeros(B, device=device, dtype=z_states.dtype)
 
-    beta_vec = torch.tensor([p.beta_q for p in profile_objs], device=device, dtype=z_states.dtype)
-    l_skill_vec = torch.tensor([p.lambda_skill for p in profile_objs], device=device, dtype=z_states.dtype)
-    l_div_vec = torch.tensor([p.lambda_div for p in profile_objs], device=device, dtype=z_states.dtype)
-    l_peer_div_vec = torch.tensor([p.lambda_peer_div for p in profile_objs], device=device, dtype=z_states.dtype)
+    # Exact mu_dz-level gradient-norm balancing for both realism and directional diversity
+    g_q_dz = torch.autograd.grad(-q_mean_b.mean(), mu_dz, retain_graph=True, allow_unused=True)[0]
+    if g_q_dz is not None:
+        gq_n = float(g_q_dz.detach().norm().item())
+        if use_realism:
+            g_r_dz = torch.autograd.grad(realism_err_b.mean(), mu_dz, retain_graph=True, allow_unused=True)[0]
+            if g_r_dz is not None:
+                gr_floor = 0.25 / (math.sqrt(float(B * M)) * r_scale)
+                gr_n = max(float(g_r_dz.detach().norm().item()), gr_floor)
+                real_mult_val = max(float(q_scale.item()), min(gq_n / gr_n, 50.0 * float(q_scale.item())))
+        if float(div_weight_scale) > 0.0 and float((l_div_vec + l_peer_div_vec).sum().item()) > 0.0:
+            g_d_dz = torch.autograd.grad(-div_raw_b.mean(), mu_dz, retain_graph=True, allow_unused=True)[0]
+            if g_d_dz is not None:
+                gd_floor = 0.05 / (math.sqrt(float(B * M)) * r_scale)
+                gd_n = max(float(g_d_dz.detach().norm().item()), gd_floor)
+                div_mult_val = max(float(q_scale.item()), min(gq_n / gd_n, 50.0 * float(q_scale.item())))
 
     u_skill_parts = []
     for i, prof in enumerate(profile_objs):
@@ -1042,8 +1059,7 @@ def compute_architect_loss(
         q_mean_b
         + beta_vec * sigma_q_b
         + l_skill_vec * float(skill_weight_scale) * q_scale * u_skill_b
-        + l_div_vec * float(div_weight_scale) * q_scale * div_b
-        + l_peer_div_vec * float(div_weight_scale) * q_scale * peer_div_b
+        + float(div_weight_scale) * float(div_mult_val) * div_raw_b
         - float(realism_weight_scale) * float(real_mult_val) * realism_err_b
     )
     loss = -j_per_sample.mean()
@@ -1061,5 +1077,6 @@ def compute_architect_loss(
             "arch_peer_div": float(peer_div_b.mean().item()),
             "arch_realism_err": float(realism_err_b.mean().item()),
             "arch_real_mult": float(real_mult_val),
+            "arch_div_mult": float(div_mult_val),
         }
     return loss, stats

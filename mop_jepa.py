@@ -660,6 +660,7 @@ class CommandedAttempt:
     dial_profile: str = "random"
     episode_id: int = -1
     dir_cos: float = 0.0       # cos(z_cmd - z_start, z_{t+k} - z_start) in [-1, 1]
+    cmd_sat: float = 0.0       # 1.0 if ||dz_cmd||_2 > 0.95 * r_k else 0.0
 
 
 @dataclass

@@ -179,6 +179,7 @@ class ProfileTelemetryTracker:
         behavioral_dist: float,
         arrival_err: float,
         dir_cos: float = 0.0,
+        act_div: float = 0.0,
         frontier_mu_drop: float = 0.0,
         frontier_sigma_drop: float = 0.0,
     ) -> None:
@@ -192,6 +193,7 @@ class ProfileTelemetryTracker:
                 "behavioral_dist": float(behavioral_dist),
                 "arrival_err": float(arrival_err),
                 "dir_cos": float(dir_cos),
+                "act_div": float(act_div),
                 "frontier_mu_drop": float(frontier_mu_drop),
                 "frontier_sigma_drop": float(frontier_sigma_drop),
             }
@@ -208,6 +210,7 @@ class ProfileTelemetryTracker:
             bdist = np.array([r["behavioral_dist"] for r in dq], dtype=np.float64)
             aerr = np.array([r["arrival_err"] for r in dq], dtype=np.float64)
             dcos = np.array([r.get("dir_cos", 0.0) for r in dq], dtype=np.float64)
+            adiv = np.array([r.get("act_div", 0.0) for r in dq], dtype=np.float64)
             f_mu = np.array([r["frontier_mu_drop"] for r in dq], dtype=np.float64)
             f_sig = np.array([r["frontier_sigma_drop"] for r in dq], dtype=np.float64)
             out[prof] = {
@@ -220,6 +223,7 @@ class ProfileTelemetryTracker:
                 "archive_behav_dist": float(bdist.mean()),
                 "arrival_err_mean": float(aerr.mean()),
                 "dir_cos_mean": float(dcos.mean()),
+                "act_div_mean": float(adiv.mean()),
                 "skill_frontier_mu_drop": float(f_mu.mean()),
                 "skill_frontier_sigma_drop": float(f_sig.mean()),
             }
@@ -422,6 +426,7 @@ def rollout_strategy_episode(
             cn = float(torch.linalg.vector_norm(dz_tau, ord=2).item())
             rn = float(torch.linalg.vector_norm(dz_real, ord=2).item())
             dir_cos = float(torch.dot(dz_tau, dz_real).item() / (cn * rn + 1e-8)) if (cn > 1e-6 and rn > 1e-6) else 0.0
+            cmd_sat = 1.0 if cn > 0.95 * float(r_k) else 0.0
             attempts.append(
                 CommandedAttempt(
                     z_start=z_tau.cpu().numpy().astype(np.float32),
@@ -429,6 +434,7 @@ def rollout_strategy_episode(
                     arrival_dist=arr_dist,
                     dial_profile=dial_profile,
                     dir_cos=dir_cos,
+                    cmd_sat=cmd_sat,
                 )
             )
         # Record k-step macro-transition for Strategy Critic Q
@@ -922,7 +928,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--arch-batch-per-profile", type=int, default=3)
     p.add_argument("--arch-sigma-q-clip", type=float, default=50.0)
     p.add_argument("--arch-skill-scale", type=float, default=0.5, help="Q-scale-normalized skill dial weight")
-    p.add_argument("--arch-div-scale", type=float, default=1.5, help="Q-scale-normalized output-space diversity & peer repulsion weight")
+    p.add_argument("--arch-div-scale", type=float, default=0.6, help="Gradient-norm-balanced latent directional diversity weight")
     p.add_argument("--arch-realism-scale", type=float, default=1.2, help="Gradient-norm-balanced MoP-JEPA manifold-realism weight across all dials (<=0 disables)")
     p.add_argument("--arch-realism-samples", type=int, default=8, help="Number of sampled actions per state for continuous MoP-JEPA manifold realism")
 
@@ -1414,6 +1420,8 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
             with torch.no_grad():
                 q0_b, _ = critic.forward_mean_std(all_fps, z0_b, dz0_b)  # [B_p, 1]
                 pred_q0_list = q0_b.squeeze(-1).cpu().tolist()
+                s_dz_all, _ = batched_strategy_dist(all_fps, strategy_spec, shared_z, r_k=args.r_k)  # [B_p, M_s, d_z]
+                u_all = s_dz_all / torch.sqrt(s_dz_all.pow(2).sum(dim=-1, keepdim=True) + 1e-6)
                 ref_params_t = elite_params_t
                 ref_idx: list[int] | None = None
                 if ref_params_t is None:
@@ -1423,16 +1431,39 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                 if ref_params_t is not None and ref_params_t.shape[0] > 0:
                     e_z = shared_z.unsqueeze(0).expand(ref_params_t.shape[0], -1, -1)
                     ref_dz_shared, _ = batched_strategy_dist(ref_params_t, strategy_spec, e_z, r_k=args.r_k)
-                    s_dz_all, _ = batched_strategy_dist(all_fps, strategy_spec, shared_z, r_k=args.r_k)
-                    d_el = torch.sqrt(
-                        (s_dz_all.unsqueeze(1) - ref_dz_shared.unsqueeze(0)).pow(2).sum(dim=-1) + 1e-6
-                    ).mean(dim=-1)  # [B_p, R]
+                    u_ref = ref_dz_shared / torch.sqrt(ref_dz_shared.pow(2).sum(dim=-1, keepdim=True) + 1e-6)
+                    cos_ref = (u_all.unsqueeze(1) * u_ref.unsqueeze(0)).sum(dim=-1).clamp(-1.0, 1.0)
+                    d_el = (0.5 * (1.0 - cos_ref)).mean(dim=-1)  # [B_p, R] in [0, 1]
                     if ref_idx is not None and len(ref_idx) > 1:
                         for j_ref, i_pol in enumerate(ref_idx):
                             d_el[i_pol, j_ref] = 1e9
                     bdist_list = d_el.min(dim=-1).values.cpu().tolist()
                 else:
                     bdist_list = [0.0] * len(policy_groups)
+
+                # Online real executed action diversity (`act_div` in [0, 1]) across same-dial peers on shared_z
+                B_p, M_s, _ = s_dz_all.shape
+                z_rep_div = shared_z.unsqueeze(0).expand(B_p, M_s, -1).reshape(B_p * M_s, -1)
+                zc_rep_div = (shared_z.unsqueeze(0) + s_dz_all).reshape(B_p * M_s, -1)
+                acts_div = skill.act(z_rep_div, zc_rep_div, deterministic=True)
+                if env_spec["action_type"] == "discrete":
+                    a_bm = acts_div.view(B_p, M_s)
+                    pair_act = (a_bm.unsqueeze(1) != a_bm.unsqueeze(0)).float().mean(dim=-1)  # [B_p, B_p] in [0, 1]
+                else:
+                    a_bm = acts_div.view(B_p, M_s, -1)
+                    pair_act = 0.5 * (a_bm.unsqueeze(1) - a_bm.unsqueeze(0)).abs().mean(dim=(-1, -2))  # [B_p, B_p] in [0, 1]
+                act_div_list: list[float] = []
+                for i_pol, grp_i in enumerate(policy_groups):
+                    peer_idxs = [j for j, grp_j in enumerate(policy_groups) if j != i_pol and grp_j[3] == grp_i[3]]
+                    if peer_idxs:
+                        act_div_list.append(float(pair_act[i_pol, peer_idxs].mean().item()))
+                    else:
+                        act_div_list.append(0.0)
+                if B_p >= 2:
+                    off_diag = ~torch.eye(B_p, device=device, dtype=torch.bool)
+                    cycle_act_div = float(pair_act[off_diag].mean().item())
+                else:
+                    cycle_act_div = 0.0
 
                 # Snapshot pre-update Feasibility predictions on visited commanded pairs (for Skill Frontier Yield)
                 pre_feas_preds: list[tuple[float, float]] = []
@@ -1657,6 +1688,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                         behavioral_dist=float(bdist_list[idx_r]),
                         arrival_err=arr_err,
                         dir_cos=dir_cos_val,
+                        act_div=float(act_div_list[idx_r]),
                         frontier_mu_drop=mu_drop,
                         frontier_sigma_drop=sig_drop,
                     )
@@ -2012,6 +2044,9 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                     critic_stats["q_corr"] = float(np.corrcoef(q_arr, r_arr)[0, 1])
                 else:
                     critic_stats["q_corr"] = 0.0
+            cycle_atts = [a for g in policy_groups for ep in g[0] for a in ep.attempts]
+            cycle_cmd_sat = float(np.mean([getattr(a, "cmd_sat", 0.0) for a in cycle_atts])) if cycle_atts else float("nan")
+            cycle_dir_cos = float(np.mean([getattr(a, "dir_cos", 0.0) for a in cycle_atts])) if cycle_atts else float("nan")
             rec = {
                 "cycle": int(cycle),
                 "stage": int(stage),
@@ -2023,6 +2058,10 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                 "timing": timing,
                 "cycle_ret_mean": float(np.mean(cycle_rets)) if cycle_rets else float("nan"),
                 "cycle_ret_max": float(np.max(cycle_rets)) if cycle_rets else float("nan"),
+                "cycle_act_div": float(cycle_act_div),
+                "cycle_dir_cos": float(cycle_dir_cos),
+                "cycle_cmd_sat": float(cycle_cmd_sat),
+                "r_k": float(args.r_k),
                 "best_elite_ret": float(elites.best.empirical_return) if elites.best else float("nan"),
                 "best_eval_return": float(best_eval_return) if best_eval_return > -1e18 else float("nan"),
                 "wm": wm_stats,

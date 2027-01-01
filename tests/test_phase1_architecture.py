@@ -314,6 +314,12 @@ def test_architect_gradient_flow_frozen_critics_and_permutation_safe_diversity()
 
     from phase1_strategy import compute_within_profile_peer_diversity
 
+    # Verify directional diversity is magnitude-invariant (no magnitude cheating: 3x scale gives ~0, opposite gives ~1)
+    div_mag_cheat = compute_output_space_diversity(3.0 * dz_orig, dz_orig, r_k=2.0)
+    assert float(div_mag_cheat.item()) < 1e-3, f"Magnitude scaling gained diversity: {div_mag_cheat.item()}"
+    div_opp = compute_output_space_diversity(-dz_orig, dz_orig, r_k=2.0)
+    assert float(div_opp.item()) > 0.65  # 0.7 * 1.0 + 0.3 * 0.0
+
     # Verify within-profile peer diversity: identical clones get ~0, distinct peers get > 0, no cross-dial bleed
     dz_clones = torch.cat([dz_orig, dz_perm, -dz_orig], dim=0)  # [3, M, d_z]: idx 0 & 1 same dial (clones), idx 2 different dial
     dids = torch.tensor([0, 0, 1], dtype=torch.long)
@@ -322,7 +328,7 @@ def test_architect_gradient_flow_frozen_critics_and_permutation_safe_diversity()
     assert float(pdiv_clone[2].item()) == 0.0  # single member in dial 1 -> 0 peer term
     dz_distinct = torch.cat([dz_orig, -dz_orig], dim=0)
     pdiv_dist = compute_within_profile_peer_diversity(dz_distinct, torch.tensor([0, 0], dtype=torch.long), r_k=2.0)
-    assert float(pdiv_dist.min().item()) > 0.05
+    assert float(pdiv_dist.min().item()) > 0.95
 
     # Verify Architect gradient flows cleanly while Critic & Feasibility remain strictly frozen
     for p in critic.parameters():

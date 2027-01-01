@@ -86,30 +86,66 @@ def summarize_run(run_dir: str) -> None:
         )
     q_corr = last.get("critic", {}).get("q_corr", None)
     q_corr_s = f" q_r={q_corr:+.2f}" if isinstance(q_corr, (int, float)) else ""
+    real_e = last.get("architect", {}).get("arch_realism_err", None)
+    real_e_s = f" real_e={real_e:.3f}" if isinstance(real_e, (int, float)) and real_e == real_e else ""
+    pool_adiv = last.get("cycle_act_div", None)
+    pool_adiv_s = f" act_div={pool_adiv:.3f}" if isinstance(pool_adiv, (int, float)) and pool_adiv == pool_adiv else ""
+    cmd_sat = last.get("cycle_cmd_sat", None)
+    cmd_sat_s = f" sat={cmd_sat*100:.0f}%" if isinstance(cmd_sat, (int, float)) and cmd_sat == cmd_sat else ""
+    wm_dyn = last.get("wm", {}).get("wm_dyn", float("nan"))
+    wm_coord = last.get("wm", {}).get("wm_coord", float("nan"))
+    wm_svreg = last.get("wm", {}).get("wm_svreg", float("nan"))
     print(
-        f"  skill_loss={last.get('skill', {}).get('skill_loss', float('nan')):.3f} "
-        f"lift_mean={last.get('lift', {}).get('lift_mean', float('nan')):+.3f} "
-        f"lift_p90={last.get('lift', {}).get('lift_p90', float('nan')):+.3f} "
-        f"arr_true={last.get('feas', {}).get('feas_true_mean', float('nan')):.3f} "
-        f"feas_mae={last.get('feas', {}).get('feas_mae', float('nan')):.3f} "
+        f"  wm_dyn={wm_dyn:.3f} skill_loss={last.get('skill', {}).get('skill_loss', float('nan')):.3f} "
+        f"arr={last.get('feas', {}).get('feas_true_mean', float('nan')):.3f} "
+        f"f_mae={last.get('feas', {}).get('feas_mae', float('nan')):.3f} "
         f"q_td={last.get('critic', {}).get('q_td_mae', float('nan')):.2f}{q_corr_s} "
-        f"arch_J={last.get('architect', {}).get('arch_J', float('nan')):.2f}{imag_str}"
+        f"arch_J={last.get('architect', {}).get('arch_J', float('nan')):.1f}{real_e_s}{pool_adiv_s}{cmd_sat_s}{imag_str}"
     )
 
+    # Compact automatic collapse / pathology monitor (only flags real issues in Stage 2+)
     profs = last.get("profiles", {})
+    alerts: list[str] = []
+    stage = int(last.get("stage", 0))
+    if isinstance(wm_dyn, (int, float)) and wm_dyn == wm_dyn and wm_dyn > 0.25:
+        alerts.append(f"WM_DYN({wm_dyn:.2f})")
+    if isinstance(wm_coord, (int, float)) and wm_coord == wm_coord and wm_coord > 0.15:
+        alerts.append(f"WM_DRIFT({wm_coord:.2f})")
+    if isinstance(wm_svreg, (int, float)) and wm_svreg == wm_svreg and wm_svreg > 0.50:
+        alerts.append(f"WM_COLLAPSE({wm_svreg:.2f})")
+    if stage >= 2:
+        if isinstance(pool_adiv, (int, float)) and pool_adiv == pool_adiv and pool_adiv < 0.05:
+            alerts.append(f"ACT_COLLAPSE({pool_adiv:.3f})")
+        c_dcos = last.get("cycle_dir_cos", None)
+        if isinstance(c_dcos, (int, float)) and c_dcos == c_dcos and c_dcos < 0.10:
+            alerts.append(f"OFF_MANIFOLD(cos={c_dcos:+.2f})")
+        if isinstance(cmd_sat, (int, float)) and cmd_sat == cmd_sat and cmd_sat > 0.85:
+            alerts.append(f"CMD_SAT({cmd_sat*100:.0f}%)")
+        if isinstance(q_corr, (int, float)) and q_corr == q_corr and q_corr < 0.10:
+            alerts.append(f"CRITIC_FLAT(q_r={q_corr:+.2f})")
+        exp_m = profs.get("exploit")
+        if exp_m:
+            cg = abs(float(exp_m.get("critic_cal_gap", 0.0)))
+            rm = max(abs(float(exp_m.get("return_mean", 0.0))), 25.0)
+            if cg > 0.40 * rm:
+                alerts.append(f"CRITIC_GAP({exp_m['critic_cal_gap']:+.1f})")
+    print(f"  health: {'OK' if not alerts else 'WARN [' + ', '.join(alerts) + ']'}")
+
     if profs:
         print(
-            "  profile           |   n |  ret_mu |  ret_p90 |  bt_rate | cal_gap | behav_d | arr_err | dir_cos | fr_mu_dp | fr_sig_dp"
+            "  profile           |   n |  ret_mu |  ret_p90 | cal_gap | dir_div | act_div | arr_err | dir_cos | fr_mu_dp"
         )
         for name in sorted(profs.keys()):
             m = profs[name]
             dcos = m.get("dir_cos_mean", float("nan"))
             dcos_s = f"{dcos:+7.3f}" if (isinstance(dcos, (int, float)) and dcos == dcos) else "    nan"
+            adiv = m.get("act_div_mean", float("nan"))
+            adiv_s = f"{adiv:7.3f}" if (isinstance(adiv, (int, float)) and adiv == adiv) else "    nan"
             print(
                 f"  {name:17s} | {int(m['n']):3d} | {m['return_mean']:7.1f} | {m['return_p90']:8.1f} | "
-                f"{m['elite_breakthrough_rate']:8.3f} | {m['critic_cal_gap']:+7.1f} | "
-                f"{m['archive_behav_dist']:7.3f} | {m['arrival_err_mean']:7.3f} | {dcos_s} | "
-                f"{m['skill_frontier_mu_drop']:+8.4f} | {m['skill_frontier_sigma_drop']:+9.4f}"
+                f"{m['critic_cal_gap']:+7.1f} | {m['archive_behav_dist']:7.3f} | {adiv_s} | "
+                f"{m['arrival_err_mean']:7.3f} | {dcos_s} | "
+                f"{m['skill_frontier_mu_drop']:+8.4f}"
             )
 
 

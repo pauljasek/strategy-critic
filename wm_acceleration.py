@@ -536,9 +536,12 @@ def compute_architect_rehearsal_loss(
 
     # Smoothly bounded curiosity bonus in [0, 1] * q_scale
     wm_cur_term = torch.tanh(sigma_wm_b / r_scale)
+    div_raw_b = l_div_vec * div_b + l_peer_div_vec * peer_div_b
 
     real_mult_val = float(q_scale.item())
-    if float(realism_weight_scale) > 0.0 and wm is not None and anchor_e is not None and anchor_h is not None:
+    div_mult_val = float(q_scale.item())
+    use_realism = float(realism_weight_scale) > 0.0 and wm is not None and anchor_e is not None and anchor_h is not None
+    if use_realism:
         from phase1_strategy import compute_wm_manifold_realism_error
 
         realism_err_b = compute_wm_manifold_realism_error(
@@ -553,23 +556,30 @@ def compute_architect_rehearsal_loss(
             macro_k=macro_k,
             num_action_samples=realism_action_samples,
         )
-        g_q_dz = torch.autograd.grad(-g_hat_b.mean(), dz0, retain_graph=True, allow_unused=True)[0]
-        g_r_dz = torch.autograd.grad(realism_err_b.mean(), dz0, retain_graph=True, allow_unused=True)[0]
-        if g_q_dz is not None and g_r_dz is not None:
-            with torch.no_grad():
-                gq_n = float(g_q_dz.norm().item())
-                gr_floor = 0.25 / (math.sqrt(float(B * M)) * r_scale)
-                gr_n = max(float(g_r_dz.norm().item()), gr_floor)
-                real_mult_val = max(float(q_scale.item()), min(gq_n / gr_n, 50.0 * float(q_scale.item())))
     else:
         realism_err_b = torch.zeros(B, device=device, dtype=z_states.dtype)
+
+    g_q_dz = torch.autograd.grad(-g_hat_b.mean(), dz0, retain_graph=True, allow_unused=True)[0]
+    if g_q_dz is not None:
+        gq_n = float(g_q_dz.detach().norm().item())
+        if use_realism:
+            g_r_dz = torch.autograd.grad(realism_err_b.mean(), dz0, retain_graph=True, allow_unused=True)[0]
+            if g_r_dz is not None:
+                gr_floor = 0.25 / (math.sqrt(float(B * M)) * r_scale)
+                gr_n = max(float(g_r_dz.detach().norm().item()), gr_floor)
+                real_mult_val = max(float(q_scale.item()), min(gq_n / gr_n, 50.0 * float(q_scale.item())))
+        if float(div_weight_scale) > 0.0 and float((l_div_vec + l_peer_div_vec).sum().item()) > 0.0:
+            g_d_dz = torch.autograd.grad(-div_raw_b.mean(), dz0, retain_graph=True, allow_unused=True)[0]
+            if g_d_dz is not None:
+                gd_floor = 0.05 / (math.sqrt(float(B * M)) * r_scale)
+                gd_n = max(float(g_d_dz.detach().norm().item()), gd_floor)
+                div_mult_val = max(float(q_scale.item()), min(gq_n / gd_n, 50.0 * float(q_scale.item())))
 
     j_per_sample = (
         g_hat_b
         + beta_vec * sigma_q_b
         + l_skill_vec * float(skill_weight_scale) * q_scale * u_skill_b
-        + l_div_vec * float(div_weight_scale) * q_scale * div_b
-        + l_peer_div_vec * float(div_weight_scale) * q_scale * peer_div_b
+        + float(div_weight_scale) * float(div_mult_val) * div_raw_b
         + wm_cur_vec * float(wm_curiosity_scale) * q_scale * wm_cur_term
         - float(realism_weight_scale) * float(real_mult_val) * realism_err_b
     )
@@ -589,6 +599,7 @@ def compute_architect_rehearsal_loss(
             "arch_peer_div": float(peer_div_b.mean().item()),
             "arch_realism_err": float(realism_err_b.mean().item()),
             "arch_real_mult": float(real_mult_val),
+            "arch_div_mult": float(div_mult_val),
         }
     return loss, stats
 
