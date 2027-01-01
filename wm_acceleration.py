@@ -540,9 +540,8 @@ def compute_architect_rehearsal_loss(
     div_mult_val = float(q_scale.item())
     has_wm_anchors = wm is not None and anchor_e is not None and anchor_h is not None
     use_realism = float(realism_weight_scale) > 0.0 and has_wm_anchors
-    dz_drift: torch.Tensor | None = None
     if use_realism:
-        realism_err_b, dz_drift = compute_wm_manifold_realism_error(
+        realism_err_b = compute_wm_manifold_realism_error(
             dz0,
             z_states,
             wm,
@@ -553,20 +552,16 @@ def compute_architect_rehearsal_loss(
             r_k=r_k,
             macro_k=macro_k,
             num_action_samples=realism_action_samples,
-            return_drift=True,
         )
     else:
         realism_err_b = torch.zeros(B, device=device, dtype=z_states.dtype)
-        if has_wm_anchors:
-            dz_drift = compute_wm_zero_action_drift(
-                z_states, wm, anchor_e, anchor_h, macro_k=macro_k
-            )
 
+    # dz0 is already the drift-centered control residual emitted by Strategy S(z)
     if use_traj_diversity:
         div_b = compute_trajectory_diversity(reh["z_traj"], ref_z_traj, r_k=r_k)
     else:
-        div_b = compute_output_space_diversity(dz0, ref_dz, r_k=r_k, dz_drift=dz_drift)
-    peer_div_b = compute_within_profile_peer_diversity(dz0, dial_ids, r_k=r_k, dz_drift=dz_drift)
+        div_b = compute_output_space_diversity(dz0, ref_dz, r_k=r_k)
+    peer_div_b = compute_within_profile_peer_diversity(dz0, dial_ids, r_k=r_k)
     div_raw_b = l_div_vec * div_b + l_peer_div_vec * peer_div_b
 
     g_q_dz = torch.autograd.grad(-g_hat_b.mean(), dz0, retain_graph=True, allow_unused=True)[0]

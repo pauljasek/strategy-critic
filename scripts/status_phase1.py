@@ -118,8 +118,12 @@ def summarize_run(run_dir: str) -> None:
     if stage >= 2:
         if isinstance(pool_adiv, (int, float)) and pool_adiv == pool_adiv and pool_adiv < 0.05:
             alerts.append(f"ACT_COLLAPSE({pool_adiv:.3f})")
+        c_ccos = last.get("cycle_ctrl_cos", None)
         c_dcos = last.get("cycle_dir_cos", None)
-        if isinstance(c_dcos, (int, float)) and c_dcos == c_dcos and c_dcos < 0.10:
+        if isinstance(c_ccos, (int, float)) and c_ccos == c_ccos:
+            if c_ccos < 0.10:
+                alerts.append(f"OFF_MANIFOLD(ctrl_cos={c_ccos:+.2f})")
+        elif isinstance(c_dcos, (int, float)) and c_dcos == c_dcos and c_dcos < 0.10:
             alerts.append(f"OFF_MANIFOLD(cos={c_dcos:+.2f})")
         if isinstance(cmd_sat, (int, float)) and cmd_sat == cmd_sat and cmd_sat > 0.50:
             alerts.append(f"CMD_BLOWUP({cmd_sat*100:.0f}%)")
@@ -134,21 +138,37 @@ def summarize_run(run_dir: str) -> None:
     print(f"  health: {'OK' if not alerts else 'WARN [' + ', '.join(alerts) + ']'}")
 
     if profs:
-        print(
-            "  profile           |   n |  ret_mu |  ret_p90 | cal_gap | dir_div | act_div | arr_err | dir_cos | fr_mu_dp"
-        )
+        has_ctrl_cos = any("ctrl_cos_mean" in m for m in profs.values())
+        if has_ctrl_cos:
+            print(
+                "  profile           |   n |  ret_mu |  ret_p90 | cal_gap | dir_div | act_div | arr_err | dir_cos | ctrl_cos | fr_mu_dp"
+            )
+        else:
+            print(
+                "  profile           |   n |  ret_mu |  ret_p90 | cal_gap | dir_div | act_div | arr_err | dir_cos | fr_mu_dp"
+            )
         for name in sorted(profs.keys()):
             m = profs[name]
             dcos = m.get("dir_cos_mean", float("nan"))
             dcos_s = f"{dcos:+7.3f}" if (isinstance(dcos, (int, float)) and dcos == dcos) else "    nan"
             adiv = m.get("act_div_mean", float("nan"))
             adiv_s = f"{adiv:7.3f}" if (isinstance(adiv, (int, float)) and adiv == adiv) else "    nan"
-            print(
-                f"  {name:17s} | {int(m['n']):3d} | {m['return_mean']:7.1f} | {m['return_p90']:8.1f} | "
-                f"{m['critic_cal_gap']:+7.1f} | {m['archive_behav_dist']:7.3f} | {adiv_s} | "
-                f"{m['arrival_err_mean']:7.3f} | {dcos_s} | "
-                f"{m['skill_frontier_mu_drop']:+8.4f}"
-            )
+            if has_ctrl_cos:
+                ccos = m.get("ctrl_cos_mean", float("nan"))
+                ccos_s = f"{ccos:+8.3f}" if (isinstance(ccos, (int, float)) and ccos == ccos) else "     nan"
+                print(
+                    f"  {name:17s} | {int(m['n']):3d} | {m['return_mean']:7.1f} | {m['return_p90']:8.1f} | "
+                    f"{m['critic_cal_gap']:+7.1f} | {m['archive_behav_dist']:7.3f} | {adiv_s} | "
+                    f"{m['arrival_err_mean']:7.3f} | {dcos_s} | {ccos_s} | "
+                    f"{m['skill_frontier_mu_drop']:+8.4f}"
+                )
+            else:
+                print(
+                    f"  {name:17s} | {int(m['n']):3d} | {m['return_mean']:7.1f} | {m['return_p90']:8.1f} | "
+                    f"{m['critic_cal_gap']:+7.1f} | {m['archive_behav_dist']:7.3f} | {adiv_s} | "
+                    f"{m['arrival_err_mean']:7.3f} | {dcos_s} | "
+                    f"{m['skill_frontier_mu_drop']:+8.4f}"
+                )
 
 
 def main(argv: list[str]) -> None:

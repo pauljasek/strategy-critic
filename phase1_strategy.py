@@ -947,23 +947,29 @@ def compute_wm_manifold_realism_error(
             dz_wm = z_cur.view(M, Kc, d_z) - z_states.unsqueeze(1)  # [M, K+1, d_z]
             dz_drift = dz_wm[:, -1, :]  # [M, d_z] exact zero-action passive drift
 
+    # Differentiable L2 distance from control residual mu_dz [B, M, d_z] to nearest detached
+    # realizable control residual (dz_wm - dz_drift, dz_real - dz_drift, or cycle-consistent control).
+    with torch.no_grad():
+        dz_wm_ctrl = dz_wm - dz_drift.unsqueeze(1)  # [M, K, d_z]
         if anchor_dz_real is not None:
-            shared_cands = torch.cat([dz_wm, anchor_dz_real.detach().unsqueeze(1)], dim=1)  # [M, K_s, d_z]
+            dz_real_ctrl = anchor_dz_real.detach() - dz_drift  # [M, d_z]
+            shared_cands = torch.cat([dz_wm_ctrl, dz_real_ctrl.unsqueeze(1)], dim=1)  # [M, K_s, d_z]
         else:
-            shared_cands = dz_wm
+            shared_cands = dz_wm_ctrl
 
         dz_cycle: torch.Tensor | None = None
         if skill is not None and wm.action_type == "continuous":
             e_c = anchor_e.unsqueeze(0).expand(B, M, -1).reshape(B * M, -1)
             h_c = anchor_h.unsqueeze(0).expand(B, M, -1).reshape(B * M, -1)
             z_c = z_states.unsqueeze(0).expand(B, M, -1).reshape(B * M, -1)
-            z_goal = z_c + mu_dz.detach().reshape(B * M, d_z)
+            drift_bm = dz_drift.unsqueeze(0).expand(B, M, -1).reshape(B * M, d_z)
+            z_goal = z_c + drift_bm + mu_dz.detach().reshape(B * M, d_z)
             for _ in range(k_step):
                 a_sk = skill.act(z_c, z_goal, deterministic=True)
                 e_c, h_c, z_c, _ = wm.imagine_step(e_c, h_c, z_c, a_sk, mode_sampling="soft")
-            dz_cycle = (z_c - z_states.unsqueeze(0).expand(B, M, -1).reshape(B * M, -1)).view(B, M, d_z)
+            dz_cycle_total = z_c - z_states.unsqueeze(0).expand(B, M, -1).reshape(B * M, -1)
+            dz_cycle = (dz_cycle_total - drift_bm).view(B, M, d_z)
 
-    # Differentiable L2 distance from mu_dz [B, M, d_z] to nearest detached realizable delta
     diff_s = mu_dz.unsqueeze(2) - shared_cands.unsqueeze(0)  # [B, M, K_s, d_z]
     d_min = torch.sqrt(diff_s.pow(2).sum(dim=-1) + 1e-6).min(dim=-1).values  # [B, M]
     if dz_cycle is not None:
@@ -999,14 +1005,15 @@ def compute_architect_loss(
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute negative Architect objective -J(phi) through frozen Q and Feasibility Ensemble.
 
-    J(phi) = E[ Q_mean(z, S(z), S)
+    Strategy S(z) emits pure control residual `mu_dz = delta_z` around zero-action WM drift
+    `z_drift = z + dz_drift(z)`, so Q, Feasibility, directional diversity, and WM manifold
+    realism all operate consistently in drift-factored control coordinates:
+    J(phi) = E[ Q_mean(z, delta_z, S)
                 + beta_d * clip(sigma_Q)
-                + lambda_skill_d * q_scale * U_skill(z, z + S(z))
-                + lambda_div_d * q_scale * R_div({S(z)} vs ref)
-                + lambda_peer_div_d * q_scale * R_peer({S(z)} within dial)
-                - realism_weight_scale * q_scale * d_real(z, S(z)) / r_k ]
-    where U_skill and d_real are normalized by r_k and q_scale adapts to Q's batch magnitude/spread
-    so auxiliary terms never swamp Q on low-return tasks or vanish on high-return tasks.
+                + lambda_skill_d * q_scale * U_skill(z, z + delta_z)
+                + lambda_div_d * div_mult * R_div({delta_z} vs ref)
+                + lambda_peer_div_d * div_mult * R_peer({delta_z} within dial)
+                - realism_weight_scale * real_mult * d_real_ctrl(z, delta_z) / r_ctrl ]
     """
     device = z_states.device
     dial_list: list[int] = []
@@ -1024,8 +1031,8 @@ def compute_architect_loss(
     # Synthesize B bounded 2-layer MLP strategies directly from A_phi(xi, d)
     theta_s = architect(xi, dial_ids)  # [B, P]
     z_exp = z_states.unsqueeze(0).expand(B, M, -1)  # [B, M, d_z]
-    mu_dz, _ = batched_strategy_dist(theta_s, architect.graph_spec, z_exp, r_k=r_k)  # [B, M, d_z]
-    z_cmd = z_exp + mu_dz
+    mu_dz, _ = batched_strategy_dist(theta_s, architect.graph_spec, z_exp, r_k=r_k)  # [B, M, d_z] control residual
+    z_ctrl_cmd = z_exp + mu_dz
 
     # Freeze critic and feasibility parameters during Architect backward pass (saves CPU & ensures no leakage)
     critic_req = [p.requires_grad for p in critic.parameters()]
@@ -1037,7 +1044,7 @@ def compute_architect_loss(
 
     try:
         q_mean, sigma_q = critic.forward_mean_std(theta_s, z_exp, mu_dz, use_target=False)  # [B, M]
-        mu_skill, sigma_skill = feasibility.predict_mean_std(z_exp, z_cmd)  # [B, M]
+        mu_skill, sigma_skill = feasibility.predict_mean_std(z_exp, z_ctrl_cmd)  # [B, M]
     finally:
         for p, r in zip(critic.parameters(), critic_req):
             p.requires_grad_(r)
@@ -1067,9 +1074,8 @@ def compute_architect_loss(
     div_mult_val = float(q_scale.item())
     has_wm_anchors = wm is not None and anchor_e is not None and anchor_h is not None
     use_realism = float(realism_weight_scale) > 0.0 and has_wm_anchors
-    dz_drift: torch.Tensor | None = None
     if use_realism:
-        realism_err_b, dz_drift = compute_wm_manifold_realism_error(
+        realism_err_b = compute_wm_manifold_realism_error(
             mu_dz,
             z_states,
             wm,
@@ -1080,17 +1086,13 @@ def compute_architect_loss(
             r_k=r_k,
             macro_k=macro_k,
             num_action_samples=realism_action_samples,
-            return_drift=True,
-        )  # [B], [M, d_z]
+        )  # [B]
     else:
         realism_err_b = torch.zeros(B, device=device, dtype=z_states.dtype)
-        if has_wm_anchors:
-            dz_drift = compute_wm_zero_action_drift(
-                z_states, wm, anchor_e, anchor_h, macro_k=macro_k
-            )
 
-    div_b = compute_output_space_diversity(mu_dz, ref_dz, r_k=r_k, dz_drift=dz_drift)  # [B]
-    peer_div_b = compute_within_profile_peer_diversity(mu_dz, dial_ids, r_k=r_k, dz_drift=dz_drift)  # [B]
+    # mu_dz is already the drift-centered control residual S(z) = z_cmd - z_drift(z)
+    div_b = compute_output_space_diversity(mu_dz, ref_dz, r_k=r_k)  # [B]
+    peer_div_b = compute_within_profile_peer_diversity(mu_dz, dial_ids, r_k=r_k)  # [B]
 
     beta_vec = torch.tensor([p.beta_q for p in profile_objs], device=device, dtype=z_states.dtype)
     l_skill_vec = torch.tensor([p.lambda_skill for p in profile_objs], device=device, dtype=z_states.dtype)

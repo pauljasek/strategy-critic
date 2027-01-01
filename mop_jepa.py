@@ -655,12 +655,14 @@ class CommandedAttempt:
     """
 
     z_start: np.ndarray        # [d_z]
-    z_cmd: np.ndarray          # [d_z] = z_start + dz_cmd
+    z_cmd: np.ndarray          # [d_z] = z_start + dz_drift + dz_ctrl (absolute target for Skill & real arrival)
     arrival_dist: float        # ||z_{t+k} - z_cmd||_2
     dial_profile: str = "random"
     episode_id: int = -1
     dir_cos: float = 0.0       # cos(z_cmd - z_start, z_{t+k} - z_start) in [-1, 1]
-    cmd_sat: float = 0.0       # 1.0 if ||dz_cmd||_2 > 0.95 * r_k else 0.0
+    cmd_sat: float = 0.0       # 1.0 if ||dz_ctrl||_2 > 4.0 * r_k else 0.0
+    dz_ctrl: np.ndarray | None = None  # [d_z] pure control residual emitted by Strategy S(z_start)
+    ctrl_cos: float = 0.0      # cos(dz_ctrl, (z_{t+k} - z_start) - dz_drift) in [-1, 1]
 
 
 @dataclass
@@ -970,11 +972,16 @@ class Phase1ReplayBuffer:
         chosen = [valid_eps[int(ei)].attempts[int(li)] for ei, li in zip(ep_idxs, local_idxs)]
         z_start = np.stack([a.z_start for a in chosen], axis=0)
         z_cmd = np.stack([a.z_cmd for a in chosen], axis=0)
+        z_ctrl_cmd = np.stack(
+            [a.z_start + a.dz_ctrl if getattr(a, "dz_ctrl", None) is not None else a.z_cmd for a in chosen],
+            axis=0,
+        )
         dist = np.array([a.arrival_dist for a in chosen], dtype=np.float32)
         dev = torch.device(device)
         return {
             "z_start": torch.from_numpy(z_start).to(dev),
             "z_cmd": torch.from_numpy(z_cmd).to(dev),
+            "z_ctrl_cmd": torch.from_numpy(z_ctrl_cmd).to(dev),
             "arrival_dist": torch.from_numpy(dist).to(dev),
         }
 

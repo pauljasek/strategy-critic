@@ -443,7 +443,9 @@ def test_phase1_staged_training_and_bit_exact_resume(tmp_path):
 
     # Verify bit-exact parity between uninterrupted run and resumed run
     assert sum_full["total_env_steps"] == sum_resumed["total_env_steps"]
-    assert sum_full["best_eval_return"] == pytest.approx(sum_resumed["best_eval_return"], abs=1e-5)
+    assert sum_full["last_cycle"]["eval"]["eval_mean"] == pytest.approx(
+        sum_resumed["last_cycle"]["eval"]["eval_mean"], abs=1e-5
+    )
     assert sum_full["best_elite_return"] == pytest.approx(sum_resumed["best_elite_return"], abs=1e-5)
 
     ck_full = torch.load(os.path.join(dir_full, "latest.pt"), map_location="cpu", weights_only=False)
@@ -840,18 +842,29 @@ def test_scale_invariant_strategy_and_wm_manifold_realism():
             )
             dz_on = z_next_on - z_anc
 
-        # On-manifold delta -> near-zero realism error
-        err_on = compute_wm_manifold_realism_error(
-            dz_on.unsqueeze(0), z_anc, wm, e_anc, h_anc, skill=skill, anchor_dz_real=dz_on, r_k=1.0, macro_k=1
-        )
-        assert float(err_on.item()) < 0.02
+        # On-manifold control residual (dz_on - dz_drift) -> near-zero realism error
+        from phase1_strategy import compute_wm_zero_action_drift
 
-        # Off-manifold delta -> large realism error & gradient reduces error without leaking into WM/Skill
+        dz_drift_ref = compute_wm_zero_action_drift(z_anc, wm, e_anc, h_anc, macro_k=1)
+        dz_ctrl_on = dz_on - dz_drift_ref
+        err_on, dz_drift = compute_wm_manifold_realism_error(
+            dz_ctrl_on.unsqueeze(0), z_anc, wm, e_anc, h_anc, skill=skill, anchor_dz_real=dz_on, r_k=1.0, macro_k=1, return_drift=True
+        )
+        assert dz_drift.shape == (6, wm.d_z)
+        assert float(err_on.item()) < 0.02
+        if action_type == "continuous":
+            # Pure zero control residual S(z) = 0 corresponds to exact a = 0 coasting -> ~0 realism error
+            err_zero = compute_wm_manifold_realism_error(
+                torch.zeros_like(dz_ctrl_on).unsqueeze(0), z_anc, wm, e_anc, h_anc, skill=skill, r_k=1.0, macro_k=1
+            )
+            assert float(err_zero.item()) < 0.02
+
+        # Off-manifold control residual -> large realism error & gradient reduces error without leaking into WM/Skill
         for p in wm.parameters():
             p.grad = None
         for p in skill.parameters():
             p.grad = None
-        mu_off = (dz_on + 2.0 * torch.randn_like(dz_on)).unsqueeze(0).detach().requires_grad_(True)
+        mu_off = (dz_ctrl_on + 2.0 * torch.randn_like(dz_ctrl_on)).unsqueeze(0).detach().requires_grad_(True)
         err_off = compute_wm_manifold_realism_error(
             mu_off, z_anc, wm, e_anc, h_anc, skill=skill, anchor_dz_real=dz_on, r_k=1.0, macro_k=1
         )
@@ -860,7 +873,7 @@ def test_scale_invariant_strategy_and_wm_manifold_realism():
         assert mu_off.grad is not None and float(mu_off.grad.norm().item()) > 1e-3
         assert all(p.grad is None for p in wm.parameters())
         assert all(p.grad is None for p in skill.parameters())
-        # One inward gradient step moves strictly closer to the manifold
+        # One inward gradient step moves strictly closer to the control manifold
         with torch.no_grad():
             mu_step = mu_off - 0.1 * mu_off.grad
             err_after = compute_wm_manifold_realism_error(
@@ -869,11 +882,6 @@ def test_scale_invariant_strategy_and_wm_manifold_realism():
             assert float(err_after.item()) < float(err_off.item())
 
         # 4. Zero-action WM drift centering recovers full directional separation under strong passive drift
-        err_ret, dz_drift = compute_wm_manifold_realism_error(
-            dz_on.unsqueeze(0), z_anc, wm, e_anc, h_anc, skill=skill, anchor_dz_real=dz_on, r_k=1.0, macro_k=1, return_drift=True
-        )
-        assert dz_drift.shape == (6, wm.d_z)
-        assert float(err_ret.item()) < 0.02
         big_drift = 10.0 * torch.randn(6, wm.d_z)
         ctrl = torch.randn(6, wm.d_z)
         dz_pair = torch.stack([big_drift + ctrl, big_drift - ctrl], dim=0)  # [2, 6, d_z]
