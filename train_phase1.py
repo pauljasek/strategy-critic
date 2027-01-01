@@ -317,7 +317,7 @@ def rollout_strategy_episode(
 
     if eval_seed is not None:
         obs, _ = env.reset(seed=int(eval_seed))
-        if not eff_skill_det:
+        if (not deterministic) or (not eff_skill_det):
             eval_torch_rng = torch.Generator(device=device).manual_seed(int(eval_seed) + 1000003)
     else:
         obs, _ = env.reset()
@@ -359,6 +359,7 @@ def rollout_strategy_episode(
             z_tau,
             r_k=r_k,
             deterministic=deterministic,
+            generator=eval_torch_rng,
         )
         z_cmd = z_tau + dz_tau
 
@@ -680,7 +681,6 @@ def evaluate_phase1(
 ) -> dict[str, float]:
     returns = []
     arr_errs = []
-    skill_det = env_spec["action_type"] != "discrete"
     for i in range(int(num_episodes)):
         ep = rollout_strategy_episode(
             eval_env,
@@ -694,8 +694,8 @@ def evaluate_phase1(
             r_k=r_k,
             gamma=gamma,
             dial_profile="eval",
-            deterministic=True,
-            skill_deterministic=skill_det,
+            deterministic=False,
+            skill_deterministic=False,
             eval_seed=int(base_seed + i),
         )
         returns.append(ep.total_return)
@@ -749,8 +749,8 @@ def evaluate_phase1_fresh(
     1. Primary deployment eval (`eval_mean`, used for `best.pt`):
        Synthesize `eval_candidates` fresh policies (50% `exploit`, 50% `safe-feasible`),
        pick top-1 via conservative Critic + Feasibility score on recent replay states,
-       and evaluate that policy for `num_episodes` fixed-seed episodes (deterministic Strategy;
-       deterministic continuous Skill, reproducible categorical Skill for discrete envs matching main).
+       and evaluate that policy for `num_episodes` fixed-seed episodes (reproducible stochastic
+       Strategy and stochastic Skill matching training rollouts).
     2. Secondary generator consistency check (`eval_gen_*`):
        Evaluate `eval_gen_policies` fresh `eval_gen_dial` policies x `eval_gen_episodes`
        episodes each (default 4 x 4 = 16 eps) to track raw Architect quality & `pol_std`.
@@ -777,14 +777,16 @@ def evaluate_phase1_fresh(
         )
         M = z_eval.shape[0]
         z_rep = z_eval.unsqueeze(0).expand(k_cand, M, -1)
-        mu_dz, _ = batched_strategy_dist(cands, strategy_spec, z_rep, r_k=r_k)
-        q_mean, q_std = critic.forward_mean_std(cands, z_rep, mu_dz, use_target=False)
+        mu_dz, sig_dz = batched_strategy_dist(cands, strategy_spec, z_rep, r_k=r_k)
+        eps_dz = torch.randn(mu_dz.shape, dtype=mu_dz.dtype, device=dev, generator=gen_rng)
+        dz_eval = mu_dz + sig_dz * eps_dz
+        q_mean, q_std = critic.forward_mean_std(cands, z_rep, dz_eval, use_target=False)
         q_m = q_mean.mean(dim=-1)
         q_s = q_std.mean(dim=-1)
         score = q_m - 0.25 * q_s
         if float(eval_skill_pen) != 0.0:
             z_flat = z_rep.reshape(k_cand * M, -1)
-            dz_flat = mu_dz.reshape(k_cand * M, -1)
+            dz_flat = dz_eval.reshape(k_cand * M, -1)
             mu_f, _ = feas.predict_mean_std(z_flat, z_flat + dz_flat)
             mu_skill = mu_f.view(k_cand, M).mean(dim=-1) / max(float(r_k), 1e-3)
             q_scale = torch.clamp(
@@ -816,7 +818,6 @@ def evaluate_phase1_fresh(
 
     n_gen_pol = int(eval_gen_policies)
     n_gen_ep = int(eval_gen_episodes)
-    skill_det = env_spec["action_type"] != "discrete"
     if n_gen_pol > 0 and n_gen_ep > 0:
         gen_did = DIAL_NAME_TO_PROFILE.get(eval_gen_dial, DIAL_NAME_TO_PROFILE["exploit"]).index
         gen_fps = architect.sample_strategies([gen_did] * n_gen_pol, device=dev, rng=gen_rng).detach().cpu()
@@ -838,8 +839,8 @@ def evaluate_phase1_fresh(
                     r_k=r_k,
                     gamma=gamma,
                     dial_profile="eval_gen",
-                    deterministic=True,
-                    skill_deterministic=skill_det,
+                    deterministic=False,
+                    skill_deterministic=False,
                     eval_seed=int(base_seed + ep_idx),
                 )
                 p_rets.append(ep.total_return)
@@ -945,6 +946,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--critic-rank-weight", type=float, default=1.0)
     p.add_argument("--critic-td-lcb-beta", type=float, default=0.5)
     p.add_argument("--critic-bootstrap-prob", type=float, default=0.85)
+    p.add_argument("--critic-use-dz", action="store_true", default=False, help="Legacy Q(theta_S, z, dz) Critic head (default False = pure V(theta_S, z))")
+    p.add_argument("--no-critic-use-dz", action="store_false", dest="critic_use_dz")
     p.add_argument("--gamma", type=float, default=1.0, help="Reward discount factor (1.0 = undiscounted full-episode return, matching main)")
     p.add_argument("--skill-gamma", type=float, default=0.95, help="Geometric step weighting gamma^Delta for Skill Layer WGCSL hindsight only")
 
@@ -1127,6 +1130,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
         q_hidden_dim=args.critic_q_hidden,
         critic_arch="hier_gt",
         r_k=args.r_k,
+        use_dz=bool(getattr(args, "critic_use_dz", False)),
     ).to(device)
 
     architect = StrategyArchitect(

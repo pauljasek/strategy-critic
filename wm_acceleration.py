@@ -311,13 +311,14 @@ def rehearse_strategies_micro(
 
     for hm in range(H_m):
         z_bm = z_cur.view(B, M, -1)
-        dz_bm, _ = batched_strategy_dist(theta_s, strategy_spec, z_bm, r_k=r_k)
+        mu_bm, sig_bm = batched_strategy_dist(theta_s, strategy_spec, z_bm, r_k=r_k)
+        dz_bm = mu_bm + sig_bm * torch.randn_like(mu_bm)
         if hm == 0:
             dz0_out = dz_bm
         z_cmd = (z_bm + dz_bm).reshape(B * M, -1)
 
         for _ in range(int(macro_k)):
-            a_out = skill.act(z_cur, z_cmd, deterministic=True)
+            a_out = skill.act(z_cur, z_cmd, deterministic=False)
             if skill.action_type == "discrete":
                 a_vec = F.one_hot(a_out, num_classes=skill.action_dim).to(dtype)
             else:
@@ -332,7 +333,11 @@ def rehearse_strategies_micro(
         z_traj_list.append(z_cur.view(B, M, -1))
 
     z_term = z_cur.view(B, M, -1)
-    dz_term, _ = batched_strategy_dist(theta_s, strategy_spec, z_term, r_k=r_k)
+    if getattr(critic, "use_dz", True):
+        mu_term, sig_term = batched_strategy_dist(theta_s, strategy_spec, z_term, r_k=r_k)
+        dz_term = mu_term + sig_term * torch.randn_like(mu_term)
+    else:
+        dz_term = None
     q_term, sigma_q_term = critic.forward_mean_std(theta_s, z_term, dz_term, use_target=False)
     g_hat = g_acc.view(B, M) + disc_alive.view(B, M) * q_term
 
@@ -360,12 +365,14 @@ def rehearse_strategies_wm_skill(
     r_k: float = 4.0,
     gamma: float = 1.0,
     discrete_temp: float = 1.0,
+    stochastic: bool = True,
 ) -> dict[str, torch.Tensor]:
-    """Differentiable closed-loop MoP-JEPA rehearsal: Strategy S -> Skill pi_theta -> MoP-JEPA -> Q.
+    """Differentiable stochastic closed-loop MoP-JEPA rehearsal: Strategy S -> Skill pi_theta -> MoP-JEPA -> V/Q.
 
     Freezes `wm`, `skill`, and `critic` parameters so gradients flow STRICTLY into `theta_s`
     along the exact causal physics Jacobian d(r_hat, z_next)/da * da/d(Delta z) * d(Delta z)/d(theta_s).
-    Eliminates 48D nullspace exploitation by construction without forced dimensionality reduction.
+    When `stochastic=True` (default), both Strategy S and Skill pi_theta use reparameterized
+    stochastic sampling so the Architect directly feels Skill uncertainty (`log_std` / entropy).
     """
     B = theta_s.shape[0]
     M = z0.shape[0]
@@ -396,13 +403,16 @@ def rehearse_strategies_wm_skill(
 
         for hm in range(H_m):
             z_bm = z_cur.view(B, M, -1)
-            dz_bm, _ = batched_strategy_dist(theta_s, strategy_spec, z_bm, r_k=r_k)
+            mu_bm, sig_bm = batched_strategy_dist(theta_s, strategy_spec, z_bm, r_k=r_k)
+            dz_bm = (mu_bm + sig_bm * torch.randn_like(mu_bm)) if stochastic else mu_bm
             if hm == 0:
                 dz0_out = dz_bm
             z_cmd = (z_bm + dz_bm).reshape(B * M, -1)
 
             for _ in range(max(1, int(macro_k))):
-                a_vec = skill.differentiable_action(z_cur, z_cmd, discrete_temp=discrete_temp)
+                a_vec = skill.differentiable_action(
+                    z_cur, z_cmd, discrete_temp=discrete_temp, stochastic=stochastic
+                )
                 e_cur, h_cur, z_cur, r_hat, c_hat, wm_unc = wm.imagine_step_full(
                     e_cur, h_cur, z_cur, a_vec, mode_sampling="soft", detach_gru_action=True
                 )
@@ -413,7 +423,11 @@ def rehearse_strategies_wm_skill(
             z_traj_list.append(z_cur.view(B, M, -1))
 
         z_term = z_cur.view(B, M, -1)
-        dz_term, _ = batched_strategy_dist(theta_s, strategy_spec, z_term, r_k=r_k)
+        if getattr(critic, "use_dz", True):
+            mu_term, sig_term = batched_strategy_dist(theta_s, strategy_spec, z_term, r_k=r_k)
+            dz_term = (mu_term + sig_term * torch.randn_like(mu_term)) if stochastic else mu_term
+        else:
+            dz_term = None
         q_term, sigma_q_term = critic.forward_mean_std(theta_s, z_term, dz_term, use_target=False)
         g_hat = g_acc.view(B, M) + disc_alive.view(B, M) * q_term
     finally:

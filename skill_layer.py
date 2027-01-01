@@ -123,19 +123,30 @@ class SkillController(nn.Module):
         z_goal: torch.Tensor,
         *,
         discrete_temp: float = 1.0,
+        stochastic: bool = True,
     ) -> torch.Tensor:
         """Differentiable action vector `[..., action_dim]` for closed-loop WM imagination.
 
-        - Continuous: deterministic `mean` in [-1, 1] with exact gradient w.r.t. `(z_t, z_goal)`.
-        - Discrete:   straight-through softmax one-hot (`one_hot - probs.detach() + probs`),
-                      feeding exact one-hot vectors into MoP-JEPA in the forward pass while
-                      propagating smooth analytical softmax gradients in the backward pass.
+        When `stochastic=True` (default):
+        - Continuous: reparameterized sample `clamp(mean + exp(log_std) * eps, -1, 1)` matching
+          real stochastic execution so the Architect directly feels Skill uncertainty (`log_std`).
+        - Discrete:   straight-through Gumbel-Softmax one-hot sample from `softmax(logits)`,
+          matching real stochastic categorical execution with smooth backward gradients.
+        When `stochastic=False`:
+        - Continuous: deterministic `mean` in [-1, 1].
+        - Discrete:   straight-through `argmax` one-hot with softmax backward gradient.
         """
         if self.action_type == "continuous":
-            mean, _ = self.distribution_params(z_t, z_goal)
-            return mean
+            mean, log_std = self.distribution_params(z_t, z_goal)
+            if not stochastic:
+                return mean
+            eps = torch.randn_like(mean)
+            return torch.clamp(mean + torch.exp(log_std) * eps, -1.0, 1.0)
         (logits,) = self.distribution_params(z_t, z_goal)
-        probs = F.softmax(logits / max(float(discrete_temp), 1e-3), dim=-1)
+        tau = max(float(discrete_temp), 1e-3)
+        if stochastic:
+            return F.gumbel_softmax(logits, tau=tau, hard=True, dim=-1)
+        probs = F.softmax(logits / tau, dim=-1)
         idx = logits.argmax(dim=-1)
         one_hot = F.one_hot(idx, num_classes=self.action_dim).to(logits.dtype)
         return one_hot - probs.detach() + probs

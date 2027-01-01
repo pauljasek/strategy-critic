@@ -174,6 +174,7 @@ def sample_strategy_displacement(
     *,
     r_k: float = 2.0,
     deterministic: bool = False,
+    generator: torch.Generator | None = None,
 ) -> torch.Tensor:
     """Evaluate a single strategy S on state z_t ([d_z] or [1, d_z]) -> Delta z_t ([d_z])."""
     fp = flat_params.unsqueeze(0) if flat_params.ndim == 1 else flat_params
@@ -182,7 +183,11 @@ def sample_strategy_displacement(
     if deterministic:
         dz = mu[0, 0]
     else:
-        dz = mu[0, 0] + sigma[0, 0] * torch.randn_like(mu[0, 0])
+        if generator is not None:
+            eps = torch.randn(mu[0, 0].shape, dtype=mu.dtype, device=mu.device, generator=generator)
+        else:
+            eps = torch.randn_like(mu[0, 0])
+        dz = mu[0, 0] + sigma[0, 0] * eps
     return dz
 
 
@@ -215,25 +220,29 @@ def sample_random_strategy_params(
 
 
 # ---------------------------------------------------------------------------
-# Node 3: Plain Scalar Raw-Weight Graph Transformer Strategy Critic Ensemble (Q)
+# Node 3: Plain Scalar Raw-Weight Graph Transformer Strategy Critic Ensemble (V/Q)
 # ---------------------------------------------------------------------------
 
 
 class PlainScalarQHead(nn.Module):
-    """Unbounded plain scalar Q_m(z_tau, Delta z_tau, readout(S)) head.
+    """Unbounded plain scalar V_m(z_tau, readout(S)) or legacy Q_m(z_tau, Delta z_tau, readout(S)) head.
 
     Strictly plain scalar output in R (no PopArt, no symlog two-hot, no +/-12 clamp).
+    Default `use_dz=False` predicts pure Strategy Value V(theta_S, z) to eliminate spurious
+    `||Delta z||` magnitude shortcuts while relying on the GT weight encoder + WM physics Jacobian.
     """
 
-    def __init__(self, readout_dim: int, d_z: int, hidden_dim: int = 128):
+    def __init__(self, readout_dim: int, d_z: int, hidden_dim: int = 128, *, use_dz: bool = False):
         super().__init__()
+        self.use_dz = bool(use_dz)
         self.policy_proj = nn.Sequential(
             nn.Linear(readout_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
             nn.SiLU(),
         )
+        sa_in_dim = 2 * d_z if self.use_dz else d_z
         self.sa_proj = nn.Sequential(
-            nn.Linear(2 * d_z, hidden_dim),
+            nn.Linear(sa_in_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
             nn.SiLU(),
         )
@@ -246,17 +255,24 @@ class PlainScalarQHead(nn.Module):
             nn.Linear(hidden_dim // 2, 1),
         )
 
-    def forward(self, readout: torch.Tensor, z: torch.Tensor, dz: torch.Tensor) -> torch.Tensor:
-        """Compute scalar Q [B, M] given readout [B, D_ro], z [B, M, d_z], dz [B, M, d_z]."""
+    def forward(
+        self, readout: torch.Tensor, z: torch.Tensor, dz: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """Compute scalar V/Q [B, M] given readout [B, D_ro], z [B, M, d_z], optional dz [B, M, d_z]."""
         B, M, _ = z.shape
         z_pol = self.policy_proj(readout).unsqueeze(1).expand(B, M, -1)
-        z_sa = self.sa_proj(torch.cat([z, dz], dim=-1))
+        if self.use_dz:
+            if dz is None:
+                raise ValueError("PlainScalarQHead(use_dz=True) requires `dz`.")
+            z_sa = self.sa_proj(torch.cat([z, dz], dim=-1))
+        else:
+            z_sa = self.sa_proj(z)
         h = torch.cat([z_pol, z_sa, z_pol * z_sa], dim=-1)
         return self.fusion(h).squeeze(-1)
 
 
 class PlainScalarGTCriticMember(nn.Module):
-    """Single ensemble member: v1 raw-weight Graph Transformer encoder + plain scalar Q head."""
+    """Single ensemble member: v1 raw-weight Graph Transformer encoder + plain scalar V/Q head."""
 
     def __init__(
         self,
@@ -268,8 +284,10 @@ class PlainScalarGTCriticMember(nn.Module):
         num_heads: int = 4,
         q_hidden_dim: int = 128,
         critic_arch: str = "hier_gt",
+        use_dz: bool = False,
     ):
         super().__init__()
+        self.use_dz = bool(use_dz)
         # Reuse original v1's empirically validated raw-weight Graph Transformer encoder
         # (permutation-invariant over hidden neurons of S, zero behavioral probe encoders).
         self.gt_encoder = StrategyCriticModel(
@@ -298,6 +316,7 @@ class PlainScalarGTCriticMember(nn.Module):
             readout_dim=self.gt_encoder.readout_dim,
             d_z=int(d_z),
             hidden_dim=int(q_hidden_dim),
+            use_dz=self.use_dz,
         )
 
     def encode_strategy(self, flat_params: torch.Tensor) -> torch.Tensor:
@@ -307,17 +326,18 @@ class PlainScalarGTCriticMember(nn.Module):
         self,
         flat_params: torch.Tensor,
         z: torch.Tensor,
-        dz: torch.Tensor,
+        dz: torch.Tensor | None = None,
     ) -> torch.Tensor:
         ro = self.encode_strategy(flat_params)
         return self.q_head(ro, z, dz)
 
 
 class Phase1StrategyCriticEnsemble(nn.Module):
-    """Node 3: Plain Scalar k-Step Graph Transformer Strategy Critic Ensemble Q(z_tau, Delta z_tau, S).
+    """Node 3: Plain Scalar k-Step Graph Transformer Strategy Value Critic Ensemble V(z_tau, S)
+    (or legacy Q(z_tau, Delta z_tau, S) when `use_dz=True`).
 
     Operates directly on the raw 2-layer MLP weights of S.
-    Provides ensemble mean Q_mean, epistemic disagreement sigma_Q, EMA target ensemble, and
+    Provides ensemble mean V_mean, epistemic disagreement sigma_Q, EMA target ensemble, and
     standard off-policy k-step discounted reward TD backups.
     """
 
@@ -333,12 +353,14 @@ class Phase1StrategyCriticEnsemble(nn.Module):
         q_hidden_dim: int = 128,
         critic_arch: str = "hier_gt",
         r_k: float = 2.0,
+        use_dz: bool = False,
     ):
         super().__init__()
         self.graph_spec = graph_spec
         self.d_z = int(d_z)
         self.num_members = max(2, int(num_members))
         self.r_k = float(r_k)
+        self.use_dz = bool(use_dz)
 
         self.members = nn.ModuleList(
             [
@@ -350,6 +372,7 @@ class Phase1StrategyCriticEnsemble(nn.Module):
                     num_heads=num_heads,
                     q_hidden_dim=q_hidden_dim,
                     critic_arch=critic_arch,
+                    use_dz=self.use_dz,
                 )
                 for _ in range(self.num_members)
             ]
@@ -393,18 +416,20 @@ class Phase1StrategyCriticEnsemble(nn.Module):
             for po, pt in zip(online.parameters(), target.parameters()):
                 pt.data.mul_(1.0 - tau).add_(po.data, alpha=tau)
 
-    def _norm_dz(self, dz: torch.Tensor) -> torch.Tensor:
+    def _norm_dz(self, dz: torch.Tensor | None) -> torch.Tensor | None:
+        if not self.use_dz or dz is None:
+            return None
         return dz / max(float(self.r_k), 1e-3)
 
     def forward_all_norm(
         self,
         flat_params: torch.Tensor,
         z: torch.Tensor,
-        dz: torch.Tensor,
+        dz: torch.Tensor | None = None,
         *,
         use_target: bool = False,
     ) -> torch.Tensor:
-        """Return standardized Q predictions `[B, M, E]` across all E ensemble members."""
+        """Return standardized V/Q predictions `[B, M, E]` across all E ensemble members."""
         nets = self.target_members if use_target else self.members
         dz_n = self._norm_dz(dz)
         qs = [net(flat_params, z, dz_n) for net in nets]
@@ -414,11 +439,11 @@ class Phase1StrategyCriticEnsemble(nn.Module):
         self,
         flat_params: torch.Tensor,
         z: torch.Tensor,
-        dz: torch.Tensor,
+        dz: torch.Tensor | None = None,
         *,
         use_target: bool = False,
     ) -> torch.Tensor:
-        """Return plain raw scalar Q predictions `[B, M, E]` across all E ensemble members."""
+        """Return plain raw scalar V/Q predictions `[B, M, E]` across all E ensemble members."""
         return self.denormalize_return(
             self.forward_all_norm(flat_params, z, dz, use_target=use_target)
         )
@@ -427,11 +452,11 @@ class Phase1StrategyCriticEnsemble(nn.Module):
         self,
         readouts: Sequence[torch.Tensor],
         z: torch.Tensor,
-        dz: torch.Tensor,
+        dz: torch.Tensor | None = None,
         *,
         use_target: bool = False,
     ) -> torch.Tensor:
-        """Fast raw scalar Q predictions `[B, M, E]` using pre-encoded GT strategy readouts."""
+        """Fast raw scalar V/Q predictions `[B, M, E]` using pre-encoded GT strategy readouts."""
         nets = self.target_members if use_target else self.members
         dz_n = self._norm_dz(dz)
         qs = [net.q_head(ro, z, dz_n) for net, ro in zip(nets, readouts)]
@@ -441,11 +466,11 @@ class Phase1StrategyCriticEnsemble(nn.Module):
         self,
         flat_params: torch.Tensor,
         z: torch.Tensor,
-        dz: torch.Tensor,
+        dz: torch.Tensor | None = None,
         *,
         use_target: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return `(q_mean [B, M], sigma_Q [B, M])` in plain raw return units (differentiable)."""
+        """Return `(v_mean [B, M], sigma_Q [B, M])` in plain raw return units (differentiable)."""
         q_all = self.forward_all(flat_params, z, dz, use_target=use_target)
         q_mean = q_all.mean(dim=-1)
         q_std = torch.sqrt(q_all.var(dim=-1, unbiased=False) + 1e-6)
@@ -455,7 +480,7 @@ class Phase1StrategyCriticEnsemble(nn.Module):
         self,
         flat_params: torch.Tensor,
         z_tau: torch.Tensor,
-        dz_tau: torch.Tensor,
+        dz_tau: torch.Tensor | None,
         r_k: torch.Tensor,
         z_next: torch.Tensor,
         done: torch.Tensor,
@@ -500,17 +525,18 @@ class Phase1StrategyCriticEnsemble(nn.Module):
         # 2. Initial-state Huber + scale-invariant pairwise RankNet across B distinct strategies
         init_loss = torch.tensor(0.0, device=device)
         init_rank_val = 0.0
+        has_init_inputs = (init_z is not None) and (not self.use_dz or init_dz is not None)
         if (
             init_weight > 0.0
-            and init_z is not None
-            and init_dz is not None
+            and has_init_inputs
             and init_rtg is not None
             and init_rtg.numel() >= 2
         ):
             init_dz_n = self._norm_dz(init_dz)
+            init_dz_in = init_dz_n.unsqueeze(1) if init_dz_n is not None else None
             q_init_norm = torch.stack(
                 [
-                    net.q_head(ro, init_z.unsqueeze(1), init_dz_n.unsqueeze(1)).squeeze(1)
+                    net.q_head(ro, init_z.unsqueeze(1), init_dz_in).squeeze(1)
                     for net, ro in zip(self.members, online_readouts)
                 ],
                 dim=-1,
@@ -542,8 +568,12 @@ class Phase1StrategyCriticEnsemble(nn.Module):
         td_loss_term = torch.tensor(0.0, device=device)
         eff_td_w = float(td_weight) if (rtg is not None) else 1.0
         with torch.no_grad():
-            mu_next, _ = batched_strategy_dist(flat_params, self.graph_spec, z_next, r_k=self.r_k)
-            q_next_raw = self.forward_all(flat_params, z_next, mu_next, use_target=True)  # [B, M, E]
+            if self.use_dz:
+                mu_next, sig_next = batched_strategy_dist(flat_params, self.graph_spec, z_next, r_k=self.r_k)
+                dz_next_td = mu_next + sig_next * torch.randn_like(mu_next)
+            else:
+                dz_next_td = None
+            q_next_raw = self.forward_all(flat_params, z_next, dz_next_td, use_target=True)  # [B, M, E]
             qn_mean = q_next_raw.mean(dim=-1)
             qn_std = (
                 torch.sqrt(q_next_raw.var(dim=-1, unbiased=False) + 1e-6)

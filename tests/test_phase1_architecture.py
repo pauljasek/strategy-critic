@@ -942,21 +942,39 @@ def test_v19_wm_skill_closed_loop_rehearsal_and_end_to_end(tmp_path):
             hidden_dim=32,
         )
 
-        # 1. SkillController.differentiable_action forward semantics + backward grad
-        z_in = torch.randn(5, d_z)
-        z_goal = (z_in + 0.5 * torch.randn(5, d_z)).detach().requires_grad_(True)
-        a_diff = skill.differentiable_action(z_in, z_goal, discrete_temp=1.0)
-        assert a_diff.shape == (5, action_dim)
+        # 1. SkillController.differentiable_action stochastic (default) + deterministic semantics & grad
+        z_in = torch.randn(12, d_z)
+        z_goal = (z_in + 0.5 * torch.randn(12, d_z)).detach().requires_grad_(True)
+        a_diff_1 = skill.differentiable_action(z_in, z_goal, discrete_temp=1.0)
+        a_diff_2 = skill.differentiable_action(z_in, z_goal, discrete_temp=1.0)
+        assert a_diff_1.shape == (12, action_dim)
+        # Stochastic by default: two independent draws must differ
+        assert not torch.allclose(a_diff_1, a_diff_2)
         if action_type == "discrete":
             # Forward values must be exact one-hot vectors
-            assert torch.allclose(a_diff.sum(dim=-1), torch.ones(5))
-            assert torch.all((a_diff == 0.0) | (a_diff == 1.0))
+            assert torch.allclose(a_diff_1.sum(dim=-1), torch.ones(12))
+            assert torch.all((a_diff_1 == 0.0) | (a_diff_1 == 1.0))
         else:
+            assert torch.all((a_diff_1 >= -1.0) & (a_diff_1 <= 1.0))
             with torch.no_grad():
                 a_det = skill.act(z_in, z_goal, deterministic=True)
-            assert torch.allclose(a_diff, a_det, atol=1e-6)
-        (a_diff * torch.randn_like(a_diff)).sum().backward()
+                a_diff_det = skill.differentiable_action(z_in, z_goal, stochastic=False)
+            assert torch.allclose(a_diff_det, a_det, atol=1e-6)
+        (a_diff_1 * torch.randn_like(a_diff_1)).sum().backward()
         assert z_goal.grad is not None and float(z_goal.grad.norm().item()) > 1e-6
+
+        # 1b. Pure Value Critic V(theta_S, z) must be strictly invariant to ||dz|| scaling (zero magnitude hack!)
+        assert not critic.use_dz
+        with torch.no_grad():
+            fp_v = sample_random_strategy_params(spec).unsqueeze(0)
+            z_v = torch.randn(1, 5, d_z)
+            dz_small = 0.1 * torch.randn(1, 5, d_z)
+            dz_huge = 100.0 * dz_small
+            v1, s1 = critic.forward_mean_std(fp_v, z_v, dz_small)
+            v2, s2 = critic.forward_mean_std(fp_v, z_v, dz_huge)
+            v3, s3 = critic.forward_mean_std(fp_v, z_v, None)
+            assert torch.allclose(v1, v2, atol=1e-6) and torch.allclose(v1, v3, atol=1e-6)
+            assert torch.allclose(s1, s2, atol=1e-6) and torch.allclose(s1, s3, atol=1e-6)
 
         # 2. Closed-loop S -> Skill -> MoP-JEPA -> Q rehearsal loss & strict gradient isolation
         for mod in (wm, skill, critic, feas, architect):
