@@ -323,7 +323,7 @@ def rollout_strategy_episode(
 
     h_prev = wm.init_hidden(batch_size=1, device=device)
     a_prev_vec = torch.zeros(1, action_dim, device=device, dtype=torch.float32)
-    z_t, h_t, e_t = wm.step_belief(
+    z_t, h_t, _ = wm.step_belief(
         torch.from_numpy(obs).unsqueeze(0).to(device),
         a_prev_vec,
         h_prev,
@@ -331,7 +331,6 @@ def rollout_strategy_episode(
         use_ema=True,
     )
     z_cur = z_t[0]
-    e_cur = e_t[0]
 
     obs_list = [obs.copy()]
     z_list = [z_cur.cpu().numpy().astype(np.float32)]
@@ -347,33 +346,17 @@ def rollout_strategy_episode(
     terminated = False
     truncated = False
 
-    from phase1_strategy import compute_wm_zero_action_drift
-
     while not (terminated or truncated):
-        # Macro step start: Strategy S emits control residual dz_ctrl around zero-action WM drift
-        # z_cmd = z_tau + dz_drift(z_tau) + dz_ctrl
+        # Macro step start: Strategy S emits displacement Delta z_tau -> z'_cmd = z_tau + Delta z_tau
         z_tau = z_cur.clone()
-        e_tau = e_cur.clone()
-        h_tau = h_t.clone()
-        dz_ctrl = sample_strategy_displacement(
+        dz_tau = sample_strategy_displacement(
             strat_fp,
             strategy_spec,
             z_tau,
             r_k=r_k,
             deterministic=deterministic,
         )
-        if not use_random_actions:
-            dz_drift = compute_wm_zero_action_drift(
-                z_tau.unsqueeze(0),
-                wm,
-                e_tau.unsqueeze(0),
-                h_tau,
-                macro_k=macro_k,
-            )[0]
-        else:
-            dz_drift = torch.zeros_like(z_tau)
-        dz_total_cmd = dz_drift + dz_ctrl
-        z_cmd = z_tau + dz_total_cmd
+        z_cmd = z_tau + dz_tau
 
         r_k_acc = 0.0
         gamma_pow = 1.0
@@ -421,7 +404,7 @@ def rollout_strategy_episode(
             steps_taken += 1
 
             a_vec_t = torch.from_numpy(a_vec).unsqueeze(0).to(device)
-            z_next_t, h_t, e_next_t = wm.step_belief(
+            z_next_t, h_t, _ = wm.step_belief(
                 torch.from_numpy(next_obs).unsqueeze(0).to(device),
                 a_vec_t,
                 h_t,
@@ -429,7 +412,6 @@ def rollout_strategy_episode(
                 use_ema=True,
             )
             z_cur = z_next_t[0]
-            e_cur = e_next_t[0]
 
             obs_list.append(next_obs.copy())
             z_list.append(z_cur.cpu().numpy().astype(np.float32))
@@ -445,22 +427,14 @@ def rollout_strategy_episode(
         if not use_random_actions:
             arr_dist = float(torch.linalg.vector_norm(z_cur - z_cmd, ord=2).item())
             dz_real = z_cur - z_tau
-            dz_real_ctrl = dz_real - dz_drift
-            cn_tot = float(torch.linalg.vector_norm(dz_total_cmd, ord=2).item())
-            rn_tot = float(torch.linalg.vector_norm(dz_real, ord=2).item())
+            cn = float(torch.linalg.vector_norm(dz_tau, ord=2).item())
+            rn = float(torch.linalg.vector_norm(dz_real, ord=2).item())
             dir_cos = (
-                float(torch.dot(dz_total_cmd, dz_real).item() / (cn_tot * rn_tot + 1e-8))
-                if (cn_tot > 1e-6 and rn_tot > 1e-6)
+                float(torch.dot(dz_tau, dz_real).item() / (cn * rn + 1e-8))
+                if (cn > 1e-6 and rn > 1e-6)
                 else 0.0
             )
-            cn_ctrl = float(torch.linalg.vector_norm(dz_ctrl, ord=2).item())
-            rn_ctrl = float(torch.linalg.vector_norm(dz_real_ctrl, ord=2).item())
-            ctrl_cos = (
-                float(torch.dot(dz_ctrl, dz_real_ctrl).item() / (cn_ctrl * rn_ctrl + 1e-8))
-                if (cn_ctrl > 1e-6 and rn_ctrl > 1e-6)
-                else 0.0
-            )
-            cmd_sat = 1.0 if cn_ctrl > 4.0 * float(r_k) else 0.0
+            cmd_sat = 1.0 if cn > 4.0 * float(r_k) else 0.0
             attempts.append(
                 CommandedAttempt(
                     z_start=z_tau.cpu().numpy().astype(np.float32),
@@ -469,17 +443,15 @@ def rollout_strategy_episode(
                     dial_profile=dial_profile,
                     dir_cos=dir_cos,
                     cmd_sat=cmd_sat,
-                    dz_ctrl=dz_ctrl.cpu().numpy().astype(np.float32),
-                    ctrl_cos=ctrl_cos,
                 )
             )
-        # Record k-step macro-transition for Strategy Critic Q (stores pure control residual dz_ctrl)
+        # Record k-step macro-transition for Strategy Critic Q
         if strategy_id >= 0:
             mt_done = 1.0 if ((terminated or truncated) if float(gamma) >= 1.0 - 1e-9 else terminated) else 0.0
             macro_transitions.append(
                 MacroTransition(
                     z_tau=z_tau.cpu().numpy().astype(np.float32),
-                    dz_tau=dz_ctrl.cpu().numpy().astype(np.float32),
+                    dz_tau=dz_tau.cpu().numpy().astype(np.float32),
                     r_k=float(r_k_acc),
                     z_next=z_cur.cpu().numpy().astype(np.float32),
                     done=mt_done,
@@ -1291,7 +1263,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                 buffer.refresh_latents(wm, device=device)
                 wm_frozen = True
 
-            # Scale-free auto-calibration of r_ctrl (Strategy/Critic/Feas) and r_skill (Skill IDM) after Stage 0
+            # Scale-free auto-calibration of r_k to empirical p90(||z_{t+k} - z_t||_2) after Stage 0
             if stage >= 1 and getattr(args, "auto_r_k", True) and not r_k_calibrated:
                 k_step = max(1, int(args.macro_k))
                 dk_list = [
@@ -1301,43 +1273,19 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                 ]
                 if dk_list:
                     dk_all = np.concatenate(dk_list, axis=0)
-                    r_total_auto = float(np.clip(np.percentile(dk_all, 90), 0.1, 10.0))
-                    # Calibrate control-residual scale r_ctrl = p90(||dz_real - dz_drift||_2)
-                    from phase1_strategy import compute_wm_zero_action_drift
-
-                    n_cal = min(1024, max(64, int(dk_all.size)))
-                    cal_anc = buffer.sample_recent_wm_anchors(
-                        wm,
-                        n_cal,
-                        np_rng,
-                        recency_episodes=max(1, buffer.num_episodes),
-                        macro_k=k_step,
-                        device=device,
-                    )
-                    with torch.no_grad():
-                        cal_drift = compute_wm_zero_action_drift(
-                            cal_anc["z"], wm, cal_anc["e"], cal_anc["h"], macro_k=k_step
-                        )
-                        cal_ctrl_norms = (
-                            torch.linalg.vector_norm(cal_anc["dz_real"] - cal_drift, ord=2, dim=-1)
-                            .cpu()
-                            .numpy()
-                        )
-                    r_ctrl_auto = float(np.clip(np.percentile(cal_ctrl_norms, 90), 0.05, 10.0))
-                    args.r_k = r_ctrl_auto
-                    args.r_max = r_ctrl_auto
-                    args.r_skill = r_total_auto
+                    r_k_auto = float(np.clip(np.percentile(dk_all, 90), 0.1, 10.0))
+                    args.r_k = r_k_auto
+                    args.r_max = r_k_auto
                     config_dict["r_k"] = args.r_k
                     config_dict["r_max"] = args.r_max
-                    config_dict["r_skill"] = args.r_skill
                     critic.r_k = args.r_k
-                    skill.r_max = r_total_auto
-                    feas.r_max = r_ctrl_auto
+                    skill.r_max = args.r_max
+                    feas.r_max = args.r_max
                     if jumpy is not None:
-                        jumpy.r_max = r_ctrl_auto
+                        jumpy.r_max = args.r_max
                     print(
-                        f"[Phase1] Auto-calibrated r_ctrl={args.r_k:.2f}, r_skill={r_total_auto:.2f} "
-                        f"(from real {k_step}-step control/total p90 over {len(cal_ctrl_norms)}/{len(dk_all)} transitions)",
+                        f"[Phase1] Auto-calibrated r_k={args.r_k:.2f}, r_scale={args.r_max:.2f} "
+                        f"(from real {k_step}-step latent p90 over {len(dk_all)} transitions)",
                         flush=True,
                     )
                 r_k_calibrated = True
@@ -1485,12 +1433,12 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
 
                 q0_b, _ = critic.forward_mean_std(all_fps, z0_b, dz0_b)  # [B_p, 1]
                 pred_q0_list = q0_b.squeeze(-1).cpu().tolist()
-                # s_dz_all is already the drift-centered control residual emitted by Strategy S(z)
                 s_dz_all, _ = batched_strategy_dist(all_fps, strategy_spec, shared_z, r_k=args.r_k)  # [B_p, M_s, d_z]
                 shared_drift = compute_wm_zero_action_drift(
                     shared_z, wm, shared_anc["e"], shared_anc["h"], macro_k=args.macro_k
                 ).unsqueeze(0)  # [1, M_s, d_z]
-                u_all = s_dz_all / torch.sqrt(s_dz_all.pow(2).sum(dim=-1, keepdim=True) + 1e-6)
+                s_dz_eff = s_dz_all - shared_drift
+                u_all = s_dz_eff / torch.sqrt(s_dz_eff.pow(2).sum(dim=-1, keepdim=True) + 1e-6)
                 ref_params_t = elite_params_t
                 ref_idx: list[int] | None = None
                 if ref_params_t is None:
@@ -1500,7 +1448,8 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                 if ref_params_t is not None and ref_params_t.shape[0] > 0:
                     e_z = shared_z.unsqueeze(0).expand(ref_params_t.shape[0], -1, -1)
                     ref_dz_shared, _ = batched_strategy_dist(ref_params_t, strategy_spec, e_z, r_k=args.r_k)
-                    u_ref = ref_dz_shared / torch.sqrt(ref_dz_shared.pow(2).sum(dim=-1, keepdim=True) + 1e-6)
+                    ref_dz_eff = ref_dz_shared - shared_drift
+                    u_ref = ref_dz_eff / torch.sqrt(ref_dz_eff.pow(2).sum(dim=-1, keepdim=True) + 1e-6)
                     cos_ref = (u_all.unsqueeze(1) * u_ref.unsqueeze(0)).sum(dim=-1).clamp(-1.0, 1.0)
                     d_el = (0.5 * (1.0 - cos_ref)).mean(dim=-1)  # [B_p, R] in [0, 1]
                     if ref_idx is not None and len(ref_idx) > 1:
@@ -1513,7 +1462,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                 # Online real executed action diversity (`act_div` in [0, 1]) across same-dial peers on shared_z
                 B_p, M_s, _ = s_dz_all.shape
                 z_rep_div = shared_z.unsqueeze(0).expand(B_p, M_s, -1).reshape(B_p * M_s, -1)
-                zc_rep_div = (shared_z.unsqueeze(0) + shared_drift + s_dz_all).reshape(B_p * M_s, -1)
+                zc_rep_div = (shared_z.unsqueeze(0) + s_dz_all).reshape(B_p * M_s, -1)
                 acts_div = skill.act(z_rep_div, zc_rep_div, deterministic=True)
                 if env_spec["action_type"] == "discrete":
                     a_bm = acts_div.view(B_p, M_s)
@@ -2135,7 +2084,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                 else float("nan")
             )
             cycle_dir_cos = float(np.mean([getattr(a, "dir_cos", 0.0) for a in cycle_atts])) if cycle_atts else float("nan")
-            cycle_ctrl_cos = float(np.mean([getattr(a, "ctrl_cos", 0.0) for a in cycle_atts])) if cycle_atts else float("nan")
+            has_ctrl_res = bool(cycle_atts and getattr(cycle_atts[0], "dz_ctrl", None) is not None)
             rec = {
                 "cycle": int(cycle),
                 "stage": int(stage),
@@ -2149,7 +2098,11 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                 "cycle_ret_max": float(np.max(cycle_rets)) if cycle_rets else float("nan"),
                 "cycle_act_div": float(cycle_act_div),
                 "cycle_dir_cos": float(cycle_dir_cos),
-                "cycle_ctrl_cos": float(cycle_ctrl_cos),
+                **(
+                    {"cycle_ctrl_cos": float(np.mean([getattr(a, "ctrl_cos", 0.0) for a in cycle_atts]))}
+                    if has_ctrl_res
+                    else {}
+                ),
                 "cycle_cmd_sat": float(cycle_cmd_sat),
                 "cycle_cmd_norm_ratio": float(cycle_cmd_norm_ratio),
                 "r_k": float(args.r_k),

@@ -241,9 +241,10 @@ class MoPJEPAWorldModel(nn.Module):
         self.res_gate = nn.Parameter(torch.full((self.d_e,), 0.25))
         self.e_post_ln = nn.LayerNorm(self.d_e)
 
-        # Decoder-free grounding heads: EP-IDM (k=1 and k=4)
-        self.idm1_head = _mlp(2 * self.d_e, [self.d_h], self.d_act)
-        self.idm4_head = _mlp(2 * self.d_e, [self.d_h], 4 * self.d_act)
+        # Delta-JEPA Latent Difference Action Decoders (LDAD): decode actions directly from latent
+        # displacements (e_{t+k} - e_t) instead of concatenated endpoints so action effects must live in Delta e.
+        self.idm1_head = _mlp(self.d_e, [self.d_h], self.d_act)
+        self.idm4_head = _mlp(self.d_e, [self.d_h], 4 * self.d_act)
 
         # Plain scalar reward & continuation heads (no PopArt / no symlog two-hot)
         self.rew_head = _mlp(self.d_e + self.d_h, [self.d_h], 1)
@@ -500,17 +501,23 @@ def compute_mop_jepa_loss(
         return total, {
             "wm_loss": float(total.item()),
             "wm_dyn": 0.0,
+            "wm_dyn_rel": 0.0,
+            "wm_cos": 0.0,
             "wm_router": 0.0,
             "wm_idm": 0.0,
+            "wm_pred_idm": 0.0,
             "wm_svreg": float(l_svreg.item()),
             "wm_coord": float(l_coord.item()),
         }
 
-    # 3. EP-IDM (k=1 and k=4)
+    # 3. Delta-JEPA Latent Difference Action Decoding (LDAD, k=1 and k=4)
+    # Decoding actions strictly from displacements (e_{t+k} - e_t) prevents endpoint shortcuts
+    # and forces different actions to produce distinguishable latent transitions.
     if lambda_idm > 0.0:
         valid_1 = (1.0 - is_first[:, 1:]) > 0.5
         if valid_1.any():
-            logits_1 = wm.idm1_head(torch.cat([e[:, :-1][valid_1], e[:, 1:][valid_1]], dim=-1))
+            de_1 = e[:, 1:][valid_1] - e[:, :-1][valid_1]
+            logits_1 = wm.idm1_head(de_1)
             tgt_1 = act[:, :-1][valid_1]
             if wm.action_type == "discrete":
                 l_idm1 = F.cross_entropy(logits_1, tgt_1.argmax(dim=-1))
@@ -530,7 +537,8 @@ def compute_mop_jepa_loss(
                 & (cont[:, 2 : T - 2] > 0.5)
             )
             if valid_4.any():
-                logits_4 = wm.idm4_head(torch.cat([e[:, :-4][valid_4], e[:, 4:][valid_4]], dim=-1))
+                de_4 = e[:, 4:][valid_4] - e[:, :-4][valid_4]
+                logits_4 = wm.idm4_head(de_4)
                 if wm.action_type == "discrete":
                     l4 = logits_4.view(-1, 4, wm.d_act)
                     t4 = torch.stack(
@@ -549,15 +557,19 @@ def compute_mop_jepa_loss(
     else:
         l_idm = zero
 
-    # 4. Hard-Assigned MoP-JEPA Multi-Step Dynamics + Plain Scalar k=1 Rew/Cont
+    # 4. Hard-Assigned MoP-JEPA Multi-Step Dynamics + Scale-Invariant Relative/Directional Loss
+    #    + Predicted-Delta LDAD + Plain Scalar k=1 Rew/Cont
     e_cur = e[:, :-1]
     h_cur = h[:, :-1]
     alive = ((1.0 - is_first[:, 1:]) > 0.5) & warm[:, :-1]
 
     dyn_acc = zero
+    dyn_rel_acc = zero
     router_acc = zero
     l_rew = zero
     l_cont = zero
+    l_pred_idm = zero
+    wm_cos_val = 0.0
     w_sum = 0.0
 
     for k in range(1, H_tr + 1):
@@ -582,30 +594,50 @@ def compute_mop_jepa_loss(
         win_err = errs.gather(-1, win_idx.unsqueeze(-1)).squeeze(-1)
         l_dyn_k = win_err[alive].mean()
 
+        win_oh = F.one_hot(win_idx, num_classes=wm.n_modes).to(e_modes.dtype)
+        e_win = (e_modes * win_oh.unsqueeze(-1)).sum(dim=-2)
+
+        # Scale-invariant relative MSE (1 - R^2) + directional cosine loss on latent delta
+        # Prevents small-step continuous envs from cheating with lazy identity copies (e_hat ~= e_t).
+        de_true = e_tgt_k[alive] - e_ema[:, :L_k][alive]
+        de_pred = e_win[alive] - e[:, :L_k][alive].detach()
+        step_var = de_true.pow(2).mean().detach().clamp(min=1e-4)
+        l_rel_mse_k = l_dyn_k / step_var
+        cos_k = F.cosine_similarity(de_pred, de_true, dim=-1, eps=1e-6)
+        l_dir_k = 0.5 * (1.0 - cos_k).mean()
+        l_dyn_rel_k = l_rel_mse_k + l_dir_k
+
         ce_raw = F.cross_entropy(
             r_logits.reshape(-1, wm.n_modes), win_idx.reshape(-1), reduction="none"
         ).view(B, L_k)
         l_router_k = ce_raw[alive].mean()
 
         if k == 1:
-            win_oh = F.one_hot(win_idx, num_classes=wm.n_modes).to(e_modes.dtype)
-            e_win = (e_modes * win_oh.unsqueeze(-1)).sum(dim=-2)
+            wm_cos_val = float(cos_k.detach().mean().item())
             rh_win = torch.cat([e_win[alive], d_cur[alive]], dim=-1)
             rew_pred = wm.rew_head(rh_win).squeeze(-1)
             l_rew = F.smooth_l1_loss(rew_pred, rew[:, :-1][alive])
             l_cont = F.binary_cross_entropy_with_logits(
                 wm.cont_head(rh_win).squeeze(-1), cont[:, :-1][alive]
             )
+            # Predicted-delta LDAD: forces the forward predictor itself to leave an action trace in de_pred
+            if lambda_idm > 0.0:
+                pred_a_logits = wm.idm1_head(de_pred)
+                a1_tgt = act[:, :-1][alive]
+                if wm.action_type == "discrete":
+                    l_pred_idm = F.cross_entropy(pred_a_logits, a1_tgt.argmax(dim=-1))
+                else:
+                    l_pred_idm = F.mse_loss(torch.tanh(pred_a_logits), a1_tgt)
 
         wk = float(gamma_wm ** (k - 1))
         dyn_acc = dyn_acc + wk * l_dyn_k
+        dyn_rel_acc = dyn_rel_acc + wk * l_dyn_rel_k
         router_acc = router_acc + wk * l_router_k
         w_sum += wk
 
         # Advance open-loop state along winning mode for k+1
         if k < H_tr:
-            win_oh_next = F.one_hot(win_idx, num_classes=wm.n_modes).to(e_modes.dtype)
-            e_next = (e_modes * win_oh_next.unsqueeze(-1)).sum(dim=-2)
+            e_next = e_win
             h_cur = wm.gru(
                 torch.cat([e_next.reshape(-1, wm.d_e), act_k.detach().reshape(-1, wm.d_act)], dim=-1),
                 h_cur.reshape(-1, wm.d_h),
@@ -614,17 +646,21 @@ def compute_mop_jepa_loss(
 
     if w_sum > 0.0:
         l_dyn = dyn_acc / w_sum
+        l_dyn_rel = dyn_rel_acc / w_sum
         l_router = router_acc / w_sum
     else:
         l_dyn = zero
+        l_dyn_rel = zero
         l_router = zero
 
     total = (
         l_dyn
+        + l_dyn_rel
         + 0.25 * l_router
         + lambda_rew * l_rew
         + lambda_cont * l_cont
         + lambda_idm * l_idm
+        + 0.5 * lambda_idm * l_pred_idm
         + lambda_svreg * l_svreg
         + l_coord_weight * l_coord
         + l_m_reg
@@ -632,6 +668,9 @@ def compute_mop_jepa_loss(
     stats = {
         "wm_loss": float(total.item()),
         "wm_dyn": float(l_dyn.item()),
+        "wm_dyn_rel": float(l_dyn_rel.item()),
+        "wm_cos": float(wm_cos_val),
+        "wm_pred_idm": float(l_pred_idm.item()),
         "wm_router": float(l_router.item()),
         "wm_rew": float(l_rew.item()),
         "wm_cont": float(l_cont.item()),

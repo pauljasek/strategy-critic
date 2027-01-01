@@ -95,22 +95,26 @@ def summarize_run(run_dir: str) -> None:
     cmd_nr_s = f" cmd/rk={cmd_nr:.2f}" if isinstance(cmd_nr, (int, float)) and cmd_nr == cmd_nr else ""
     cmd_sat_s = f" ov4r={cmd_sat*100:.0f}%" if isinstance(cmd_sat, (int, float)) and cmd_sat == cmd_sat else ""
     wm_dyn = last.get("wm", {}).get("wm_dyn", float("nan"))
+    wm_cos = last.get("wm", {}).get("wm_cos", None)
+    wm_cos_s = f" wm_cos={wm_cos:+.2f}" if isinstance(wm_cos, (int, float)) and wm_cos == wm_cos else ""
     wm_coord = last.get("wm", {}).get("wm_coord", float("nan"))
     wm_svreg = last.get("wm", {}).get("wm_svreg", float("nan"))
     print(
-        f"  wm_dyn={wm_dyn:.3f} skill_loss={last.get('skill', {}).get('skill_loss', float('nan')):.3f} "
+        f"  wm_dyn={wm_dyn:.3f}{wm_cos_s} skill_loss={last.get('skill', {}).get('skill_loss', float('nan')):.3f} "
         f"arr={last.get('feas', {}).get('feas_true_mean', float('nan')):.3f} "
         f"f_mae={last.get('feas', {}).get('feas_mae', float('nan')):.3f} "
         f"q_td={last.get('critic', {}).get('q_td_mae', float('nan')):.2f}{q_corr_s} "
         f"arch_J={last.get('architect', {}).get('arch_J', float('nan')):.1f}{real_e_s}{pool_adiv_s}{cmd_nr_s}{cmd_sat_s}{imag_str}"
     )
 
-    # Compact automatic collapse / pathology monitor (only flags real issues in Stage 2+)
+    # Compact automatic collapse / pathology monitor (only flags real issues in Stage 1/2+)
     profs = last.get("profiles", {})
     alerts: list[str] = []
     stage = int(last.get("stage", 0))
     if isinstance(wm_dyn, (int, float)) and wm_dyn == wm_dyn and wm_dyn > 0.25:
         alerts.append(f"WM_DYN({wm_dyn:.2f})")
+    if stage >= 1 and isinstance(wm_cos, (int, float)) and wm_cos == wm_cos and wm_cos < 0.50:
+        alerts.append(f"WM_LAZY(cos={wm_cos:+.2f})")
     if isinstance(wm_coord, (int, float)) and wm_coord == wm_coord and wm_coord > 0.15:
         alerts.append(f"WM_DRIFT({wm_coord:.2f})")
     if isinstance(wm_svreg, (int, float)) and wm_svreg == wm_svreg and wm_svreg > 0.50:
@@ -138,7 +142,7 @@ def summarize_run(run_dir: str) -> None:
     print(f"  health: {'OK' if not alerts else 'WARN [' + ', '.join(alerts) + ']'}")
 
     if profs:
-        has_ctrl_cos = any("ctrl_cos_mean" in m for m in profs.values())
+        has_ctrl_cos = any("ctrl_cos_mean" in m and abs(float(m["ctrl_cos_mean"])) > 1e-9 for m in profs.values())
         if has_ctrl_cos:
             print(
                 "  profile           |   n |  ret_mu |  ret_p90 | cal_gap | dir_div | act_div | arr_err | dir_cos | ctrl_cos | fr_mu_dp"
