@@ -195,7 +195,6 @@ class MoPJEPAWorldModel(nn.Module):
         d_e: int = 32,
         d_m: int = 16,
         d_h: int = 128,
-        d_u: int = 8,
         n_modes: int = 4,
         action_type: str = "continuous",
         obs_encoder: nn.Module | None = None,
@@ -207,7 +206,6 @@ class MoPJEPAWorldModel(nn.Module):
         self.d_m = int(d_m)
         self.d_z = self.d_e + self.d_m
         self.d_h = int(d_h)
-        self.d_u = max(1, int(d_u))
         self.n_modes = max(1, int(n_modes))
         self.action_type = str(action_type)
 
@@ -248,13 +246,6 @@ class MoPJEPAWorldModel(nn.Module):
         self.idm1_head = _mlp(self.d_e, [self.d_h], self.d_act)
         self.idm4_head = _mlp(self.d_e, [self.d_h], 4 * self.d_act)
 
-        # Compact KL-regularized Latent Action Bottleneck u in (-1, 1)^{d_u}:
-        # Encodes pure causal transition intent from (z_t, e_{t+1} - e_t), with unused dims regularized
-        # to N(0, I) noise so downstream SkillController / la_dyn_head stay 100% on-manifold.
-        self.la_encoder = _mlp(self.d_z + self.d_e, [self.d_h, self.d_h], 2 * self.d_u)
-        self.la_dyn_head = _mlp(self.d_z + self.d_u, [self.d_h, self.d_h], self.d_e)
-        self.la_act_head = _mlp(self.d_z + self.d_u, [self.d_h], self.d_act)
-
         # Plain scalar reward & continuation heads (no PopArt / no symlog two-hot)
         self.rew_head = _mlp(self.d_e + self.d_h, [self.d_h], 1)
         nn.init.zeros_(self.rew_head[-1].weight)
@@ -262,36 +253,6 @@ class MoPJEPAWorldModel(nn.Module):
         self.cont_head = _mlp(self.d_e + self.d_h, [max(64, self.d_h // 2)], 1)
 
         self._frozen = False
-
-    def encode_latent_action(self, z_t: torch.Tensor, de_t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Encode transition (z_t, e_{t+1} - e_t) into Gaussian latent action params (u_mu, u_logstd)."""
-        raw = self.la_encoder(torch.cat([z_t, de_t], dim=-1))
-        u_mu, u_logstd = raw.chunk(2, dim=-1)
-        u_logstd = torch.clamp(u_logstd, -4.0, 0.5)
-        return u_mu, u_logstd
-
-    def sample_latent_action(
-        self,
-        z_t: torch.Tensor,
-        de_t: torch.Tensor,
-        *,
-        deterministic: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Sample squashed latent action u in (-1, 1)^{d_u} -> (u, u_mu, u_logstd)."""
-        u_mu, u_logstd = self.encode_latent_action(z_t, de_t)
-        if deterministic:
-            u = torch.tanh(u_mu)
-        else:
-            u = torch.tanh(u_mu + torch.exp(u_logstd) * torch.randn_like(u_mu))
-        return u, u_mu, u_logstd
-
-    def predict_delta_from_la(self, z_t: torch.Tensor, u_t: torch.Tensor) -> torch.Tensor:
-        """Predict 1-step latent observation delta Delta e_hat from (z_t, u_t)."""
-        return self.la_dyn_head(torch.cat([z_t, u_t], dim=-1))
-
-    def decode_action_from_la(self, z_t: torch.Tensor, u_t: torch.Tensor) -> torch.Tensor:
-        """Decode raw action logits / pre-tanh continuous action from (z_t, u_t)."""
-        return self.la_act_head(torch.cat([z_t, u_t], dim=-1))
 
     def freeze(self) -> None:
         """Freeze all MoP-JEPA parameters (for Phase 1 pass-1 isolation after Stage 0 warmup)."""
@@ -696,32 +657,6 @@ def compute_mop_jepa_loss(
         l_dyn_rel = zero
         l_router = zero
 
-    # 5. Compact KL-regularized Latent Action Bottleneck on detached EMA transitions
-    # Trained strictly on detached (z_ema(t), e_ema(t+1) - e_ema(t), a_t) so it never perturbs
-    # MoP-JEPA's core representation while producing a drift-free, on-manifold control code u in (-1, 1)^{d_u}.
-    l_la_dyn = zero
-    l_la_act = zero
-    l_la_kl = zero
-    valid_la = ((1.0 - is_first[:, 1:]) > 0.5) & warm[:, :-1]
-    if valid_la.any():
-        z_ema_v = torch.cat([e_ema[:, :-1][valid_la], m_ema[:, :-1][valid_la]], dim=-1).detach()
-        de_ema_v = (e_ema[:, 1:][valid_la] - e_ema[:, :-1][valid_la]).detach()
-        act_la_v = act[:, :-1][valid_la]
-        u_la, u_mu, u_logstd = wm.sample_latent_action(z_ema_v, de_ema_v, deterministic=False)
-        de_hat_u = wm.predict_delta_from_la(z_ema_v, u_la)
-        step_var_u = de_ema_v.pow(2).mean().detach().clamp(min=1e-4)
-        l_la_dyn = (
-            torch.log1p(F.mse_loss(de_hat_u, de_ema_v) / step_var_u)
-            + 0.5 * (1.0 - F.cosine_similarity(de_hat_u, de_ema_v, dim=-1, eps=1e-6)).mean()
-        )
-        a_logits_u = wm.decode_action_from_la(z_ema_v, u_la)
-        if wm.action_type == "discrete":
-            l_la_act = F.cross_entropy(a_logits_u, act_la_v.argmax(dim=-1))
-        else:
-            l_la_act = F.mse_loss(torch.tanh(a_logits_u), act_la_v)
-        l_la_kl = -0.5 * (1.0 + 2.0 * u_logstd - u_mu.pow(2) - (2.0 * u_logstd).exp()).mean()
-    l_la = l_la_dyn + l_la_act + 0.02 * l_la_kl
-
     total = (
         l_dyn
         + l_dyn_rel
@@ -733,7 +668,6 @@ def compute_mop_jepa_loss(
         + lambda_svreg * l_svreg
         + l_coord_weight * l_coord
         + l_m_reg
-        + l_la
     )
     stats = {
         "wm_loss": float(total.item()),
@@ -747,9 +681,6 @@ def compute_mop_jepa_loss(
         "wm_idm": float(l_idm.item()),
         "wm_svreg": float(l_svreg.item()),
         "wm_coord": float(l_coord.item()),
-        "wm_la_dyn": float(l_la_dyn.item()),
-        "wm_la_act": float(l_la_act.item()),
-        "wm_la_kl": float(l_la_kl.item()),
     }
     return total, stats
 

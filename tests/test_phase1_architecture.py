@@ -898,48 +898,178 @@ def test_scale_invariant_strategy_and_wm_manifold_realism():
     assert z_cmd_far.grad is not None and float(z_cmd_far.grad.norm().item()) > 1e-4
 
 
-def test_latent_action_decomposition_end_to_end(tmp_path):
-    """Verify --action-decomp latent_action end-to-end across Stage 0->1->2, eval, and checkpoint resume."""
-    out_dir = tmp_path / "la_run"
-    base_args = [
+def test_v19_wm_skill_closed_loop_rehearsal_and_end_to_end(tmp_path):
+    """Verify v19 differentiable S -> Skill -> MoP-JEPA -> Q rehearsal, gradient isolation,
+    and end-to-end training + checkpoint resume with k_max=6 and counterfactual skill hindsight."""
+    from wm_acceleration import compute_architect_wm_rehearsal_loss
+
+    torch.manual_seed(19)
+    obs_dim = 4
+    d_e, d_m = 8, 4
+    d_z = d_e + d_m
+
+    for action_type, action_dim in [("discrete", 3), ("continuous", 2)]:
+        wm = MoPJEPAWorldModel(
+            d_obs=obs_dim,
+            d_act=action_dim,
+            d_e=d_e,
+            d_m=d_m,
+            d_h=16,
+            n_modes=3,
+            action_type=action_type,
+        )
+        skill = SkillController(
+            d_z=d_z,
+            action_dim=action_dim,
+            action_type=action_type,
+            hidden_dim=32,
+            r_max=4.0,
+        )
+        feas = FeasibilityEnsemble(d_z=d_z, num_members=2, hidden_dim=32, r_max=4.0)
+        spec = build_strategy_spec(d_z=d_z, hidden_dim=16)
+        critic = Phase1StrategyCriticEnsemble(
+            graph_spec=spec,
+            d_z=d_z,
+            num_members=2,
+            d_model=16,
+            num_layers=1,
+            num_heads=2,
+            q_hidden_dim=32,
+        )
+        architect = StrategyArchitect(
+            graph_spec=spec,
+            seed_dim=8,
+            hidden_dim=32,
+        )
+
+        # 1. SkillController.differentiable_action forward semantics + backward grad
+        z_in = torch.randn(5, d_z)
+        z_goal = (z_in + 0.5 * torch.randn(5, d_z)).detach().requires_grad_(True)
+        a_diff = skill.differentiable_action(z_in, z_goal, discrete_temp=1.0)
+        assert a_diff.shape == (5, action_dim)
+        if action_type == "discrete":
+            # Forward values must be exact one-hot vectors
+            assert torch.allclose(a_diff.sum(dim=-1), torch.ones(5))
+            assert torch.all((a_diff == 0.0) | (a_diff == 1.0))
+        else:
+            with torch.no_grad():
+                a_det = skill.act(z_in, z_goal, deterministic=True)
+            assert torch.allclose(a_diff, a_det, atol=1e-6)
+        (a_diff * torch.randn_like(a_diff)).sum().backward()
+        assert z_goal.grad is not None and float(z_goal.grad.norm().item()) > 1e-6
+
+        # 2. Closed-loop S -> Skill -> MoP-JEPA -> Q rehearsal loss & strict gradient isolation
+        for mod in (wm, skill, critic, feas, architect):
+            mod.zero_grad(set_to_none=True)
+        req_before = {
+            name: [p.requires_grad for p in mod.parameters()]
+            for name, mod in [("wm", wm), ("skill", skill), ("critic", critic), ("feas", feas)]
+        }
+
+        M = 6
+        e0 = torch.randn(M, d_e)
+        h0 = torch.randn(M, wm.d_h)
+        m0 = torch.tanh(wm.m_proj_ema(h0)).detach()
+        z0 = torch.cat([e0, m0], dim=-1)
+
+        loss, stats = compute_architect_wm_rehearsal_loss(
+            architect,
+            wm,
+            skill,
+            critic,
+            feas,
+            e0,
+            h0,
+            z0,
+            batch_per_profile=2,
+            horizon=3,
+            macro_k=1,
+            r_k=1.5,
+            gamma=1.0,
+            div_weight_scale=0.6,
+            profiles=DIAL_PROFILES[:3],
+        )
+        assert torch.isfinite(loss)
+        assert "arch_r_imag" in stats and "arch_div" in stats and "arch_peer_div" in stats
+        loss.backward()
+
+        # Architect must receive non-zero gradients
+        arch_grad_norm = sum(
+            float(p.grad.norm().item()) for p in architect.parameters() if p.grad is not None
+        )
+        assert arch_grad_norm > 1e-6
+
+        # Frozen models must have ZERO gradient leakage and exact restored requires_grad flags
+        for name, mod in [("wm", wm), ("skill", skill), ("critic", critic), ("feas", feas)]:
+            for p in mod.parameters():
+                assert p.grad is None or float(p.grad.abs().max().item()) == 0.0, (
+                    f"Gradient leaked into {name} during WM rehearsal"
+                )
+            assert [p.requires_grad for p in mod.parameters()] == req_before[name], (
+                f"requires_grad flags not restored for {name}"
+            )
+
+    # 3. End-to-end CartPole smoke run + bit-exact resume with v19 flags
+    out_a = str(tmp_path / "v19_full")
+    out_b = str(tmp_path / "v19_split")
+    common = [
         "--env", "CartPole-v1",
-        "--action-decomp", "latent_action",
-        "--latent-action-dim", "6",
-        "--seed", "11",
+        "--seed", "19",
         "--threads", "1",
         "--stage0-cycles", "1",
         "--stage1-cycles", "1",
         "--seed-random-episodes", "4",
         "--rollouts-per-profile", "1",
         "--episodes-per-policy", "1",
+        "--n-q", "2",
+        "--skill-ratio", "2.0",
+        "--arch-steps", "2",
         "--wm-stage0-steps", "4",
         "--jepa-slow-steps", "2",
-        "--n-q", "2",
-        "--skill-ratio", "1.0",
-        "--arch-steps", "2",
+        "--no-freeze-jepa-after-stage0",
+        "--macro-k", "1",
+        "--k-max", "6",
+        "--skill-gamma", "0.95",
+        "--critic-history-frac", "0.25",
+        "--critic-init-weight", "1.0",
+        "--critic-rank-weight", "1.0",
+        "--critic-members", "2",
+        "--arch-realism-scale", "0.0",
+        "--skill-imag-mode", "hindsight",
+        "--skill-imag-branches", "8",
+        "--wm-imag-arch-horizon", "3",
+        "--wm-imag-arch-min-cos", "-1.0",
+        "--wm-rehearsal-horizon", "0",
+        "--active-dials", "exploit,safe-feasible,novel-basin",
         "--eval-every", "2",
         "--eval-episodes", "2",
-        "--eval-candidates", "4",
-        "--eval-gen-policies", "2",
+        "--eval-candidates", "2",
+        "--eval-gen-policies", "1",
         "--eval-gen-episodes", "1",
         "--ckpt-every", "2",
-        "--out-dir", str(out_dir),
     ]
-    res1 = train_phase1(base_args + ["--total-cycles", "3"])
-    assert res1["total_env_steps"] > 0
-    assert (out_dir / "latest.pt").exists()
-    last = res1["last_cycle"]
-    assert last["stage"] == 2
-    assert "wm_la_dyn" in last["wm"] and "wm_la_act" in last["wm"] and "wm_la_kl" in last["wm"]
-    assert np.isfinite(last["architect"]["arch_loss"])
-    assert 0.0 <= last["cycle_cmd_norm_ratio"] <= 1.05
 
-    # Verify clean resume from checkpoint in latent_action mode
-    res2 = train_phase1(["--resume-ckpt", str(out_dir / "latest.pt"), "--total-cycles", "4", "--out-dir", str(out_dir)])
-    assert res2["last_cycle"]["cycle"] == 3
-    assert res2["total_env_steps"] > res1["total_env_steps"]
+    train_phase1(common + ["--total-cycles", "4", "--out-dir", out_a])
+    train_phase1(common + ["--total-cycles", "2", "--out-dir", out_b])
+    train_phase1(
+        common
+        + [
+            "--total-cycles", "4",
+            "--out-dir", out_b,
+            "--resume-ckpt", os.path.join(out_b, "latest.pt"),
+        ]
+    )
 
+    with open(os.path.join(out_a, "metrics.jsonl"), "r", encoding="utf-8") as f:
+        recs_a = [json.loads(line) for line in f if line.strip()]
+    with open(os.path.join(out_b, "metrics.jsonl"), "r", encoding="utf-8") as f:
+        recs_b = [json.loads(line) for line in f if line.strip()]
 
-
-
-
+    assert len(recs_a) == 4 and len(recs_b) == 4
+    assert recs_a[-1]["architect"].get("wm_imag_arch_active") == 1.0
+    assert recs_b[-1]["architect"].get("wm_imag_arch_active") == 1.0
+    assert recs_a[-1]["total_env_steps"] == recs_b[-1]["total_env_steps"]
+    assert recs_a[-1]["eval"]["eval_mean"] == pytest.approx(recs_b[-1]["eval"]["eval_mean"], abs=1e-6)
+    assert recs_a[-1]["architect"]["arch_loss"] == pytest.approx(
+        recs_b[-1]["architect"]["arch_loss"], abs=1e-5
+    )

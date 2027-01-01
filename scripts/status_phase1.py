@@ -99,12 +99,17 @@ def summarize_run(run_dir: str) -> None:
     wm_cos_s = f" wm_cos={wm_cos:+.2f}" if isinstance(wm_cos, (int, float)) and wm_cos == wm_cos else ""
     wm_coord = last.get("wm", {}).get("wm_coord", float("nan"))
     wm_svreg = last.get("wm", {}).get("wm_svreg", float("nan"))
+    arch_d = last.get("architect", {})
+    wm_reh_s = ""
+    if arch_d.get("wm_imag_arch_active", 0.0) > 0.5:
+        r_im = arch_d.get("arch_r_imag", float("nan"))
+        wm_reh_s = f" | wm_reh=ON(r_im={r_im:.1f})"
     print(
         f"  wm_dyn={wm_dyn:.3f}{wm_cos_s} skill_loss={last.get('skill', {}).get('skill_loss', float('nan')):.3f} "
         f"arr={last.get('feas', {}).get('feas_true_mean', float('nan')):.3f} "
         f"f_mae={last.get('feas', {}).get('feas_mae', float('nan')):.3f} "
         f"q_td={last.get('critic', {}).get('q_td_mae', float('nan')):.2f}{q_corr_s} "
-        f"arch_J={last.get('architect', {}).get('arch_J', float('nan')):.1f}{real_e_s}{pool_adiv_s}{cmd_nr_s}{cmd_sat_s}{imag_str}"
+        f"arch_J={arch_d.get('arch_J', float('nan')):.1f}{real_e_s}{pool_adiv_s}{cmd_nr_s}{cmd_sat_s}{imag_str}{wm_reh_s}"
     )
 
     # Compact automatic collapse / pathology monitor (only flags real issues in Stage 1/2+)

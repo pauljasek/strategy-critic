@@ -66,8 +66,7 @@ class SkillController(nn.Module):
         r_max: float = 4.0,
         log_std_min: float = -1.8,
         log_std_max: float = 0.5,
-        command_mode: str = "delta_z",
-        d_cmd: int | None = None,
+        label_smoothing: float = 0.02,
     ):
         super().__init__()
         self.d_z = int(d_z)
@@ -76,10 +75,9 @@ class SkillController(nn.Module):
         self.r_max = float(r_max)
         self.log_std_min = float(log_std_min)
         self.log_std_max = float(log_std_max)
-        self.command_mode = str(command_mode)
-        self.d_cmd = int(d_cmd) if d_cmd is not None else self.d_z
+        self.label_smoothing = float(label_smoothing)
 
-        in_dim = (self.d_z + self.d_cmd) if self.command_mode == "latent_action" else (2 * self.d_z)
+        in_dim = 2 * self.d_z  # [z_t, (z_goal - z_t) / r_scale]
         self.trunk = nn.Sequential(
             nn.Linear(in_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
@@ -106,8 +104,6 @@ class SkillController(nn.Module):
             raise ValueError(f"Unsupported action_type '{self.action_type}'.")
 
     def _encode_inputs(self, z_t: torch.Tensor, z_goal: torch.Tensor) -> torch.Tensor:
-        if self.command_mode == "latent_action":
-            return self.trunk(torch.cat([z_t, z_goal], dim=-1))
         r_scale = max(float(self.r_max), 1e-3)
         dz_norm = (z_goal - z_t) / r_scale
         return self.trunk(torch.cat([z_t, dz_norm], dim=-1))
@@ -120,6 +116,29 @@ class SkillController(nn.Module):
             return mean, log_std
         logits = self.logits_head(h)
         return (logits,)
+
+    def differentiable_action(
+        self,
+        z_t: torch.Tensor,
+        z_goal: torch.Tensor,
+        *,
+        discrete_temp: float = 1.0,
+    ) -> torch.Tensor:
+        """Differentiable action vector `[..., action_dim]` for closed-loop WM imagination.
+
+        - Continuous: deterministic `mean` in [-1, 1] with exact gradient w.r.t. `(z_t, z_goal)`.
+        - Discrete:   straight-through softmax one-hot (`one_hot - probs.detach() + probs`),
+                      feeding exact one-hot vectors into MoP-JEPA in the forward pass while
+                      propagating smooth analytical softmax gradients in the backward pass.
+        """
+        if self.action_type == "continuous":
+            mean, _ = self.distribution_params(z_t, z_goal)
+            return mean
+        (logits,) = self.distribution_params(z_t, z_goal)
+        probs = F.softmax(logits / max(float(discrete_temp), 1e-3), dim=-1)
+        idx = logits.argmax(dim=-1)
+        one_hot = F.one_hot(idx, num_classes=self.action_dim).to(logits.dtype)
+        return one_hot - probs.detach() + probs
 
     def log_prob(self, z_t: torch.Tensor, z_goal: torch.Tensor, action: torch.Tensor) -> torch.Tensor:
         """Compute log pi_theta(a_t | z_t, z_goal) -> [B]."""
@@ -134,7 +153,7 @@ class SkillController(nn.Module):
             act_idx = action.argmax(dim=-1).long()
         else:
             act_idx = action.long().reshape(-1)
-        return -F.cross_entropy(logits, act_idx, reduction="none")
+        return -F.cross_entropy(logits, act_idx, reduction="none", label_smoothing=self.label_smoothing)
 
     @torch.no_grad()
     def act(
@@ -476,7 +495,6 @@ def compute_skill_wgcsl_loss(
     tau: float = 1.0,
     w_max: float = 10.0,
     use_action_lift: bool = True,
-    wm=None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Advantage-weighted hindsight behavioral cloning loss (WGCSL + BCE Action Lift)."""
     z_t = batch["z_t"]
@@ -495,17 +513,8 @@ def compute_skill_wgcsl_loss(
             exp_w = torch.ones_like(gamma_pow)
         weights = gamma_pow * exp_w
 
-        if skill.command_mode == "latent_action":
-            if wm is None:
-                raise ValueError("wm is required for compute_skill_wgcsl_loss in latent_action mode.")
-            de_pos = z_pos[:, : wm.d_e] - z_t[:, : wm.d_e]
-            u_cmd, _, _ = wm.sample_latent_action(z_t, de_pos, deterministic=False)
-            cmd_in = torch.clamp(u_cmd + 0.05 * torch.randn_like(u_cmd), -1.0, 1.0)
-        else:
-            cmd_in = z_pos_jit
-
     act_target = act_raw if skill.action_type == "discrete" else act_vec
-    logp = skill.log_prob(z_t, cmd_in, act_target)
+    logp = skill.log_prob(z_t, z_pos_jit, act_target)
     loss = -(weights * logp).mean()
 
     stats = {
@@ -521,11 +530,11 @@ def compute_skill_wgcsl_loss(
 class FeasibilityEnsemble(nn.Module):
     """Node 1.2: Arrival-Distance Feasibility Ensemble (d_hat_e).
 
-    Predicts expected latent L2 arrival distance mu_skill(z_t, cmd) (competence) and
-    epistemic uncertainty sigma_skill(z_t, cmd) (skill frontier).
+    Predicts expected latent L2 arrival distance mu_skill(z_t, z') (competence) and
+    epistemic uncertainty sigma_skill(z_t, z') (skill frontier).
 
     STRICT DATA BOUNDARY: Must ONLY be trained on REAL commanded skill attempts
-    (z_t, cmd, arrival_dist). Never feed hindsight pairs.
+    (z_t, z'_cmd, arrival_dist). Never feed hindsight pairs.
     """
 
     def __init__(
@@ -535,17 +544,13 @@ class FeasibilityEnsemble(nn.Module):
         num_members: int = 5,
         hidden_dim: int = 128,
         r_max: float = 4.0,
-        command_mode: str = "delta_z",
-        d_cmd: int | None = None,
     ):
         super().__init__()
         self.d_z = int(d_z)
         self.num_members = max(2, int(num_members))
         self.r_max = float(r_max)
-        self.command_mode = str(command_mode)
-        self.d_cmd = int(d_cmd) if d_cmd is not None else self.d_z
 
-        in_dim = (self.d_z + self.d_cmd) if self.command_mode == "latent_action" else (2 * self.d_z)
+        in_dim = 2 * self.d_z  # [z_start, (z_cmd - z_start) / r_scale]
         self.members = nn.ModuleList(
             [
                 nn.Sequential(
@@ -562,8 +567,6 @@ class FeasibilityEnsemble(nn.Module):
         )
 
     def _featurize(self, z_start: torch.Tensor, z_cmd: torch.Tensor) -> torch.Tensor:
-        if self.command_mode == "latent_action":
-            return torch.cat([z_start, z_cmd], dim=-1)
         r_scale = max(float(self.r_max), 1e-3)
         return torch.cat([z_start, (z_cmd - z_start) / r_scale], dim=-1)
 
@@ -631,7 +634,7 @@ def rollout_imagined_skill_branches(
     *,
     horizon: int = 8,
     r_k: float = 2.0,
-    policy_branch_frac: float = 0.75,
+    policy_branch_frac: float = 0.5,
 ) -> dict[str, torch.Tensor]:
     """Roll out short 1..k step imagined branches inside frozen MoP-JEPA from real anchor states.
 

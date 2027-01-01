@@ -75,6 +75,7 @@ from skill_layer import (
 from wm_acceleration import (
     JumpyMacroPredictor,
     compute_architect_rehearsal_loss,
+    compute_architect_wm_rehearsal_loss,
     compute_critic_weight_coverage_loss,
     screen_strategy_candidates,
 )
@@ -288,6 +289,7 @@ def rollout_strategy_episode(
     strategy_id: int,
     *,
     macro_k: int = 1,
+    k_max: int = 1,
     r_k: float = 2.0,
     gamma: float = 1.0,
     dial_profile: str = "random",
@@ -302,7 +304,7 @@ def rollout_strategy_episode(
     During training (`eval_seed is None`), calls plain `env.reset()` with ZERO seed argument.
     Records:
     - Raw trajectory (obs, act_vec, act_raw, rew, done, anchored z)
-    - Real commanded skill attempts (z_t, z'_cmd, ||z_{t+k} - z'_cmd||_2) for Feasibility Ensemble
+    - Real commanded skill attempts (z_t, z'_cmd, closest-approach distance within k_max) for Feasibility Ensemble
     - k-step macro-transitions (z_tau, dz_tau, r_k, z_next, done, steps_taken, strategy_id) for Q Critic
     """
     device = next(wm.parameters()).device
@@ -339,6 +341,7 @@ def rollout_strategy_episode(
     rew_list: list[float] = []
     done_list: list[float] = []
     attempts: list[CommandedAttempt] = []
+    attempt_starts: list[int] = []
     macro_transitions: list[MacroTransition] = []
 
     strat_fp = strategy_params.to(device)
@@ -346,19 +349,18 @@ def rollout_strategy_episode(
     terminated = False
     truncated = False
 
-    is_la = getattr(skill, "command_mode", "delta_z") == "latent_action"
     while not (terminated or truncated):
-        # Macro step start: Strategy S emits displacement Delta z_tau or compact latent action u_tau
+        # Macro step start: Strategy S emits displacement Delta z_tau -> z'_cmd = z_tau + Delta z_tau
+        t_macro_start = len(z_list) - 1
         z_tau = z_cur.clone()
-        cmd_tau = sample_strategy_displacement(
+        dz_tau = sample_strategy_displacement(
             strat_fp,
             strategy_spec,
             z_tau,
             r_k=r_k,
             deterministic=deterministic,
-            bounded_latent_action=is_la,
         )
-        skill_cmd = cmd_tau if is_la else (z_tau + cmd_tau)
+        z_cmd = z_tau + dz_tau
 
         r_k_acc = 0.0
         gamma_pow = 1.0
@@ -382,7 +384,7 @@ def rollout_strategy_episode(
             else:
                 a_out = skill.act(
                     z_cur.unsqueeze(0),
-                    skill_cmd.unsqueeze(0),
+                    z_cmd.unsqueeze(0),
                     deterministic=eff_skill_det,
                     generator=eval_torch_rng,
                 )[0]
@@ -427,46 +429,34 @@ def rollout_strategy_episode(
 
         # Record real commanded attempt (ONLY when executing Skill Layer, never random warmup actions)
         if not use_random_actions:
-            if is_la:
-                de_hat = wm.predict_delta_from_la(z_tau.unsqueeze(0), cmd_tau.unsqueeze(0))[0]
-                de_real = z_cur[: wm.d_e] - z_tau[: wm.d_e]
-                arr_dist = float(torch.linalg.vector_norm(de_real - de_hat, ord=2).item())
-                cn = float(torch.linalg.vector_norm(de_hat, ord=2).item())
-                rn = float(torch.linalg.vector_norm(de_real, ord=2).item())
-                dir_cos = (
-                    float(torch.dot(de_hat, de_real).item() / (cn * rn + 1e-8))
-                    if (cn > 1e-6 and rn > 1e-6)
-                    else 0.0
-                )
-                cmd_sat = 0.0
-            else:
-                arr_dist = float(torch.linalg.vector_norm(z_cur - skill_cmd, ord=2).item())
-                dz_real = z_cur - z_tau
-                cn = float(torch.linalg.vector_norm(cmd_tau, ord=2).item())
-                rn = float(torch.linalg.vector_norm(dz_real, ord=2).item())
-                dir_cos = (
-                    float(torch.dot(cmd_tau, dz_real).item() / (cn * rn + 1e-8))
-                    if (cn > 1e-6 and rn > 1e-6)
-                    else 0.0
-                )
-                cmd_sat = 1.0 if cn > 4.0 * float(r_k) else 0.0
+            arr_dist = float(torch.linalg.vector_norm(z_cur - z_cmd, ord=2).item())
+            dz_real = z_cur - z_tau
+            cn = float(torch.linalg.vector_norm(dz_tau, ord=2).item())
+            rn = float(torch.linalg.vector_norm(dz_real, ord=2).item())
+            dir_cos = (
+                float(torch.dot(dz_tau, dz_real).item() / (cn * rn + 1e-8))
+                if (cn > 1e-6 and rn > 1e-6)
+                else 0.0
+            )
+            cmd_sat = 1.0 if cn > 4.0 * float(r_k) else 0.0
             attempts.append(
                 CommandedAttempt(
                     z_start=z_tau.cpu().numpy().astype(np.float32),
-                    z_cmd=skill_cmd.cpu().numpy().astype(np.float32),
+                    z_cmd=z_cmd.cpu().numpy().astype(np.float32),
                     arrival_dist=arr_dist,
                     dial_profile=dial_profile,
                     dir_cos=dir_cos,
                     cmd_sat=cmd_sat,
                 )
             )
+            attempt_starts.append(t_macro_start)
         # Record k-step macro-transition for Strategy Critic Q
         if strategy_id >= 0:
             mt_done = 1.0 if ((terminated or truncated) if float(gamma) >= 1.0 - 1e-9 else terminated) else 0.0
             macro_transitions.append(
                 MacroTransition(
                     z_tau=z_tau.cpu().numpy().astype(np.float32),
-                    dz_tau=cmd_tau.cpu().numpy().astype(np.float32),
+                    dz_tau=dz_tau.cpu().numpy().astype(np.float32),
                     r_k=float(r_k_acc),
                     z_next=z_cur.cpu().numpy().astype(np.float32),
                     done=mt_done,
@@ -475,6 +465,24 @@ def rollout_strategy_episode(
                     dial_profile=dial_profile,
                 )
             )
+
+    # Multi-step closest-approach Feasibility backfill (when k_max > macro_k, purely real trajectory data)
+    k_win = max(int(macro_k), int(k_max))
+    if attempts and k_win > int(macro_k) and len(z_list) > 1:
+        z_arr_ep = np.stack(z_list, axis=0)
+        n_z = z_arr_ep.shape[0]
+        for att, t0 in zip(attempts, attempt_starts):
+            t1 = min(n_z, t0 + k_win + 1)
+            if t1 > t0 + 1:
+                win = z_arr_ep[t0 + 1 : t1]
+                dists = np.linalg.norm(win - att.z_cmd[None, :], axis=-1)
+                bi = int(np.argmin(dists))
+                att.arrival_dist = float(dists[bi])
+                dz_c = att.z_cmd - att.z_start
+                dz_b = win[bi] - att.z_start
+                cn_b = float(np.linalg.norm(dz_c))
+                rn_b = float(np.linalg.norm(dz_b))
+                att.dir_cos = float(np.dot(dz_c, dz_b) / (cn_b * rn_b + 1e-8)) if (cn_b > 1e-6 and rn_b > 1e-6) else 0.0
 
     # Back-fill exact empirical return-to-go G_tau on every macro-transition of this episode
     g_acc = 0.0
@@ -523,6 +531,7 @@ def build_checkpoint_payload(
     wm_frozen: bool,
     best_eval_return: float,
     last_wm_dyn: float = float("inf"),
+    last_wm_cos: float = 0.0,
     last_jumpy_r_rel: float = float("inf"),
     last_jumpy_z_rel: float = float("inf"),
     r_k_calibrated: bool = False,
@@ -559,6 +568,7 @@ def build_checkpoint_payload(
         "wm_frozen": bool(wm_frozen),
         "best_eval_return": float(best_eval_return),
         "last_wm_dyn": float(last_wm_dyn),
+        "last_wm_cos": float(last_wm_cos),
         "last_jumpy_r_rel": float(last_jumpy_r_rel),
         "last_jumpy_z_rel": float(last_jumpy_z_rel),
         "r_k_calibrated": bool(r_k_calibrated),
@@ -641,6 +651,7 @@ def restore_checkpoint_payload(
         "wm_frozen": bool(ckpt.get("wm_frozen", False)),
         "best_eval_return": float(ckpt["best_eval_return"]),
         "last_wm_dyn": float(ckpt.get("last_wm_dyn", float("inf"))),
+        "last_wm_cos": float(ckpt.get("last_wm_cos", 0.0)),
         "last_jumpy_r_rel": float(ckpt.get("last_jumpy_r_rel", float("inf"))),
         "last_jumpy_z_rel": float(ckpt.get("last_jumpy_z_rel", float("inf"))),
         "r_k_calibrated": bool(ckpt.get("r_k_calibrated", False)),
@@ -766,19 +777,15 @@ def evaluate_phase1_fresh(
         )
         M = z_eval.shape[0]
         z_rep = z_eval.unsqueeze(0).expand(k_cand, M, -1)
-        is_la = getattr(skill, "command_mode", "delta_z") == "latent_action"
-        mu_cmd, _ = batched_strategy_dist(
-            cands, strategy_spec, z_rep, r_k=r_k, bounded_latent_action=is_la
-        )
-        q_mean, q_std = critic.forward_mean_std(cands, z_rep, mu_cmd, use_target=False)
+        mu_dz, _ = batched_strategy_dist(cands, strategy_spec, z_rep, r_k=r_k)
+        q_mean, q_std = critic.forward_mean_std(cands, z_rep, mu_dz, use_target=False)
         q_m = q_mean.mean(dim=-1)
         q_s = q_std.mean(dim=-1)
         score = q_m - 0.25 * q_s
         if float(eval_skill_pen) != 0.0:
             z_flat = z_rep.reshape(k_cand * M, -1)
-            cmd_flat = mu_cmd.reshape(k_cand * M, -1)
-            feas_in = cmd_flat if is_la else (z_flat + cmd_flat)
-            mu_f, _ = feas.predict_mean_std(z_flat, feas_in)
+            dz_flat = mu_dz.reshape(k_cand * M, -1)
+            mu_f, _ = feas.predict_mean_std(z_flat, z_flat + dz_flat)
             mu_skill = mu_f.view(k_cand, M).mean(dim=-1) / max(float(r_k), 1e-3)
             q_scale = torch.clamp(
                 q_m.std(unbiased=False),
@@ -888,14 +895,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--wm-recency-frac", type=float, default=0.5, help="Fraction of MoP-JEPA batch sampled from recent episodes (balances new good states vs old replay)")
 
     # Node 1: Skill Layer & Feasibility Ensemble
-    p.add_argument(
-        "--action-decomp",
-        type=str,
-        default="delta_z",
-        choices=["delta_z", "latent_action"],
-        help="Action decomposition interface: 'delta_z' (40D latent state delta) or 'latent_action' (compact KL-regularized control code u in (-1,1)^{d_u})",
-    )
-    p.add_argument("--latent-action-dim", type=int, default=8, help="Compact latent action dimension d_u for --action-decomp latent_action")
     p.add_argument("--macro-k", type=int, default=1, help="Macro planning horizon k (1 = Strategy acts every step)")
     p.add_argument("--k-max", type=int, default=2, help="Hindsight cap k_max (~1.5k-2k)")
     p.add_argument("--r-k", type=float, default=4.0, help="Strategy max local displacement radius r_k")
@@ -947,7 +946,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--critic-td-lcb-beta", type=float, default=0.5)
     p.add_argument("--critic-bootstrap-prob", type=float, default=0.85)
     p.add_argument("--gamma", type=float, default=1.0, help="Reward discount factor (1.0 = undiscounted full-episode return, matching main)")
-    p.add_argument("--skill-gamma", type=float, default=0.99, help="Geometric step weighting gamma^Delta for Skill Layer WGCSL hindsight only")
+    p.add_argument("--skill-gamma", type=float, default=0.95, help="Geometric step weighting gamma^Delta for Skill Layer WGCSL hindsight only")
 
     # Node 4: Strategy Architect A_phi
     p.add_argument(
@@ -968,6 +967,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--arch-realism-samples", type=int, default=8, help="Number of sampled actions per state for continuous MoP-JEPA manifold realism")
 
     # General World-Model (MoP-JEPA / Jumpy Macro) Accelerations (all 1-flag ablatable, default OFF)
+    p.add_argument("--wm-imag-arch-horizon", type=int, default=0, help="Differentiable closed-loop (S -> Skill -> MoP-JEPA -> Q) Architect rehearsal horizon H (0 = off)")
+    p.add_argument("--wm-imag-arch-min-cos", type=float, default=0.50, help="Minimum MoP-JEPA wm_cos required before activating closed-loop S->Skill->WM Architect rehearsal")
+    p.add_argument("--wm-imag-arch-temp", type=float, default=1.0, help="Straight-through softmax temperature for discrete Skill in closed-loop WM Architect rehearsal")
     p.add_argument("--wm-rehearsal-horizon", type=int, default=0, help="Jumpy macro rehearsal horizon H for Architect (0 = single-step Q)")
     p.add_argument("--wm-rehearsal-r-rel-thresh", type=float, default=0.35, help="Max dimensionless jumpy reward error r_mae/r_scale before exploiting jumpy (<=0 = no gate)")
     p.add_argument("--wm-rehearsal-z-rel-thresh", type=float, default=0.65, help="Max dimensionless jumpy state error z_l2/step_norm before exploiting jumpy (<=0 = no gate)")
@@ -1008,7 +1010,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--eval-every", type=int, default=5)
     p.add_argument("--eval-episodes", type=int, default=16)
     p.add_argument("--eval-mode", type=str, default="fresh", choices=["fresh", "elite"], help="Eval policy source: fresh Architect (Option A) or legacy elites.best")
-    p.add_argument("--eval-candidates", type=int, default=16, help="Fresh Architect candidates (50% exploit / 50% safe-feasible) Critic-screened for primary eval")
+    p.add_argument("--eval-candidates", type=int, default=16, help="Fresh Architect candidates (50%% exploit / 50%% safe-feasible) Critic-screened for primary eval")
     p.add_argument("--eval-skill-pen", type=float, default=0.5, help="Feasibility penalty weight used when Critic-screening fresh eval candidates")
     p.add_argument("--eval-gen-policies", type=int, default=4, help="Number of fresh Architect policies for secondary generator consistency eval (0 = off)")
     p.add_argument("--eval-gen-episodes", type=int, default=4, help="Deterministic episodes per policy in secondary generator eval")
@@ -1080,30 +1082,23 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
     env_spec = inspect_env_spec(train_env)
 
     # Instantiate Base + Nodes 1-4
-    action_decomp = str(getattr(args, "action_decomp", "delta_z"))
-    is_la = action_decomp == "latent_action"
-    d_u = max(1, int(getattr(args, "latent_action_dim", 8)))
     wm = MoPJEPAWorldModel(
         d_obs=env_spec["obs_dim"],
         d_act=env_spec["action_dim"],
         d_e=args.d_e,
         d_m=args.d_m,
         d_h=args.d_h,
-        d_u=d_u,
         n_modes=args.n_modes,
         action_type=env_spec["action_type"],
     ).to(device)
 
     d_z = wm.d_z
-    d_cmd = d_u if is_la else d_z
     skill = SkillController(
         d_z=d_z,
         action_dim=env_spec["action_dim"],
         action_type=env_spec["action_type"],
         hidden_dim=args.skill_hidden,
         r_max=float(getattr(args, "r_skill", args.r_max)),
-        command_mode=action_decomp,
-        d_cmd=d_cmd,
     ).to(device)
 
     lift = ContrastiveActionLift(
@@ -1118,13 +1113,9 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
         num_members=args.feas_members,
         hidden_dim=args.skill_hidden,
         r_max=args.r_max,
-        command_mode=action_decomp,
-        d_cmd=d_cmd,
     ).to(device)
 
-    strategy_spec = build_strategy_spec(
-        d_z=d_z, hidden_dim=args.strategy_hidden, activation="tanh", d_out=d_cmd
-    )
+    strategy_spec = build_strategy_spec(d_z=d_z, hidden_dim=args.strategy_hidden, activation="tanh")
 
     critic = Phase1StrategyCriticEnsemble(
         graph_spec=strategy_spec,
@@ -1136,7 +1127,6 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
         q_hidden_dim=args.critic_q_hidden,
         critic_arch="hier_gt",
         r_k=args.r_k,
-        command_mode=action_decomp,
     ).to(device)
 
     architect = StrategyArchitect(
@@ -1190,6 +1180,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
     wm_frozen = False
     best_eval_return = -float("inf")
     last_wm_dyn = float("inf")
+    last_wm_cos = 0.0
     last_jumpy_r_rel = float("inf")
     last_jumpy_z_rel = float("inf")
     r_k_calibrated = False
@@ -1216,6 +1207,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
         wm_frozen = restored["wm_frozen"]
         best_eval_return = restored["best_eval_return"]
         last_wm_dyn = restored["last_wm_dyn"]
+        last_wm_cos = restored["last_wm_cos"]
         last_jumpy_r_rel = restored["last_jumpy_r_rel"]
         last_jumpy_z_rel = restored["last_jumpy_z_rel"]
         r_k_calibrated = restored["r_k_calibrated"]
@@ -1268,6 +1260,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
             optimizers["wm"].step()
             wm.sync_ema(tau=args.wm_ema_tau)
             last_wm_dyn = float(pre_wm_stats.get("wm_dyn", last_wm_dyn))
+            last_wm_cos = float(pre_wm_stats.get("wm_cos", last_wm_cos))
         wm.hard_sync_ema()
         buffer.refresh_latents(wm, device=device)
 
@@ -1305,7 +1298,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
 
             # Scale-free auto-calibration of r_k to empirical p90(||z_{t+k} - z_t||_2) after Stage 0
             if stage >= 1 and getattr(args, "auto_r_k", True) and not r_k_calibrated:
-                k_step = max(1, int(args.macro_k))
+                k_step = min(max(1, int(args.k_max)), max(1, int(args.macro_k), int(args.k_max) // 2))
                 dk_list = [
                     np.linalg.norm(ep.z[k_step:] - ep.z[:-k_step], axis=-1)
                     for ep in buffer.episodes
@@ -1360,6 +1353,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                             strategy_spec,
                             strategy_id=sid,
                             macro_k=args.macro_k,
+                            k_max=args.k_max,
                             r_k=args.r_k,
                             gamma=args.gamma,
                             dial_profile=prof_name,
@@ -1433,6 +1427,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                             strategy_spec,
                             strategy_id=sid,
                             macro_k=args.macro_k,
+                            k_max=args.k_max,
                             r_k=args.r_k,
                             gamma=args.gamma,
                             dial_profile=prof.name,
@@ -1464,31 +1459,20 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                 if ep0.macro_transitions:
                     dz0_list.append(torch.from_numpy(ep0.macro_transitions[0].dz_tau))
                 else:
-                    dz0_list.append(torch.zeros(d_cmd, dtype=z0_list[-1].dtype))
+                    dz0_list.append(torch.zeros_like(z0_list[-1]))
             z0_b = torch.stack(z0_list, dim=0).unsqueeze(1).to(device)    # [B_p, 1, d_z]
-            dz0_b = torch.stack(dz0_list, dim=0).unsqueeze(1).to(device)  # [B_p, 1, d_cmd]
+            dz0_b = torch.stack(dz0_list, dim=0).unsqueeze(1).to(device)  # [B_p, 1, d_z]
 
             with torch.no_grad():
                 from phase1_strategy import compute_wm_zero_action_drift
 
                 q0_b, _ = critic.forward_mean_std(all_fps, z0_b, dz0_b)  # [B_p, 1]
                 pred_q0_list = q0_b.squeeze(-1).cpu().tolist()
-                s_cmd_all, _ = batched_strategy_dist(
-                    all_fps, strategy_spec, shared_z, r_k=args.r_k, bounded_latent_action=is_la
-                )  # [B_p, M_s, d_cmd]
-                B_p, M_s, _ = s_cmd_all.shape
+                s_dz_all, _ = batched_strategy_dist(all_fps, strategy_spec, shared_z, r_k=args.r_k)  # [B_p, M_s, d_z]
                 shared_drift = compute_wm_zero_action_drift(
                     shared_z, wm, shared_anc["e"], shared_anc["h"], macro_k=args.macro_k
                 ).unsqueeze(0)  # [1, M_s, d_z]
-                if is_la:
-                    s_repr_all = wm.predict_delta_from_la(
-                        shared_z.unsqueeze(0).expand(B_p, M_s, -1), s_cmd_all
-                    )
-                    drift_div = shared_drift[..., : wm.d_e]
-                else:
-                    s_repr_all = s_cmd_all
-                    drift_div = shared_drift
-                s_dz_eff = s_repr_all - drift_div
+                s_dz_eff = s_dz_all - shared_drift
                 u_all = s_dz_eff / torch.sqrt(s_dz_eff.pow(2).sum(dim=-1, keepdim=True) + 1e-6)
                 ref_params_t = elite_params_t
                 ref_idx: list[int] | None = None
@@ -1498,13 +1482,8 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                         ref_params_t = all_fps[ref_idx]
                 if ref_params_t is not None and ref_params_t.shape[0] > 0:
                     e_z = shared_z.unsqueeze(0).expand(ref_params_t.shape[0], -1, -1)
-                    ref_cmd_shared, _ = batched_strategy_dist(
-                        ref_params_t, strategy_spec, e_z, r_k=args.r_k, bounded_latent_action=is_la
-                    )
-                    ref_repr_shared = (
-                        wm.predict_delta_from_la(e_z, ref_cmd_shared) if is_la else ref_cmd_shared
-                    )
-                    ref_dz_eff = ref_repr_shared - drift_div
+                    ref_dz_shared, _ = batched_strategy_dist(ref_params_t, strategy_spec, e_z, r_k=args.r_k)
+                    ref_dz_eff = ref_dz_shared - shared_drift
                     u_ref = ref_dz_eff / torch.sqrt(ref_dz_eff.pow(2).sum(dim=-1, keepdim=True) + 1e-6)
                     cos_ref = (u_all.unsqueeze(1) * u_ref.unsqueeze(0)).sum(dim=-1).clamp(-1.0, 1.0)
                     d_el = (0.5 * (1.0 - cos_ref)).mean(dim=-1)  # [B_p, R] in [0, 1]
@@ -1516,12 +1495,9 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                     bdist_list = [0.0] * len(policy_groups)
 
                 # Online real executed action diversity (`act_div` in [0, 1]) across same-dial peers on shared_z
+                B_p, M_s, _ = s_dz_all.shape
                 z_rep_div = shared_z.unsqueeze(0).expand(B_p, M_s, -1).reshape(B_p * M_s, -1)
-                zc_rep_div = (
-                    s_cmd_all.reshape(B_p * M_s, -1)
-                    if is_la
-                    else (shared_z.unsqueeze(0) + s_cmd_all).reshape(B_p * M_s, -1)
-                )
+                zc_rep_div = (shared_z.unsqueeze(0) + s_dz_all).reshape(B_p * M_s, -1)
                 acts_div = skill.act(z_rep_div, zc_rep_div, deterministic=True)
                 if env_spec["action_type"] == "discrete":
                     a_bm = acts_div.view(B_p, M_s)
@@ -1588,6 +1564,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                     optimizers["wm"].step()
                     wm.sync_ema(tau=args.wm_ema_tau)
                     last_wm_dyn = float(wm_stats.get("wm_dyn", last_wm_dyn))
+                    last_wm_cos = float(wm_stats.get("wm_cos", last_wm_cos))
             t_wm = time.perf_counter() - t_wm0
 
             # ---------------------------------------------------------------
@@ -1605,7 +1582,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
             imag_active = (imag_mode != "none") and (imag_thresh <= 0.0 or last_wm_dyn <= imag_thresh)
             imag_h = int(getattr(args, "skill_imag_horizon", 0))
             if imag_h <= 0:
-                imag_h = int(args.macro_k)
+                imag_h = max(int(args.macro_k), int(args.k_max))
             imag_branches = None
 
             if imag_active and imag_mode in ("hindsight", "both"):
@@ -1663,7 +1640,6 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                     tau=args.lift_tau,
                     w_max=args.lift_w_max,
                     use_action_lift=(not args.no_action_lift),
-                    wm=wm,
                 )
                 if imag_branches is not None and imag_weight > 0.0:
                     ih_loss, ih_stats = compute_skill_imagined_hindsight_loss(
@@ -1912,6 +1888,12 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
             # ---------------------------------------------------------------
             t_arch0 = time.perf_counter()
             arch_stats: dict[str, float] = {}
+            wm_imag_arch_h = int(getattr(args, "wm_imag_arch_horizon", 0))
+            wm_imag_arch_min_cos = float(getattr(args, "wm_imag_arch_min_cos", 0.50))
+            wm_imag_arch_temp = float(getattr(args, "wm_imag_arch_temp", 1.0))
+            use_wm_imag_arch = (wm_imag_arch_h > 0) and (
+                wm_imag_arch_min_cos <= -1.0 or last_wm_cos >= wm_imag_arch_min_cos
+            )
             reh_h = int(getattr(args, "wm_rehearsal_horizon", 0))
             wm_cur_scale = float(getattr(args, "wm_curiosity_scale", 0.0))
             arch_real_scale = float(getattr(args, "arch_realism_scale", 0.0))
@@ -1919,7 +1901,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
             if stage >= 2:
                 elite_params_arch = elites.params_tensor(device=device) if use_elite_archive else None
                 for _ in range(arch_steps):
-                    if arch_real_scale > 0.0 or is_la:
+                    if use_wm_imag_arch or arch_real_scale > 0.0:
                         anc = buffer.sample_recent_wm_anchors(
                             wm,
                             args.arch_states,
@@ -1939,7 +1921,31 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                         )
                         anc_e, anc_h, anc_dz_real = None, None, None
                     optimizers["architect"].zero_grad(set_to_none=True)
-                    if jumpy_trusted and (reh_h > 0 or wm_cur_scale > 0.0):
+                    if use_wm_imag_arch:
+                        a_loss, arch_stats = compute_architect_wm_rehearsal_loss(
+                            architect,
+                            wm,
+                            skill,
+                            critic,
+                            feas,
+                            anc_e,
+                            anc_h,
+                            z_arch,
+                            elite_params=elite_params_arch,
+                            batch_per_profile=args.arch_batch_per_profile,
+                            horizon=wm_imag_arch_h,
+                            macro_k=args.macro_k,
+                            r_k=args.r_k,
+                            gamma=args.gamma,
+                            sigma_q_clip=args.arch_sigma_q_clip,
+                            skill_weight_scale=args.arch_skill_scale,
+                            div_weight_scale=args.arch_div_scale,
+                            wm_curiosity_scale=wm_cur_scale,
+                            discrete_temp=wm_imag_arch_temp,
+                            profiles=active_profiles,
+                        )
+                        arch_stats["wm_imag_arch_active"] = 1.0
+                    elif jumpy_trusted and (reh_h > 0 or wm_cur_scale > 0.0):
                         a_loss, arch_stats = compute_architect_rehearsal_loss(
                             architect,
                             jumpy,
@@ -1958,7 +1964,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                             wm_curiosity_scale=wm_cur_scale,
                             use_traj_diversity=bool(getattr(args, "traj_diversity", True)),
                             profiles=active_profiles,
-                            wm=wm if (arch_real_scale > 0.0 or is_la) else None,
+                            wm=wm if arch_real_scale > 0.0 else None,
                             skill=skill if arch_real_scale > 0.0 else None,
                             anchor_e=anc_e,
                             anchor_h=anc_h,
@@ -1979,7 +1985,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                             skill_weight_scale=args.arch_skill_scale,
                             div_weight_scale=args.arch_div_scale,
                             profiles=active_profiles,
-                            wm=wm if (arch_real_scale > 0.0 or is_la) else None,
+                            wm=wm if arch_real_scale > 0.0 else None,
                             skill=skill if arch_real_scale > 0.0 else None,
                             anchor_e=anc_e,
                             anchor_h=anc_h,
@@ -1987,7 +1993,6 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                             realism_weight_scale=arch_real_scale,
                             realism_action_samples=arch_real_samples,
                             macro_k=args.macro_k,
-                            action_decomp=action_decomp,
                         )
                     a_loss.backward()
                     nn.utils.clip_grad_norm_(architect.parameters(), 5.0)
@@ -2056,6 +2061,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                             wm_frozen=wm_frozen,
                             best_eval_return=best_eval_return,
                             last_wm_dyn=last_wm_dyn,
+                            last_wm_cos=last_wm_cos,
                             last_jumpy_r_rel=last_jumpy_r_rel,
                             last_jumpy_z_rel=last_jumpy_z_rel,
                             r_k_calibrated=r_k_calibrated,
@@ -2088,6 +2094,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                         wm_frozen=wm_frozen,
                         best_eval_return=best_eval_return,
                         last_wm_dyn=last_wm_dyn,
+                        last_wm_cos=last_wm_cos,
                         last_jumpy_r_rel=last_jumpy_r_rel,
                         last_jumpy_z_rel=last_jumpy_z_rel,
                         r_k_calibrated=r_k_calibrated,
@@ -2133,29 +2140,19 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                     critic_stats["q_corr"] = 0.0
             cycle_atts = [a for g in policy_groups for ep in g[0] for a in ep.attempts]
             cycle_cmd_sat = float(np.mean([getattr(a, "cmd_sat", 0.0) for a in cycle_atts])) if cycle_atts else float("nan")
-            if cycle_atts:
-                if is_la:
-                    cycle_cmd_norm_ratio = float(
-                        np.mean([float(np.linalg.norm(a.z_cmd)) / float(np.sqrt(max(1, len(a.z_cmd)))) for a in cycle_atts])
+            cycle_cmd_norm_ratio = (
+                float(
+                    np.mean(
+                        [
+                            float(np.linalg.norm(a.dz_ctrl if getattr(a, "dz_ctrl", None) is not None else (a.z_cmd - a.z_start)))
+                            for a in cycle_atts
+                        ]
                     )
-                else:
-                    cycle_cmd_norm_ratio = (
-                        float(
-                            np.mean(
-                                [
-                                    float(
-                                        np.linalg.norm(
-                                            a.dz_ctrl if getattr(a, "dz_ctrl", None) is not None else (a.z_cmd - a.z_start)
-                                        )
-                                    )
-                                    for a in cycle_atts
-                                ]
-                            )
-                        )
-                        / max(float(args.r_k), 1e-3)
-                    )
-            else:
-                cycle_cmd_norm_ratio = float("nan")
+                )
+                / max(float(args.r_k), 1e-3)
+                if cycle_atts
+                else float("nan")
+            )
             cycle_dir_cos = float(np.mean([getattr(a, "dir_cos", 0.0) for a in cycle_atts])) if cycle_atts else float("nan")
             has_ctrl_res = bool(cycle_atts and getattr(cycle_atts[0], "dz_ctrl", None) is not None)
             rec = {
