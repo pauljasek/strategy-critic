@@ -2139,18 +2139,34 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                 else:
                     critic_stats["q_corr"] = 0.0
             cycle_atts = [a for g in policy_groups for ep in g[0] for a in ep.attempts]
-            cycle_cmd_sat = float(np.mean([getattr(a, "cmd_sat", 0.0) for a in cycle_atts])) if cycle_atts else float("nan")
+            k_win_m = max(1, int(args.macro_k), int(args.k_max))
+            dkm_list = [
+                np.linalg.norm(ep.z[k_win_m:] - ep.z[:-k_win_m], axis=-1)
+                for ep in buffer.episodes[-64:]
+                if ep.z.shape[0] > k_win_m
+            ]
+            r_kmax = (
+                max(float(np.percentile(np.concatenate(dkm_list, axis=0), 90)), 1e-3)
+                if dkm_list
+                else max(float(args.r_k), 1e-3)
+            )
+            cmd_norms_c = [
+                float(np.linalg.norm(a.dz_ctrl if getattr(a, "dz_ctrl", None) is not None else (a.z_cmd - a.z_start)))
+                for a in cycle_atts
+            ]
+            cycle_cmd_sat = (
+                float(np.mean([1.0 if cn > 3.0 * r_kmax else 0.0 for cn in cmd_norms_c]))
+                if cmd_norms_c
+                else float("nan")
+            )
             cycle_cmd_norm_ratio = (
-                float(
-                    np.mean(
-                        [
-                            float(np.linalg.norm(a.dz_ctrl if getattr(a, "dz_ctrl", None) is not None else (a.z_cmd - a.z_start)))
-                            for a in cycle_atts
-                        ]
-                    )
-                )
-                / max(float(args.r_k), 1e-3)
-                if cycle_atts
+                float(np.mean(cmd_norms_c)) / max(float(args.r_k), 1e-3)
+                if cmd_norms_c
+                else float("nan")
+            )
+            cycle_cmd_kmax_ratio = (
+                float(np.mean(cmd_norms_c)) / r_kmax
+                if cmd_norms_c
                 else float("nan")
             )
             cycle_dir_cos = float(np.mean([getattr(a, "dir_cos", 0.0) for a in cycle_atts])) if cycle_atts else float("nan")
@@ -2175,7 +2191,9 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                 ),
                 "cycle_cmd_sat": float(cycle_cmd_sat),
                 "cycle_cmd_norm_ratio": float(cycle_cmd_norm_ratio),
+                "cycle_cmd_kmax_ratio": float(cycle_cmd_kmax_ratio),
                 "r_k": float(args.r_k),
+                "r_kmax": float(r_kmax),
                 "best_elite_ret": float(elites.best.empirical_return) if elites.best else float("nan"),
                 "best_eval_return": float(best_eval_return) if best_eval_return > -1e18 else float("nan"),
                 "wm": wm_stats,

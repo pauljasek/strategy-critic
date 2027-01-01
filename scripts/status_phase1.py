@@ -91,9 +91,14 @@ def summarize_run(run_dir: str) -> None:
     pool_adiv = last.get("cycle_act_div", None)
     pool_adiv_s = f" act_div={pool_adiv:.3f}" if isinstance(pool_adiv, (int, float)) and pool_adiv == pool_adiv else ""
     cmd_sat = last.get("cycle_cmd_sat", None)
+    cmd_km = last.get("cycle_cmd_kmax_ratio", None)
     cmd_nr = last.get("cycle_cmd_norm_ratio", None)
-    cmd_nr_s = f" cmd/rk={cmd_nr:.2f}" if isinstance(cmd_nr, (int, float)) and cmd_nr == cmd_nr else ""
-    cmd_sat_s = f" ov4r={cmd_sat*100:.0f}%" if isinstance(cmd_sat, (int, float)) and cmd_sat == cmd_sat else ""
+    if isinstance(cmd_km, (int, float)) and cmd_km == cmd_km:
+        cmd_nr_s = f" cmd/rkm={cmd_km:.2f}"
+        cmd_sat_s = f" ov3rm={cmd_sat*100:.0f}%" if isinstance(cmd_sat, (int, float)) and cmd_sat == cmd_sat else ""
+    else:
+        cmd_nr_s = f" cmd/rk={cmd_nr:.2f}" if isinstance(cmd_nr, (int, float)) and cmd_nr == cmd_nr else ""
+        cmd_sat_s = f" ov4r={cmd_sat*100:.0f}%" if isinstance(cmd_sat, (int, float)) and cmd_sat == cmd_sat else ""
     wm_dyn = last.get("wm", {}).get("wm_dyn", float("nan"))
     wm_cos = last.get("wm", {}).get("wm_cos", None)
     wm_cos_s = f" wm_cos={wm_cos:+.2f}" if isinstance(wm_cos, (int, float)) and wm_cos == wm_cos else ""
