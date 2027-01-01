@@ -178,6 +178,7 @@ class ProfileTelemetryTracker:
         pred_q0: float,
         behavioral_dist: float,
         arrival_err: float,
+        dir_cos: float = 0.0,
         frontier_mu_drop: float = 0.0,
         frontier_sigma_drop: float = 0.0,
     ) -> None:
@@ -190,6 +191,7 @@ class ProfileTelemetryTracker:
                 "cal_gap": float(pred_q0 - disc_return),
                 "behavioral_dist": float(behavioral_dist),
                 "arrival_err": float(arrival_err),
+                "dir_cos": float(dir_cos),
                 "frontier_mu_drop": float(frontier_mu_drop),
                 "frontier_sigma_drop": float(frontier_sigma_drop),
             }
@@ -205,6 +207,7 @@ class ProfileTelemetryTracker:
             gap = np.array([r["cal_gap"] for r in dq], dtype=np.float64)
             bdist = np.array([r["behavioral_dist"] for r in dq], dtype=np.float64)
             aerr = np.array([r["arrival_err"] for r in dq], dtype=np.float64)
+            dcos = np.array([r.get("dir_cos", 0.0) for r in dq], dtype=np.float64)
             f_mu = np.array([r["frontier_mu_drop"] for r in dq], dtype=np.float64)
             f_sig = np.array([r["frontier_sigma_drop"] for r in dq], dtype=np.float64)
             out[prof] = {
@@ -216,6 +219,7 @@ class ProfileTelemetryTracker:
                 "critic_cal_abs_gap": float(np.abs(gap).mean()),
                 "archive_behav_dist": float(bdist.mean()),
                 "arrival_err_mean": float(aerr.mean()),
+                "dir_cos_mean": float(dcos.mean()),
                 "skill_frontier_mu_drop": float(f_mu.mean()),
                 "skill_frontier_sigma_drop": float(f_sig.mean()),
             }
@@ -414,12 +418,17 @@ def rollout_strategy_episode(
         # Record real commanded attempt (ONLY when executing Skill Layer, never random warmup actions)
         if not use_random_actions:
             arr_dist = float(torch.linalg.vector_norm(z_cur - z_cmd, ord=2).item())
+            dz_real = z_cur - z_tau
+            cn = float(torch.linalg.vector_norm(dz_tau, ord=2).item())
+            rn = float(torch.linalg.vector_norm(dz_real, ord=2).item())
+            dir_cos = float(torch.dot(dz_tau, dz_real).item() / (cn * rn + 1e-8)) if (cn > 1e-6 and rn > 1e-6) else 0.0
             attempts.append(
                 CommandedAttempt(
                     z_start=z_tau.cpu().numpy().astype(np.float32),
                     z_cmd=z_cmd.cpu().numpy().astype(np.float32),
                     arrival_dist=arr_dist,
                     dial_profile=dial_profile,
+                    dir_cos=dir_cos,
                 )
             )
         # Record k-step macro-transition for Strategy Critic Q
@@ -1635,8 +1644,9 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                         mu_drop = mu_pre - float(mu_post.mean().item())
                         sig_drop = sig_pre - float(sig_post.mean().item())
                         arr_err = float(np.mean([a.arrival_dist for a in atts]))
+                        dir_cos_val = float(np.mean([getattr(a, "dir_cos", 0.0) for a in atts]))
                     else:
-                        mu_drop, sig_drop, arr_err = 0.0, 0.0, 0.0
+                        mu_drop, sig_drop, arr_err, dir_cos_val = 0.0, 0.0, 0.0, 0.0
                     telemetry.log_rollout(
                         prof_name,
                         ep_return=mean_ret,
@@ -1645,6 +1655,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                         pred_q0=float(pred_q0_list[idx_r]),
                         behavioral_dist=float(bdist_list[idx_r]),
                         arrival_err=arr_err,
+                        dir_cos=dir_cos_val,
                         frontier_mu_drop=mu_drop,
                         frontier_sigma_drop=sig_drop,
                     )

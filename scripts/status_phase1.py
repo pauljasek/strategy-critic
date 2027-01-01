@@ -99,14 +99,16 @@ def summarize_run(run_dir: str) -> None:
     profs = last.get("profiles", {})
     if profs:
         print(
-            "  profile           |   n |  ret_mu |  ret_p90 |  bt_rate | cal_gap | behav_d | arr_err | fr_mu_dp | fr_sig_dp"
+            "  profile           |   n |  ret_mu |  ret_p90 |  bt_rate | cal_gap | behav_d | arr_err | dir_cos | fr_mu_dp | fr_sig_dp"
         )
         for name in sorted(profs.keys()):
             m = profs[name]
+            dcos = m.get("dir_cos_mean", float("nan"))
+            dcos_s = f"{dcos:+7.3f}" if (isinstance(dcos, (int, float)) and dcos == dcos) else "    nan"
             print(
                 f"  {name:17s} | {int(m['n']):3d} | {m['return_mean']:7.1f} | {m['return_p90']:8.1f} | "
                 f"{m['elite_breakthrough_rate']:8.3f} | {m['critic_cal_gap']:+7.1f} | "
-                f"{m['archive_behav_dist']:7.3f} | {m['arrival_err_mean']:7.3f} | "
+                f"{m['archive_behav_dist']:7.3f} | {m['arrival_err_mean']:7.3f} | {dcos_s} | "
                 f"{m['skill_frontier_mu_drop']:+8.4f} | {m['skill_frontier_sigma_drop']:+9.4f}"
             )
 

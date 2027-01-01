@@ -659,6 +659,7 @@ class CommandedAttempt:
     arrival_dist: float        # ||z_{t+k} - z_cmd||_2
     dial_profile: str = "random"
     episode_id: int = -1
+    dir_cos: float = 0.0       # cos(z_cmd - z_start, z_{t+k} - z_start) in [-1, 1]
 
 
 @dataclass
