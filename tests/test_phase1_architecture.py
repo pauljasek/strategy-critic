@@ -577,21 +577,39 @@ def test_mop_jepa_skill_imagination_hindsight_and_backprop_hard_boundary():
     h0 = torch.randn(B, wm.d_h)
     z0 = torch.cat([e0, torch.tanh(wm.m_proj_ema(h0))], dim=-1)
 
-    # 1. Hindsight branch rollout & plain gamma^Delta WGCSL loss (pi_theta only)
-    branches = rollout_imagined_skill_branches(wm, skill, e0, h0, z0, horizon=6, r_k=2.0)
-    assert branches["z_seq"].shape == (B, 7, wm.d_z)
-    assert branches["act_vec"].shape == (B, 6, 2)
+    # 1. Hindsight branch rollout (horizon=16) & wm_unc-weighted gamma^Delta WGCSL loss (pi_theta only)
+    branches = rollout_imagined_skill_branches(wm, skill, e0, h0, z0, horizon=16, r_k=2.0)
+    assert branches["z_seq"].shape == (B, 17, wm.d_z)
+    assert branches["act_vec"].shape == (B, 16, 2)
+    assert branches["conf"].shape == (B, 17)
+    assert bool(((branches["conf"] > 0.0) & (branches["conf"] <= 1.0 + 1e-6)).all().item())
 
     for p in wm.parameters():
         p.grad = None
     for p in skill.parameters():
         p.grad = None
 
-    hs_loss, hs_stats = compute_skill_imagined_hindsight_loss(skill, branches, batch_size=32, gamma=0.99)
-    assert torch.isfinite(hs_loss) and "imag_hs_loss" in hs_stats
+    hs_loss, hs_stats = compute_skill_imagined_hindsight_loss(skill, branches, batch_size=32, gamma=0.95)
+    assert torch.isfinite(hs_loss) and "imag_hs_loss" in hs_stats and "imag_hs_conf" in hs_stats
+    assert 0.0 < hs_stats["imag_hs_conf"] <= 1.0
     hs_loss.backward()
     assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in skill.parameters())
     assert all(p.grad is None for p in wm.parameters()), "Imagined hindsight must not backprop into wm!"
+
+    # 1b. Verify uncapped k_max=0 real hindsight samples full geometric deltas > 16 on long episodes
+    long_ep = EpisodeTrajectory(
+        episode_id=1,
+        obs=np.zeros((41, 8), dtype=np.float32),
+        act_vec=np.zeros((40, 2), dtype=np.float32),
+        act_raw=np.zeros((40, 2), dtype=np.float32),
+        rew=np.ones((40,), dtype=np.float32),
+        done=np.zeros((40,), dtype=np.float32),
+        z=np.random.default_rng(0).standard_normal((41, wm.d_z)).astype(np.float32),
+        total_return=40.0,
+    )
+    hb_uncapped = sample_hindsight_batch([long_ep], 128, k_max=0, gamma=0.95, num_negatives=0, rng=np.random.default_rng(1))
+    assert int(hb_uncapped["delta"].max().item()) > 16
+    assert int(hb_uncapped["delta"].min().item()) >= 1
 
     # 2. Direct continuous-action backprop through frozen MoP-JEPA into pi_theta ONLY
     for p in wm.parameters():

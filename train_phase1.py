@@ -467,13 +467,14 @@ def rollout_strategy_episode(
                 )
             )
 
-    # Multi-step closest-approach Feasibility backfill (when k_max > macro_k, purely real trajectory data)
-    k_win = max(int(macro_k), int(k_max))
-    if attempts and k_win > int(macro_k) and len(z_list) > 1:
+    # Multi-step closest-approach Feasibility backfill (when k_max <= 0 uncapped or k_max > macro_k, purely real data)
+    uncapped_k = int(k_max) <= 0
+    k_win = 0 if uncapped_k else max(int(macro_k), int(k_max))
+    if attempts and (uncapped_k or k_win > int(macro_k)) and len(z_list) > 1:
         z_arr_ep = np.stack(z_list, axis=0)
         n_z = z_arr_ep.shape[0]
         for att, t0 in zip(attempts, attempt_starts):
-            t1 = min(n_z, t0 + k_win + 1)
+            t1 = n_z if uncapped_k else min(n_z, t0 + k_win + 1)
             if t1 > t0 + 1:
                 win = z_arr_ep[t0 + 1 : t1]
                 dists = np.linalg.norm(win - att.z_cmd[None, :], axis=-1)
@@ -898,12 +899,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--freeze-jepa-after-stage0", action="store_true", default=False, help="Freeze MoP-JEPA after Stage 0 (default: OFF so WM adapts to newly discovered good states)")
     p.add_argument("--no-freeze-jepa-after-stage0", action="store_false", dest="freeze_jepa_after_stage0")
     p.add_argument("--jepa-slow-steps", type=int, default=8, help="Slow MoP-JEPA steps per cycle after Stage 0")
+    p.add_argument("--wm-train-horizon", type=int, default=8, help="Open-loop multi-step training horizon for MoP-JEPA dynamics")
+    p.add_argument("--wm-gamma", type=float, default=0.85, help="Per-step horizon discount gamma_wm for MoP-JEPA multi-step dynamics loss")
     p.add_argument("--wm-refresh-every", type=int, default=10, help="Refresh stored replay latents under live MoP-JEPA EMA every N cycles when unfrozen (0=off)")
     p.add_argument("--wm-recency-frac", type=float, default=0.5, help="Fraction of MoP-JEPA batch sampled from recent episodes (balances new good states vs old replay)")
 
     # Node 1: Skill Layer & Feasibility Ensemble
     p.add_argument("--macro-k", type=int, default=1, help="Macro planning horizon k (1 = Strategy acts every step)")
-    p.add_argument("--k-max", type=int, default=2, help="Hindsight cap k_max (~1.5k-2k)")
+    p.add_argument("--k-max", type=int, default=0, help="Hindsight cap k_max (0 = uncapped soft geometric horizon via --skill-gamma)")
     p.add_argument("--r-k", type=float, default=4.0, help="Strategy max local displacement radius r_k")
     p.add_argument("--r-max", type=float, default=8.0, help="Skill Layer clamped radius r_max")
     p.add_argument("--auto-r-k", action="store_true", default=True, help="Auto-calibrate r_k to real Stage-0 p90(||z_{t+k}-z_t||_2)")
@@ -1262,6 +1265,8 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
             total_env_steps += ep.length
 
         # Pre-fit MoP-JEPA on seed rollouts and hard-sync EMA so initial latent space is grounded
+        wm_train_h = max(1, int(getattr(args, "wm_train_horizon", 8)))
+        wm_gamma = float(getattr(args, "wm_gamma", 0.85))
         for _ in range(max(4, int(args.wm_stage0_steps))):
             seq_b = buffer.sample_wm_sequences(args.wm_batch_size, args.wm_seq_len, np_rng, device=device)
             optimizers["wm"].zero_grad(set_to_none=True)
@@ -1272,6 +1277,8 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                 seq_b["rew"],
                 seq_b["cont"],
                 seq_b["is_first"],
+                train_horizon=wm_train_h,
+                gamma_wm=wm_gamma,
             )
             wm_loss.backward()
             nn.utils.clip_grad_norm_(wm.trainable_parameters(), 5.0)
@@ -1315,10 +1322,11 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                 wm_frozen = True
 
             # Scale-free auto-calibration of r_k to empirical p90(||z_{t+k} - z_t||_2) after Stage 0
-            # Anchored to max(macro_k, 4) (capped by k_max) so increasing k_max (e.g. 8 -> 16) does
-            # not inflate the Strategy's unit output scale r_k or Feasibility normalization.
+            # Anchored to max(macro_k, 4) (capped by k_max when finite > 0) so increasing/uncapping
+            # k_max does not inflate the Strategy's unit output scale r_k or Feasibility normalization.
             if stage >= 1 and getattr(args, "auto_r_k", True) and not r_k_calibrated:
-                k_step = min(max(1, int(args.k_max)), max(1, int(args.macro_k), 4))
+                base_k = max(1, int(args.macro_k), 4)
+                k_step = min(int(args.k_max), base_k) if int(args.k_max) > 0 else base_k
                 dk_list = [
                     np.linalg.norm(ep.z[k_step:] - ep.z[:-k_step], axis=-1)
                     for ep in buffer.episodes
@@ -1594,6 +1602,8 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
             wm_stats: dict[str, float] = {}
             wm_steps = int(args.wm_stage0_steps) if stage == 0 else (0 if wm_frozen else int(args.jepa_slow_steps))
             wm_rec_frac = float(getattr(args, "wm_recency_frac", 0.5))
+            wm_train_h = max(1, int(getattr(args, "wm_train_horizon", 8)))
+            wm_gamma = float(getattr(args, "wm_gamma", 0.85))
             if wm_steps > 0 and not wm.is_frozen:
                 for _ in range(wm_steps):
                     seq_b = buffer.sample_wm_sequences(
@@ -1612,6 +1622,8 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                         seq_b["rew"],
                         seq_b["cont"],
                         seq_b["is_first"],
+                        train_horizon=wm_train_h,
+                        gamma_wm=wm_gamma,
                     )
                     wm_loss.backward()
                     nn.utils.clip_grad_norm_(wm.trainable_parameters(), 5.0)
@@ -1639,7 +1651,11 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
             imag_active = (imag_mode != "none") and (imag_thresh <= 0.0 or last_wm_dyn <= imag_thresh)
             imag_h = int(getattr(args, "skill_imag_horizon", 0))
             if imag_h <= 0:
-                imag_h = min(max(int(args.macro_k), int(args.k_max)), 8)
+                max_imag_h = 2 * max(4, wm_train_h)
+                if int(args.k_max) <= 0:
+                    imag_h = max_imag_h
+                else:
+                    imag_h = min(max(int(args.macro_k), int(args.k_max)), max_imag_h)
             imag_branches = None
 
             if imag_active and imag_mode in ("hindsight", "both"):
@@ -2196,12 +2212,24 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                 else:
                     critic_stats["q_corr"] = 0.0
             cycle_atts = [a for g in policy_groups for ep in g[0] for a in ep.attempts]
-            k_win_m = max(1, int(args.macro_k), int(args.k_max))
-            dkm_list = [
-                np.linalg.norm(ep.z[k_win_m:] - ep.z[:-k_win_m], axis=-1)
-                for ep in buffer.episodes[-64:]
-                if ep.z.shape[0] > k_win_m
-            ]
+            dkm_list: list[np.ndarray] = []
+            if int(args.k_max) <= 0:
+                # Uncapped soft horizon: measure empirical p90 episode-span reach max_{t'>t} ||z_{t'}-z_t||_2
+                for ep in buffer.episodes[-64:]:
+                    n_z_ep = ep.z.shape[0]
+                    if n_z_ep > 1:
+                        t_starts = np.linspace(0, n_z_ep - 2, min(16, n_z_ep - 1), dtype=np.int64)
+                        spans = [
+                            float(np.linalg.norm(ep.z[t0 + 1 :] - ep.z[t0 : t0 + 1], axis=-1).max())
+                            for t0 in t_starts
+                        ]
+                        dkm_list.append(np.asarray(spans, dtype=np.float32))
+            else:
+                k_win_m = max(1, int(args.macro_k), int(args.k_max))
+                for ep in buffer.episodes[-64:]:
+                    if ep.z.shape[0] > 1:
+                        k_ep = min(k_win_m, ep.z.shape[0] - 1)
+                        dkm_list.append(np.linalg.norm(ep.z[k_ep:] - ep.z[:-k_ep], axis=-1))
             r_kmax = (
                 max(float(np.percentile(np.concatenate(dkm_list, axis=0), 90)), 1e-3)
                 if dkm_list

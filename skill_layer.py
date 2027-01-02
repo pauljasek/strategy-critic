@@ -411,7 +411,7 @@ def sample_hindsight_batch(
     d_act = valid[0].act_vec.shape[1]
     B = int(batch_size)
     K = max(0, int(num_negatives))
-    k_cap = max(1, int(k_max))
+    k_cap = int(k_max)
 
     # Weight episode sampling proportionally to episode length so every timestep is uniform
     lengths = np.fromiter((e.length for e in valid), dtype=np.int64, count=n_eps)
@@ -422,7 +422,8 @@ def sample_hindsight_batch(
     ep_starts = cum_len - lengths
     ts = flat_idx - ep_starts[anchor_ep_idx]
     ep_lens = lengths[anchor_ep_idx]
-    max_deltas = np.minimum(k_cap, ep_lens - ts)
+    # k_max <= 0: uncapped soft geometric horizon over entire remaining episode (T - t)
+    max_deltas = np.minimum(k_cap, ep_lens - ts) if k_cap > 0 else (ep_lens - ts)
 
     # Vectorized analytic inverse-CDF sampling of truncated Geom(gamma) on {1, ..., max_delta}
     u = rng.random(B)
@@ -662,11 +663,14 @@ def rollout_imagined_skill_branches(
 
     z_seq = [z0]
     alive_seq = [torch.ones(B, device=device, dtype=dtype)]
+    conf_seq = [torch.ones(B, device=device, dtype=dtype)]
     act_vec_seq: list[torch.Tensor] = []
     act_raw_seq: list[torch.Tensor] = []
 
     e_cur, h_cur, z_cur = e0, h0, z0
     alive_cur = alive_seq[0]
+    conf_cur = conf_seq[0]
+    r_scale = max(float(r_k), 1e-3)
 
     # Temporally-correlated AR(1) exploratory action state for continuous random branches
     if skill.action_type == "continuous":
@@ -696,23 +700,33 @@ def rollout_imagined_skill_branches(
             a_raw = torch.where(use_pol_mask, a_pol_int, a_rand_int)
             a_vec = F.one_hot(a_raw, num_classes=d_act).to(dtype)
 
-        e_next, h_next, z_next, c_hat = wm.imagine_step(
-            e_cur, h_cur, z_cur, a_vec, mode_sampling="categorical", detach_gru_action=True
-        )
+        if hasattr(wm, "imagine_step_full"):
+            e_next, h_next, z_next, _, c_hat, wm_unc = wm.imagine_step_full(
+                e_cur, h_cur, z_cur, a_vec, mode_sampling="categorical", detach_gru_action=True
+            )
+            step_conf = torch.exp(-(wm_unc.clamp(min=0.0) / r_scale))
+        else:
+            e_next, h_next, z_next, c_hat = wm.imagine_step(
+                e_cur, h_cur, z_cur, a_vec, mode_sampling="categorical", detach_gru_action=True
+            )
+            step_conf = torch.ones_like(alive_cur)
         alive_next = alive_cur * c_hat.clamp(0.0, 1.0)
+        conf_next = conf_cur * step_conf
 
         act_vec_seq.append(a_vec)
         act_raw_seq.append(a_raw)
         z_seq.append(z_next)
         alive_seq.append(alive_next)
+        conf_seq.append(conf_next)
 
-        e_cur, h_cur, z_cur, alive_cur = e_next, h_next, z_next, alive_next
+        e_cur, h_cur, z_cur, alive_cur, conf_cur = e_next, h_next, z_next, alive_next, conf_next
 
     return {
         "z_seq": torch.stack(z_seq, dim=1),          # [B, H + 1, d_z]
         "act_vec": torch.stack(act_vec_seq, dim=1),  # [B, H, d_act]
         "act_raw": torch.stack(act_raw_seq, dim=1),  # [B, H, d_act] or [B, H]
         "alive": torch.stack(alive_seq, dim=1),      # [B, H + 1]
+        "conf": torch.stack(conf_seq, dim=1),        # [B, H + 1] cumulative exp(-wm_unc / r_k)
     }
 
 
@@ -728,11 +742,13 @@ def compute_skill_imagined_hindsight_loss(
     """Plain gamma^Delta-weighted hindsight WGCSL loss on imagined branches for pi_theta ONLY.
 
     Never uses ContrastiveActionLift or FeasibilityEnsemble (hard real-data boundary).
+    Attenuates pairs across uncertain open-loop steps via cumulative WM epistemic confidence.
     """
     z_seq = branches["z_seq"]        # [N, H + 1, d_z]
     act_vec = branches["act_vec"]    # [N, H, d_act]
     act_raw = branches["act_raw"]    # [N, H, ...]
     alive = branches["alive"]        # [N, H + 1]
+    conf = branches.get("conf", None)
 
     N, Hp1, d_z = z_seq.shape
     H = Hp1 - 1
@@ -751,6 +767,11 @@ def compute_skill_imagined_hindsight_loss(
     z_t = z_seq[b_idx, t_idx]            # [B, d_z]
     z_pos = z_seq[b_idx, f_idx]          # [B, d_z]
     alive_w = alive[b_idx, f_idx].detach()
+    if conf is not None:
+        # Exact interval confidence exp(-sum_{s=t}^{f-1} wm_unc_s / r_k) in (0, 1]
+        conf_w = (conf[b_idx, f_idx] / conf[b_idx, t_idx].clamp(min=1e-4)).clamp(0.0, 1.0).detach()
+    else:
+        conf_w = torch.ones_like(alive_w)
 
     # Small distance-scaled jitter matching real hindsight conditioning
     dist = torch.linalg.vector_norm(z_pos - z_t, ord=2, dim=-1, keepdim=True)
@@ -760,7 +781,7 @@ def compute_skill_imagined_hindsight_loss(
     act_tgt = act_raw[b_idx, t_idx] if skill.action_type == "discrete" else act_vec[b_idx, t_idx]
     logp = skill.log_prob(z_t, z_pos_jit, act_tgt)
     gamma_w = torch.pow(float(gamma), delta.to(logp.dtype))
-    weights = gamma_w * alive_w
+    weights = gamma_w * alive_w * conf_w
     loss = -(weights * logp).mean()
 
     with torch.no_grad():
@@ -768,6 +789,7 @@ def compute_skill_imagined_hindsight_loss(
             "imag_hs_loss": float(loss.item()),
             "imag_hs_logp": float(logp.mean().item()),
             "imag_hs_alive": float(alive_w.mean().item()),
+            "imag_hs_conf": float(conf_w.mean().item()),
             "imag_hs_dist": float(dist.mean().item()),
         }
     return loss, stats
