@@ -1149,3 +1149,98 @@ def test_v19_wm_skill_closed_loop_rehearsal_and_end_to_end(tmp_path):
     assert recs_a[-1]["architect"]["arch_loss"] == pytest.approx(
         recs_b[-1]["architect"]["arch_loss"], abs=1e-5
     )
+
+
+def test_time_aware_critic_and_continuous_film_dials():
+    from mop_jepa import compute_time_feature
+    from phase1_strategy import label_continuous_dial, sample_continuous_dials
+    from wm_acceleration import compute_architect_wm_rehearsal_loss
+
+    torch.manual_seed(17)
+    # 1. Time feature helper: exact finite horizon + smooth open-ended fallback
+    assert compute_time_feature(0, 500) == pytest.approx(0.0)
+    assert compute_time_feature(250, 500) == pytest.approx(0.5)
+    assert compute_time_feature(500, 500) == pytest.approx(1.0)
+    assert compute_time_feature(600, 500) == pytest.approx(1.0)
+    assert 0.0 < compute_time_feature(500, None) < 1.0
+
+    # 2. Time-aware Critic cleanly resolves identical states at t=0 vs t=499 under gamma=1.0
+    d_z = 12
+    spec = build_strategy_spec(d_z=d_z, hidden_dim=16)
+    critic = Phase1StrategyCriticEnsemble(
+        graph_spec=spec,
+        d_z=d_z,
+        num_members=2,
+        d_model=16,
+        num_layers=1,
+        num_heads=2,
+        q_hidden_dim=32,
+        use_dz=False,
+        use_time=True,
+    )
+    fp = sample_random_strategy_params(spec)
+    perm1 = torch.randperm(16)
+    fp_perm = _permute_strategy_hidden(fp, spec, 1, perm1)
+
+    z_same = torch.randn(1, 4, d_z)
+    tau_vals = torch.tensor([[0.0, 0.33, 0.66, 0.99]], dtype=torch.float32)
+    critic.eval()
+    v1, _ = critic.forward_mean_std(fp.unsqueeze(0), z_same, None, tau=tau_vals)
+    v2, _ = critic.forward_mean_std(fp_perm.unsqueeze(0), z_same, None, tau=tau_vals)
+    assert torch.allclose(v1, v2, atol=1e-4)
+
+    # PopArt invariance with use_time=True
+    critic.set_return_stats_from_raw(torch.tensor([1.0, 500.0]))
+    v_before, _ = critic.forward_mean_std(fp.unsqueeze(0), z_same, None, tau=tau_vals)
+    critic.set_return_stats_from_raw(torch.tensor([10.0, 250.0, 500.0]))
+    v_after, _ = critic.forward_mean_std(fp.unsqueeze(0), z_same, None, tau=tau_vals)
+    assert torch.allclose(v_before, v_after, atol=1e-4)
+
+    # Fit identical state z0 with RTG=500 at tau=0.0 and RTG=1 at tau=0.998 (impossible without tau!)
+    critic.train()
+    opt = torch.optim.Adam(critic.members.parameters(), lr=1e-2)
+    z_id = torch.zeros(2, 4, d_z)
+    tau_b = torch.tensor([[0.0, 0.25, 0.75, 0.998], [0.0, 0.25, 0.75, 0.998]], dtype=torch.float32)
+    tau_n = (tau_b + 0.002).clamp(0.0, 1.0)
+    rtg_b = 500.0 * (1.0 - tau_b)
+    r_b = torch.ones(2, 4)
+    done_b = torch.tensor([[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]], dtype=torch.float32)
+    steps_b = torch.ones(2, 4)
+    fps2 = torch.stack([fp, fp_perm], dim=0)
+    for _ in range(80):
+        opt.zero_grad()
+        loss, _ = critic.td_loss(
+            fps2, z_id, None, r_b, z_id, done_b, steps_b,
+            rtg=rtg_b, tau=tau_b, tau_next=tau_n, gamma=1.0, mc_weight=1.0, td_weight=0.0, init_weight=0.0,
+        )
+        loss.backward()
+        opt.step()
+    critic.eval()
+    with torch.no_grad():
+        v_fit, _ = critic.forward_mean_std(fps2[:1], z_id[:1], None, tau=tau_b[:1])
+    assert float(v_fit[0, 0].item()) > float(v_fit[0, -1].item()) + 250.0, f"Time-aware Critic failed to separate t=0 vs t=499: {v_fit}"
+
+    # 3. Continuous FiLM dials + WM rehearsal with deterministic time advancement
+    wm = MoPJEPAWorldModel(d_obs=4, d_act=2, action_type="discrete", d_e=8, d_m=4, d_h=16, n_modes=2)
+    skill = SkillController(d_z=wm.d_z, action_dim=2, action_type="discrete", hidden_dim=32)
+    feas = FeasibilityEnsemble(d_z=wm.d_z, num_members=2, hidden_dim=32)
+    arch = StrategyArchitect(spec, seed_dim=16, hidden_dim=64)
+    d_cont = sample_continuous_dials(12, exploit_frac=0.25)
+    assert [label_continuous_dial(d_cont[i]) for i in range(3)] == ["exploit"] * 3
+    assert (d_cont[:3, 2] == 0.0).all()
+
+    obs0 = torch.randn(4, 4)
+    z0, h0, e0 = wm.step_belief(obs0, torch.zeros(4, 2), torch.zeros(4, wm.d_h), is_first=True)
+    tau0 = torch.tensor([0.0, 0.25, 0.5, 0.99], dtype=torch.float32)
+    a_loss, a_stats = compute_architect_wm_rehearsal_loss(
+        arch, wm, skill, critic, feas, e0, h0, z0,
+        batch_per_profile=2, horizon=4, macro_k=1, r_k=2.0, gamma=1.0,
+        direct_critic_weight=0.05, imag_lambda=0.95,
+        continuous_dials=True, div_mult_max=5.0,
+        tau0=tau0, dt_norm=1.0 / 500.0,
+    )
+    assert torch.isfinite(a_loss)
+    a_loss.backward()
+    assert a_stats["arch_div_mult"] <= 5.0 * a_stats["arch_q_scale"] + 1e-4
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in arch.parameters())
+

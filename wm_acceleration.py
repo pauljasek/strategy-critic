@@ -381,6 +381,8 @@ def rehearse_strategies_wm_skill(
     stochastic: bool = True,
     direct_critic_weight: float = 1.0,
     imag_lambda: float = 1.0,
+    tau0: torch.Tensor | None = None,
+    dt_norm: float = 0.0,
 ) -> dict[str, torch.Tensor]:
     """Differentiable closed-loop MoP-JEPA rehearsal: Stochastic Strategy S(z, eps) -> Deterministic Skill -> MoP-JEPA -> V.
 
@@ -392,12 +394,16 @@ def rehearse_strategies_wm_skill(
       (0.0 = pure Generalized Policy Iteration `V(sg(theta_S), z_h)` eliminating adversarial
       weight-space hacking; 1.0 = full direct + physics gradient).
     - `imag_lambda`: TD(lambda) mixing across imagined steps `h=1..H` (1.0 = terminal bootstrap only).
+    - `tau0`, `dt_norm`: anchor normalized episode time `[M]` and per-micro-step increment `1/T_max`
+      for exact deterministic time advancement into a time-aware Critic `V(theta_S, z, tau)`.
     """
     B = theta_s.shape[0]
     M = z0.shape[0]
     H_m = max(1, int(horizon_macro))
     device, dtype = z0.device, z0.dtype
     is_noise_injected = int(strategy_spec.layer_dims[0]) > int(z0.shape[-1])
+    use_time = bool(getattr(critic, "use_time", False))
+    dt_step = max(0.0, float(dt_norm))
 
     wm_req = [p.requires_grad for p in wm.parameters()]
     sk_req = [p.requires_grad for p in skill.parameters()]
@@ -413,11 +419,16 @@ def rehearse_strategies_wm_skill(
         e_cur = e0.unsqueeze(0).expand(B, M, -1).reshape(B * M, -1)
         h_cur = h0.unsqueeze(0).expand(B, M, -1).reshape(B * M, -1)
         z_cur = z0.unsqueeze(0).expand(B, M, -1).reshape(B * M, -1)
+        if tau0 is not None:
+            tau_cur = tau0.to(device=device, dtype=dtype).unsqueeze(0).expand(B, M).reshape(B * M)
+        else:
+            tau_cur = torch.zeros(B * M, device=device, dtype=dtype)
 
         g_acc = torch.zeros(B * M, device=device, dtype=dtype)
         disc_alive = torch.ones(B * M, device=device, dtype=dtype)
         wm_unc_acc = torch.zeros(B * M, device=device, dtype=dtype)
         z_traj_list: list[torch.Tensor] = []
+        tau_traj_list: list[torch.Tensor] = []
         r_macro_list: list[torch.Tensor] = []
         c_macro_list: list[torch.Tensor] = []
         dz0_out = None
@@ -453,12 +464,16 @@ def rehearse_strategies_wm_skill(
                 )
                 r_m = r_m + c_m * r_hat
                 c_step = float(gamma) * c_hat.clamp(0.0, 1.0)
+                if dt_step > 0.0:
+                    tau_cur = (tau_cur + dt_step).clamp(0.0, 1.0)
+                    c_step = c_step * (tau_cur < 1.0 - 1e-6).to(dtype)
                 c_m = c_m * c_step
                 g_acc = g_acc + disc_alive * r_hat
                 wm_unc_acc = wm_unc_acc + wm_unc
                 disc_alive = disc_alive * c_step
 
             z_traj_list.append(z_cur.view(B, M, -1))
+            tau_traj_list.append(tau_cur.view(B, M))
             r_macro_list.append(r_m.view(B, M))
             c_macro_list.append(c_m.view(B, M))
 
@@ -471,11 +486,13 @@ def rehearse_strategies_wm_skill(
             th_v = theta_s.detach() + dw * (theta_s - theta_s.detach())
 
         z_traj_stack = torch.stack(z_traj_list, dim=1)  # [B, H_m, M, d_z]
+        tau_traj_stack = torch.stack(tau_traj_list, dim=1) if use_time else None  # [B, H_m, M]
         lam = float(imag_lambda)
         if lam < 1.0 and H_m > 1 and not getattr(critic, "use_dz", True):
             readouts = [net.encode_strategy(th_v) for net in critic.members]
             z_all = z_traj_stack.reshape(B, H_m * M, -1)
-            q_all = critic.forward_from_readouts(readouts, z_all, None, use_target=False)  # [B, H_m*M, E]
+            tau_all = tau_traj_stack.reshape(B, H_m * M) if tau_traj_stack is not None else None
+            q_all = critic.forward_from_readouts(readouts, z_all, None, tau=tau_all, use_target=False)  # [B, H_m*M, E]
             v_all = q_all.mean(dim=-1).view(B, H_m, M)
             sig_all = torch.sqrt(q_all.var(dim=-1, unbiased=False) + 1e-6).view(B, H_m, M)
             g_lam = v_all[:, -1]
@@ -486,6 +503,7 @@ def rehearse_strategies_wm_skill(
             sigma_q_term = sig_all.mean(dim=1)
         else:
             z_term = z_cur.view(B, M, -1)
+            tau_term = tau_cur.view(B, M) if use_time else None
             if getattr(critic, "use_dz", True):
                 mu_term, sig_term = batched_strategy_dist(
                     theta_s,
@@ -498,7 +516,7 @@ def rehearse_strategies_wm_skill(
                 dz_term = (mu_term + sig_term * torch.randn_like(mu_term)) if (not is_noise_injected and stochastic) else mu_term
             else:
                 dz_term = None
-            q_term, sigma_q_term = critic.forward_mean_std(th_v, z_term, dz_term, use_target=False)
+            q_term, sigma_q_term = critic.forward_mean_std(th_v, z_term, dz_term, tau=tau_term, use_target=False)
             g_hat = g_acc.view(B, M) + disc_alive.view(B, M) * q_term
     finally:
         for p, r in zip(wm.parameters(), wm_req):
@@ -616,6 +634,8 @@ def compute_architect_wm_rehearsal_loss(
     imag_lambda: float = 1.0,
     continuous_dials: bool = False,
     div_mult_max: float = 5.0,
+    tau0: torch.Tensor | None = None,
+    dt_norm: float = 0.0,
     profiles: Sequence[DialProfile] = DIAL_PROFILES,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Train Strategy Architect A_phi via differentiable closed-loop (S -> Skill -> MoP-JEPA -> Q) rollouts.
@@ -662,6 +682,8 @@ def compute_architect_wm_rehearsal_loss(
         discrete_temp=discrete_temp,
         direct_critic_weight=direct_critic_weight,
         imag_lambda=imag_lambda,
+        tau0=tau0,
+        dt_norm=dt_norm,
     )
 
     g_hat_b = reh["g_hat"].mean(dim=-1)  # [B]

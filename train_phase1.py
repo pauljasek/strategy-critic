@@ -46,6 +46,7 @@ from mop_jepa import (
     Phase1ReplayBuffer,
     action_to_vec,
     compute_mop_jepa_loss,
+    compute_time_feature,
     inspect_env_spec,
     make_phase1_env,
     scale_action_to_env,
@@ -454,8 +455,11 @@ def rollout_strategy_episode(
             )
             attempt_starts.append(t_macro_start)
         # Record k-step macro-transition for Strategy Critic Q
+        max_ep_steps = env_spec.get("max_episode_steps", None)
         if strategy_id >= 0:
             mt_done = 1.0 if ((terminated or truncated) if float(gamma) >= 1.0 - 1e-9 else terminated) else 0.0
+            tau_start = compute_time_feature(t_macro_start, max_ep_steps)
+            tau_end = compute_time_feature(t_macro_start + int(steps_taken), max_ep_steps)
             macro_transitions.append(
                 MacroTransition(
                     z_tau=z_tau.cpu().numpy().astype(np.float32),
@@ -466,6 +470,8 @@ def rollout_strategy_episode(
                     steps_taken=int(steps_taken),
                     strategy_id=int(strategy_id),
                     dial_profile=dial_profile,
+                    tau=tau_start,
+                    tau_next=tau_end,
                 )
             )
 
@@ -510,6 +516,7 @@ def rollout_strategy_episode(
         strategy_id=int(strategy_id),
         attempts=attempts,
         macro_transitions=macro_transitions,
+        max_episode_steps=env_spec.get("max_episode_steps", None),
     )
 
 
@@ -772,12 +779,21 @@ def evaluate_phase1_fresh(
     cands = architect.sample_strategies(cand_dials, device=dev, rng=gen_rng)  # [K, P]
 
     if buffer.num_episodes > 0 and k_cand > 1:
-        z_eval = buffer.sample_recent_states(
-            min(32, max(8, int(arch_states))),
-            np_eval_rng,
-            recency_episodes=recency_episodes,
-            device=dev,
-        )
+        n_eval_s = min(32, max(8, int(arch_states)))
+        if bool(getattr(critic, "use_time", False)):
+            z_eval = buffer.sample_recent_init_states(
+                n_eval_s,
+                np_eval_rng,
+                recency_episodes=recency_episodes,
+                device=dev,
+            )
+        else:
+            z_eval = buffer.sample_recent_states(
+                n_eval_s,
+                np_eval_rng,
+                recency_episodes=recency_episodes,
+                device=dev,
+            )
         M = z_eval.shape[0]
         z_rep = z_eval.unsqueeze(0).expand(k_cand, M, -1)
         mu_dz, sig_dz = batched_strategy_dist(
@@ -962,6 +978,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--critic-bootstrap-prob", type=float, default=0.85)
     p.add_argument("--critic-use-dz", action="store_true", default=False, help="Legacy Q(theta_S, z, dz) Critic head (default False = pure V(theta_S, z))")
     p.add_argument("--no-critic-use-dz", action="store_false", dest="critic_use_dz")
+    p.add_argument("--critic-use-time", action="store_true", default=True, help="Pass normalized episode progress tau_t into Critic V(theta_S, z, tau) for exact undiscounted finite-horizon values")
+    p.add_argument("--no-critic-use-time", action="store_false", dest="critic_use_time")
     p.add_argument("--gamma", type=float, default=1.0, help="Reward discount factor (1.0 = undiscounted full-episode return, matching main)")
     p.add_argument("--skill-gamma", type=float, default=0.95, help="Geometric step weighting gamma^Delta for Skill Layer WGCSL hindsight only")
 
@@ -1156,6 +1174,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
         critic_arch="hier_gt",
         r_k=args.r_k,
         use_dz=bool(getattr(args, "critic_use_dz", False)),
+        use_time=bool(getattr(args, "critic_use_time", True)),
     ).to(device)
 
     architect = StrategyArchitect(
@@ -1938,6 +1957,9 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                         init_z=cb["init_z"],
                         init_dz=cb["init_dz"],
                         init_rtg=cb["init_rtg"],
+                        tau=cb["tau"],
+                        tau_next=cb["tau_next"],
+                        init_tau=cb["init_tau"],
                         gamma=args.gamma,
                         mc_weight=mc_w,
                         td_weight=td_w,
@@ -1986,6 +2008,12 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
             wm_imag_arch_temp = float(getattr(args, "wm_imag_arch_temp", 1.0))
             wm_imag_arch_direct_w = float(getattr(args, "wm_imag_arch_direct_weight", 1.0))
             wm_imag_arch_lam = float(getattr(args, "wm_imag_arch_lambda", 1.0))
+            max_ep_steps_env = env_spec.get("max_episode_steps", None)
+            dt_norm_env = (
+                1.0 / float(int(max_ep_steps_env))
+                if (max_ep_steps_env is not None and int(max_ep_steps_env) > 0)
+                else 0.0
+            )
             use_wm_imag_arch = (wm_imag_arch_h > 0) and (
                 wm_imag_arch_min_cos <= -1.0 or last_wm_cos >= wm_imag_arch_min_cos
             )
@@ -2006,7 +2034,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                             device=device,
                         )
                         z_arch = anc["z"]
-                        anc_e, anc_h, anc_dz_real = anc["e"], anc["h"], anc["dz_real"]
+                        anc_e, anc_h, anc_dz_real, anc_tau = anc["e"], anc["h"], anc["dz_real"], anc["tau"]
                     else:
                         z_arch = buffer.sample_recent_states(
                             args.arch_states,
@@ -2014,7 +2042,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                             recency_episodes=args.critic_recency_episodes,
                             device=device,
                         )
-                        anc_e, anc_h, anc_dz_real = None, None, None
+                        anc_e, anc_h, anc_dz_real, anc_tau = None, None, None, None
                     optimizers["architect"].zero_grad(set_to_none=True)
                     if use_wm_imag_arch:
                         a_loss, arch_stats = compute_architect_wm_rehearsal_loss(
@@ -2041,6 +2069,8 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                             imag_lambda=wm_imag_arch_lam,
                             continuous_dials=bool(getattr(args, "continuous_dials", False)),
                             div_mult_max=float(getattr(args, "arch_div_mult_max", 5.0)),
+                            tau0=anc_tau,
+                            dt_norm=dt_norm_env,
                             profiles=active_profiles,
                         )
                         arch_stats["wm_imag_arch_active"] = 1.0

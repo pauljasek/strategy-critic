@@ -117,6 +117,7 @@ def load_models_from_ckpt(ckpt_path: str):
 
     # Handle legacy v19/v20/v21 checkpoints whose GraphCritic had noise_input_dim=0 even when noise_dim>0
     critic_sd = d["models"]["critic"]
+    use_time = bool(cfg.get("critic_use_time", False))
     critic = Phase1StrategyCriticEnsemble(
         spec,
         d_z=d_z,
@@ -126,6 +127,7 @@ def load_models_from_ckpt(ckpt_path: str):
         num_heads=int(cfg.get("critic_heads", 4)),
         q_hidden_dim=int(cfg.get("critic_q_hidden", 128)),
         use_dz=use_dz,
+        use_time=use_time,
     )
     critic.load_state_dict(critic_sd, strict=False)
     critic.eval()

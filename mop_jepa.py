@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import copy
+import math
 from typing import Sequence
 
 import gymnasium as gym
@@ -30,6 +31,36 @@ import torch.nn.functional as F
 # ---------------------------------------------------------------------------
 # Environment & Action Utilities (Continuous + Discrete Ready)
 # ---------------------------------------------------------------------------
+
+
+def _get_max_episode_steps(env: gym.Env) -> int | None:
+    """Walk wrapper chain / env spec to extract finite max_episode_steps if available."""
+    cur = env
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        ms = getattr(cur, "_max_episode_steps", None)
+        if ms is not None and int(ms) > 0:
+            return int(ms)
+        cur = getattr(cur, "env", None)
+    spec = getattr(env, "spec", None)
+    if spec is not None and getattr(spec, "max_episode_steps", None):
+        ms_spec = int(spec.max_episode_steps)
+        if ms_spec > 0:
+            return ms_spec
+    return None
+
+
+def compute_time_feature(step: int, max_episode_steps: int | None) -> float:
+    """Map episode step index `t` into a normalized progress feature `tau_t in [0, 1]`.
+
+    - Finite-horizon envs: exact `min(1.0, t / T_max)`.
+    - Open-ended envs (`max_episode_steps is None`): smooth `tanh(t / 1000.0)`.
+    """
+    s = max(0, int(step))
+    if max_episode_steps is not None and int(max_episode_steps) > 0:
+        return float(min(1.0, float(s) / float(int(max_episode_steps))))
+    return float(math.tanh(float(s) / 1000.0))
 
 
 class GustImpulseWrapper(gym.Wrapper):
@@ -85,8 +116,9 @@ def make_phase1_env(
 
 
 def inspect_env_spec(env: gym.Env) -> dict:
-    """Return observation/action dimensions and action space metadata."""
+    """Return observation/action dimensions, action space metadata, and finite max_episode_steps."""
     obs_dim = int(np.prod(env.observation_space.shape))
+    max_ep_steps = _get_max_episode_steps(env)
     if isinstance(env.action_space, gym.spaces.Box):
         return {
             "obs_dim": obs_dim,
@@ -94,6 +126,7 @@ def inspect_env_spec(env: gym.Env) -> dict:
             "action_dim": int(np.prod(env.action_space.shape)),
             "act_low": np.asarray(env.action_space.low, dtype=np.float32).reshape(-1),
             "act_high": np.asarray(env.action_space.high, dtype=np.float32).reshape(-1),
+            "max_episode_steps": max_ep_steps,
         }
     if isinstance(env.action_space, gym.spaces.Discrete):
         return {
@@ -102,6 +135,7 @@ def inspect_env_spec(env: gym.Env) -> dict:
             "action_dim": int(env.action_space.n),
             "act_low": None,
             "act_high": None,
+            "max_episode_steps": max_ep_steps,
         }
     raise ValueError(f"Unsupported action space: {env.action_space}")
 
@@ -723,6 +757,8 @@ class MacroTransition:
     episode_id: int = -1
     rtg: float = 0.0           # exact empirical return-to-go from tau to episode end
     is_init: bool = False      # True if this is the first macro-transition (tau=0) of the episode
+    tau: float = 0.0           # normalized episode time at transition start in [0, 1]
+    tau_next: float = 0.0      # normalized episode time at transition end in [0, 1]
 
 
 @dataclass
@@ -741,6 +777,7 @@ class EpisodeTrajectory:
     strategy_id: int = -1
     attempts: list[CommandedAttempt] = field(default_factory=list)
     macro_transitions: list[MacroTransition] = field(default_factory=list)
+    max_episode_steps: int | None = None
 
     @property
     def length(self) -> int:
@@ -947,6 +984,25 @@ class Phase1ReplayBuffer:
             out[i] = ep.z[t]
         return torch.from_numpy(out).to(torch.device(device))
 
+    def sample_recent_init_states(
+        self,
+        num_states: int,
+        rng: np.random.Generator,
+        *,
+        recency_episodes: int | None = None,
+        device: torch.device | str = "cpu",
+    ) -> torch.Tensor:
+        """Sample real episode start states z_0 (exact tau = 0.0) from recent episodes."""
+        win = self.episodes[-int(recency_episodes) :] if recency_episodes else self.episodes
+        if not win:
+            raise RuntimeError("No episodes in replay buffer.")
+        d_z = win[0].z.shape[1]
+        out = np.zeros((num_states, d_z), dtype=np.float32)
+        ep_idx = rng.integers(0, len(win), size=num_states)
+        for i, ei in enumerate(ep_idx):
+            out[i] = win[int(ei)].z[0]
+        return torch.from_numpy(out).to(torch.device(device))
+
     @torch.no_grad()
     def sample_recent_wm_anchors(
         self,
@@ -959,10 +1015,9 @@ class Phase1ReplayBuffer:
         macro_k: int = 1,
         device: torch.device | str = "cpu",
     ) -> dict[str, torch.Tensor]:
-        """Sample recent real anchor states with MoP-JEPA EMA belief `(z, e, h)` and real `dz_real`.
+        """Sample recent real anchor states with MoP-JEPA EMA belief `(z, e, h)`, `tau`, and real `dz_real`.
 
-        Used by the Strategy Architect's MoP-JEPA Manifold-Realism Pull so generated `Delta z`
-        commands are grounded onto physically reachable transitions in any latent dimension.
+        Used by the Strategy Architect's closed-loop WM rehearsal & manifold-realism telemetry.
         """
         win = self.episodes[-int(recency_episodes) :] if recency_episodes else self.episodes
         valid = [ep for ep in win if ep.length >= 1]
@@ -980,6 +1035,7 @@ class Phase1ReplayBuffer:
         is_first_b = np.zeros((M, L), dtype=np.float32)
         dz_real_b = np.zeros((M, d_z), dtype=np.float32)
         act_real_b = np.zeros((M, d_act), dtype=np.float32)
+        tau_b = np.zeros((M,), dtype=np.float32)
 
         ep_idx = rng.integers(0, len(valid), size=M)
         for i, ei in enumerate(ep_idx):
@@ -995,6 +1051,7 @@ class Phase1ReplayBuffer:
             t_next = min(t + k_step, ep.length)
             dz_real_b[i] = ep.z[t_next] - ep.z[t]
             act_real_b[i] = ep.act_vec[t]
+            tau_b[i] = compute_time_feature(t, getattr(ep, "max_episode_steps", None))
 
         dev = torch.device(device)
         z_seq, h_seq, e_seq, _ = wm.encode_sequence(
@@ -1009,6 +1066,7 @@ class Phase1ReplayBuffer:
             "h": h_seq[:, -1],
             "dz_real": torch.from_numpy(dz_real_b).to(dev),
             "act_real": torch.from_numpy(act_real_b).to(dev),
+            "tau": torch.from_numpy(tau_b).to(dev),
         }
 
     def get_recent_attempts(self, recency_episodes: int | None = None) -> list[CommandedAttempt]:
@@ -1197,10 +1255,13 @@ class Phase1ReplayBuffer:
         done = np.zeros((B, M), dtype=np.float32)
         steps_taken = np.zeros((B, M), dtype=np.float32)
         rtg = np.zeros((B, M), dtype=np.float32)
+        tau = np.zeros((B, M), dtype=np.float32)
+        tau_next = np.zeros((B, M), dtype=np.float32)
 
         init_z = np.zeros((B, d_z), dtype=np.float32)
         init_dz = np.zeros((B, d_cmd), dtype=np.float32)
         init_rtg = np.zeros((B,), dtype=np.float32)
+        init_tau = np.zeros((B,), dtype=np.float32)
 
         for bi, sid in enumerate(chosen_sids):
             ep_pool = all_eps_lookup[sid]
@@ -1216,6 +1277,8 @@ class Phase1ReplayBuffer:
                     done[bi, mi] = mt.done
                     steps_taken[bi, mi] = float(mt.steps_taken)
                     rtg[bi, mi] = float(getattr(mt, "rtg", mt.r_k))
+                    tau[bi, mi] = float(getattr(mt, "tau", 0.0))
+                    tau_next[bi, mi] = float(getattr(mt, "tau_next", 0.0))
                 mt0 = mts[0]
             else:
                 counts = np.fromiter((len(ep.macro_transitions) for ep in ep_pool), dtype=np.int64, count=len(ep_pool))
@@ -1233,11 +1296,14 @@ class Phase1ReplayBuffer:
                     done[bi, mi] = mt.done
                     steps_taken[bi, mi] = float(mt.steps_taken)
                     rtg[bi, mi] = float(getattr(mt, "rtg", mt.r_k))
+                    tau[bi, mi] = float(getattr(mt, "tau", 0.0))
+                    tau_next[bi, mi] = float(getattr(mt, "tau_next", 0.0))
                 mt0 = ep_pool[int(rng.integers(0, len(ep_pool)))].macro_transitions[0]
 
             init_z[bi] = mt0.z_tau
             init_dz[bi] = mt0.dz_tau
             init_rtg[bi] = float(getattr(mt0, "rtg", mt0.r_k))
+            init_tau[bi] = float(getattr(mt0, "tau", 0.0))
 
         dev = torch.device(device)
         return {
@@ -1249,9 +1315,12 @@ class Phase1ReplayBuffer:
             "done": torch.from_numpy(done).to(dev),
             "steps_taken": torch.from_numpy(steps_taken).to(dev),
             "rtg": torch.from_numpy(rtg).to(dev),
+            "tau": torch.from_numpy(tau).to(dev),
+            "tau_next": torch.from_numpy(tau_next).to(dev),
             "init_z": torch.from_numpy(init_z).to(dev),
             "init_dz": torch.from_numpy(init_dz).to(dev),
             "init_rtg": torch.from_numpy(init_rtg).to(dev),
+            "init_tau": torch.from_numpy(init_tau).to(dev),
         }
 
     def sample_flat_macro_transitions(
