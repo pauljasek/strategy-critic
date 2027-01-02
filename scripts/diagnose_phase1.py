@@ -117,7 +117,6 @@ def load_models_from_ckpt(ckpt_path: str):
 
     # Handle legacy v19/v20/v21 checkpoints whose GraphCritic had noise_input_dim=0 even when noise_dim>0
     critic_sd = d["models"]["critic"]
-    has_noise_emb = any("noise_in_emb" in k for k in critic_sd.keys())
     critic = Phase1StrategyCriticEnsemble(
         spec,
         d_z=d_z,
@@ -128,19 +127,6 @@ def load_models_from_ckpt(ckpt_path: str):
         q_hidden_dim=int(cfg.get("critic_q_hidden", 128)),
         use_dz=use_dz,
     )
-    if (not has_noise_emb) and noise_dim > 0:
-        # Rebuild members with noise_input_dim=0 for legacy v21 checkpoints
-        from strategy_critic_model import StrategyCriticModel
-        for m in critic.members:
-            m.gt_encoder = StrategyCriticModel(
-                graph_spec=spec, d_model=int(cfg.get("critic_d_model", 32)), d_edge=8,
-                num_layers=int(cfg.get("critic_layers", 2)), num_heads=int(cfg.get("critic_heads", 4)),
-                ffn_mult=2, dropout=0.0, head_dropout=0.0, update_edges=False, use_signed_mp=True,
-                return_transform="raw", num_value_heads=1, prior_scale=0.0, critic_arch="hier_gt",
-                use_node_probes=False, enable_state_critic=False, arch_agnostic=False, noise_input_dim=0,
-            )
-            m.gt_encoder.readout_heads = None
-            m.gt_encoder.prior_heads = None
     critic.load_state_dict(critic_sd, strict=False)
     critic.eval()
 
