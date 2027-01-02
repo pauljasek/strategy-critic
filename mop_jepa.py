@@ -822,9 +822,14 @@ class Phase1ReplayBuffer:
             is_first[0, 0] = 1.0
             z, _, _, _ = wm.encode_sequence(obs_t, act_t, is_first, use_ema=True)
             ep.z = z[0].cpu().numpy().astype(np.float32)
-            # Refresh macro transition states using refreshed z
+            # Refresh macro-transition anchor/next latents from refreshed ep.z so Critic
+            # history replay stays aligned with live MoP-JEPA coordinates.
+            t_cur = 0
             for mt in ep.macro_transitions:
-                pass  # macro transitions keep their commanded dz_tau; z_tau refreshed via index if needed
+                t_next = min(T, t_cur + max(1, int(mt.steps_taken)))
+                mt.z_tau = ep.z[t_cur].copy()
+                mt.z_next = ep.z[t_next].copy()
+                t_cur = t_next
 
     def sample_wm_sequences(
         self,

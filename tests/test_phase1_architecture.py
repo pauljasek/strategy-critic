@@ -275,27 +275,32 @@ def test_strategy_bounds_and_critic_permutation_invariance_and_unbounded_scalar(
     assert torch.allclose(q1, q2, atol=1e-4), f"Critic not permutation-invariant: max diff={(q1-q2).abs().max()}"
     assert torch.allclose(s1, s2, atol=1e-4)
 
-    # Check exact eps-column permutation invariance (W_eps columns correspond to isotropic noise inputs)
-    sl0 = spec.param_slices[0]
+    # Verify default scalar noise_dim=1 with gentle initial noise/state variance ratio (< 0.15x on state std~0.35)
     noise_dim = int(spec.layer_dims[0]) - d_z
-    assert noise_dim == 8
-    fp_eps_perm = fp.clone()
-    w0 = fp_eps_perm[sl0.w_start : sl0.w_end].view(sl0.out_dim, sl0.in_dim).clone()
-    perm_eps = torch.randperm(noise_dim)
-    w0[:, d_z:] = w0[:, d_z:][:, perm_eps]
-    fp_eps_perm[sl0.w_start : sl0.w_end] = w0.reshape(-1)
-    q3, s3 = critic.forward_mean_std(fp_eps_perm.unsqueeze(0), z_q, dz_q)
-    assert torch.allclose(q1, q3, atol=1e-4), f"Critic not eps-permutation-invariant: max diff={(q1-q3).abs().max()}"
-    assert torch.allclose(s1, s3, atol=1e-4)
-
-    # Verify gentle initial noise/state variance ratio (< 0.35x on realistic state std~0.35)
+    assert noise_dim == 1
     spec48 = build_strategy_spec(d_z=48, hidden_dim=32)
     th48 = torch.stack([sample_random_strategy_params(spec48) for _ in range(8)], dim=0)
     z48 = 0.35 * torch.randn(32, 48) + 0.7
-    dz_samps = torch.stack([batched_strategy_dist(th48, spec48, z48, r_k=1.0)[0] for _ in range(12)], dim=0)
+    dz_samps = torch.stack([batched_strategy_dist(th48, spec48, z48, r_k=1.0)[0] for _ in range(16)], dim=0)
     var_eps = float(dz_samps.var(dim=0).mean().item())
     var_z = float(dz_samps.mean(dim=0).var(dim=1).mean().item())
-    assert 0.0 < var_eps < 0.35 * var_z, f"Initial noise/state ratio out of range: {var_eps / max(var_z, 1e-8):.3f}x"
+    assert 0.0 < var_eps < 0.15 * var_z, f"Initial noise/state ratio out of range: {var_eps / max(var_z, 1e-8):.3f}x"
+
+    # Verify exact PopArt raw-value invariance across large return_mean/return_std shifts (online + target)
+    critic.set_return_stats_from_raw(torch.tensor([5.0, 15.0, 10.0, 20.0]))
+    with torch.no_grad():
+        v_on_before, s_on_before = critic.forward_mean_std(fp.unsqueeze(0), z_q, dz_q, use_target=False)
+        v_tg_before, s_tg_before = critic.forward_mean_std(fp.unsqueeze(0), z_q, dz_q, use_target=True)
+    critic.set_return_stats_from_raw(torch.tensor([100.0, 400.0, 250.0, 500.0]))
+    with torch.no_grad():
+        v_on_after, s_on_after = critic.forward_mean_std(fp.unsqueeze(0), z_q, dz_q, use_target=False)
+        v_tg_after, s_tg_after = critic.forward_mean_std(fp.unsqueeze(0), z_q, dz_q, use_target=True)
+    assert torch.allclose(v_on_before, v_on_after, atol=1e-4), f"Online PopArt drift: {(v_on_before - v_on_after).abs().max()}"
+    assert torch.allclose(v_tg_before, v_tg_after, atol=1e-4), f"Target PopArt drift: {(v_tg_before - v_tg_after).abs().max()}"
+    assert torch.allclose(s_on_before, s_on_after, atol=1e-4)
+    assert torch.allclose(s_tg_before, s_tg_after, atol=1e-4)
+    # Reset stats back to (0, 1) before scalar fitting test below
+    critic.set_return_stats_from_raw(torch.tensor([-1.0, 1.0]))
 
     # Verify plain unbounded scalar Q can fit targets > 12 (confirming no +/-12 symlog clamp!)
     opt = torch.optim.Adam(critic.members.parameters(), lr=1e-2)

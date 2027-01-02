@@ -47,17 +47,18 @@ def build_strategy_spec(
     d_z: int,
     hidden_dim: int = 32,
     activation: str = "tanh",
-    noise_dim: int = 8,
-    noise_scale: float = 0.25,
+    noise_dim: int = 1,
+    noise_scale: float = 0.5,
 ) -> PolicyGraphSpec:
     """Build exact PolicyGraphSpec for a plain stateless 2-layer MLP Strategy S.
 
-    - When `noise_dim > 0` (v22 default: `noise_dim=8, noise_scale=0.25`):
+    - When `noise_dim > 0` (v23 default: scalar `noise_dim=1, noise_scale=0.5`):
       Noise-injected stochastic Strategy S(z, eps) -> Delta z with topology
       `(d_z + noise_dim) -> hidden_dim -> hidden_dim -> d_z`, where
       `eps ~ N(0, noise_scale^2 I_{noise_dim})`.
-      Produces arbitrarily correlated, multi-modal latent displacements across all `d_z` dims
-      while matching state variation scale so `eps` does not drown out `z` at initialization.
+      Scalar `eps` needs zero extra permutation-symmetry handling in GraphCritic,
+      starts gentle (~0.03-0.04x noise/state at init), and still maps through the 2-layer
+      nonlinear MLP to arbitrarily correlated, multi-modal latent displacements across all `d_z`.
     - When `noise_dim == 0` (legacy diagonal Gaussian):
       Topology `d_z -> hidden_dim -> hidden_dim -> 2 * d_z` (mean raw + log_std raw).
     """
@@ -171,7 +172,7 @@ def batched_strategy_dist(
     noise_dim = in_dim - d_z
 
     if noise_dim > 0:
-        n_scale = float(noise_scale if noise_scale is not None else getattr(spec, "strategy_noise_scale", 0.25))
+        n_scale = float(noise_scale if noise_scale is not None else getattr(spec, "strategy_noise_scale", 0.5))
         if eps is not None:
             if eps.ndim == 2:
                 eps_in = eps.unsqueeze(0).expand(B, M, noise_dim)
@@ -344,9 +345,8 @@ class PlainScalarGTCriticMember(nn.Module):
     ):
         super().__init__()
         self.use_dz = bool(use_dz)
-        noise_in_dim = max(0, int(graph_spec.layer_dims[0]) - int(d_z))
         # Reuse original v1's empirically validated raw-weight Graph Transformer encoder
-        # (permutation-invariant over hidden neurons AND trailing noise inputs of S, zero behavioral probe encoders).
+        # (permutation-invariant over hidden neurons of S, zero behavioral probe encoders).
         self.gt_encoder = StrategyCriticModel(
             graph_spec=graph_spec,
             d_model=int(d_model),
@@ -365,7 +365,6 @@ class PlainScalarGTCriticMember(nn.Module):
             use_node_probes=False,
             enable_state_critic=False,
             arch_agnostic=False,
-            noise_input_dim=noise_in_dim,
         )
         # Drop unused scalar readout heads from StrategyCriticModel to keep params lean
         self.gt_encoder.readout_heads = None
@@ -440,20 +439,38 @@ class Phase1StrategyCriticEnsemble(nn.Module):
             p.requires_grad_(False)
         self.target_members.eval()
 
-        # Linear return standardization buffers (exact plain scalar output via denormalize_return;
+        # Linear PopArt return standardization buffers (exact plain scalar output via denormalize_return;
         # no symlog compression, persisted in state_dict for bit-exact checkpoint resume).
         self.register_buffer("return_mean", torch.tensor(0.0, dtype=torch.float32))
         self.register_buffer("return_std", torch.tensor(1.0, dtype=torch.float32))
+        self.register_buffer("return_stats_init", torch.tensor(0, dtype=torch.int64))
 
     @torch.no_grad()
     def set_return_stats_from_raw(self, raw_returns: torch.Tensor) -> None:
+        """Update linear return standardization with exact PopArt head rescaling.
+
+        Rescales the final linear layer `(W, b)` of BOTH online and target heads whenever
+        `(return_mean, return_std)` shifts after initial calibration, guaranteeing exact raw-value
+        invariance so target network TD backups and Critic rankings are never warped by scale shifts.
+        """
         if raw_returns is None or raw_returns.numel() < 2:
             return
         vals = raw_returns.detach().float()
         mean = float(vals.mean().item())
         std = max(float(vals.std(unbiased=False).item()), 1.0)
+        old_mean = float(self.return_mean.item())
+        old_std = float(self.return_std.item())
+        initialized = int(self.return_stats_init.item()) > 0
         self.return_mean.fill_(mean)
         self.return_std.fill_(std)
+        self.return_stats_init.fill_(1)
+        if initialized:
+            scale = old_std / std
+            shift = (old_mean - mean) / std
+            for net in (*self.members, *self.target_members):
+                out_lin = net.q_head.fusion[-1]
+                out_lin.weight.mul_(scale)
+                out_lin.bias.mul_(scale).add_(shift)
 
     def normalize_return(self, raw_returns: torch.Tensor) -> torch.Tensor:
         return (raw_returns - self.return_mean) / self.return_std

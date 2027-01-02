@@ -52,6 +52,9 @@ from phase1_strategy import (
     StrategyArchitect,
     batched_strategy_dist,
     bound_strategy_weights,
+    compute_output_space_diversity,
+    compute_within_profile_peer_diversity,
+    compute_wm_zero_action_drift,
     sample_random_strategy_params,
 )
 from skill_layer import FeasibilityEnsemble, SkillController, decompose_delta_z
@@ -627,14 +630,22 @@ def compute_architect_wm_rehearsal_loss(
     mu_skill_b = mu_skill.mean(dim=-1)
     sigma_skill_b = sigma_skill.mean(dim=-1)
 
+    # Combine imagined trajectory diversity with deterministic-core S(z0, 0) directional diversity
+    # (centered by zero-action WM drift so zero gradient ever leaks into W_eps and discrete softmax
+    # saturation cannot starve exploration profiles of diversity signal).
+    dz0_det, _ = batched_strategy_dist(
+        theta_s, architect.graph_spec, z_exp, r_k=r_k, deterministic=True
+    )
     with torch.no_grad():
+        dz_drift = compute_wm_zero_action_drift(z0, wm, e0, h0, macro_k=macro_k)
         q_scale = torch.maximum(
             g_hat_b.std(unbiased=False),
             0.1 * g_hat_b.abs().mean(),
         ).clamp(min=1.0)
         if elite_params is not None and elite_params.shape[0] > 0:
+            ep_dev = elite_params.to(device)
             ref_reh = rehearse_strategies_micro(
-                elite_params.to(device),
+                ep_dev,
                 architect.graph_spec,
                 wm,
                 skill,
@@ -648,13 +659,22 @@ def compute_architect_wm_rehearsal_loss(
                 gamma=gamma,
             )
             ref_z_traj = ref_reh["z_traj"].detach()
+            e_z = z0.unsqueeze(0).expand(ep_dev.shape[0], M, -1)
+            ref_dz_det, _ = batched_strategy_dist(
+                ep_dev, architect.graph_spec, e_z, r_k=r_k, deterministic=True
+            )
         else:
             ref_idx = [i for i, p in enumerate(profile_objs) if p.name in ("exploit", "safe-feasible")]
             ref_z_traj = z_traj[ref_idx].detach() if ref_idx else None
+            ref_dz_det = dz0_det[ref_idx].detach() if ref_idx else None
 
     r_scale = max(float(r_k), 1e-3)
-    div_b = compute_trajectory_diversity(z_traj, ref_z_traj, r_k=r_scale)
-    peer_div_b = compute_within_profile_trajectory_diversity(z_traj, dial_ids, r_k=r_scale)
+    div_traj = compute_trajectory_diversity(z_traj, ref_z_traj, r_k=r_scale)
+    peer_traj = compute_within_profile_trajectory_diversity(z_traj, dial_ids, r_k=r_scale)
+    div_dir = compute_output_space_diversity(dz0_det, ref_dz_det, r_k=r_scale, dz_drift=dz_drift)
+    peer_dir = compute_within_profile_peer_diversity(dz0_det, dial_ids, r_k=r_scale, dz_drift=dz_drift)
+    div_b = 0.5 * div_traj + 0.5 * div_dir
+    peer_div_b = 0.5 * peer_traj + 0.5 * peer_dir
 
     beta_vec = torch.tensor([p.beta_q for p in profile_objs], device=device, dtype=z0.dtype)
     l_skill_vec = torch.tensor([p.lambda_skill for p in profile_objs], device=device, dtype=z0.dtype)
@@ -679,11 +699,23 @@ def compute_architect_wm_rehearsal_loss(
     div_raw_b = l_div_vec * div_b + l_peer_div_vec * peer_div_b
     wm_cur_term = torch.tanh(sigma_wm_b / r_scale)
 
+    # Exact theta_S-level gradient-norm balancing so diversity actually prevents hypernetwork
+    # mode collapse (th_cos ~ 0.99) instead of being 500-1000x weaker than V_term.
+    div_mult_val = float(q_scale.item())
+    if float(div_weight_scale) > 0.0 and float((l_div_vec + l_peer_div_vec).sum().item()) > 0.0:
+        g_q_th = torch.autograd.grad(-g_hat_b.mean(), theta_s, retain_graph=True, allow_unused=True)[0]
+        g_d_th = torch.autograd.grad(-div_raw_b.mean(), theta_s, retain_graph=True, allow_unused=True)[0]
+        if g_q_th is not None and g_d_th is not None:
+            gq_n = float(g_q_th.detach().norm().item())
+            gd_floor = 0.05 / math.sqrt(float(max(1, B)))
+            gd_n = max(float(g_d_th.detach().norm().item()), gd_floor)
+            div_mult_val = max(float(q_scale.item()), min(gq_n / gd_n, 25.0 * float(q_scale.item())))
+
     j_per_sample = (
         g_hat_b
         + beta_vec * sigma_q_b
         + l_skill_vec * float(skill_weight_scale) * q_scale * u_skill_b
-        + float(div_weight_scale) * q_scale * div_raw_b
+        + float(div_weight_scale) * div_mult_val * div_raw_b
         + wm_cur_vec * float(wm_curiosity_scale) * q_scale * wm_cur_term
     )
     loss = -j_per_sample.mean()
@@ -695,6 +727,7 @@ def compute_architect_wm_rehearsal_loss(
             "arch_q_mean": float(g_hat_b.mean().item()),
             "arch_r_imag": float(reh["r_imag"].mean().item()),
             "arch_q_scale": float(q_scale.item()),
+            "arch_div_mult": float(div_mult_val),
             "arch_sigma_q": float(sigma_q_b.mean().item()),
             "arch_sigma_wm": float(sigma_wm_b.mean().item()),
             "arch_mu_skill": float(mu_skill_b.mean().item()),

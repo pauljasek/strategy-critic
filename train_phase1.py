@@ -732,7 +732,7 @@ def evaluate_phase1_fresh(
     cycle: int = 0,
     num_episodes: int = 16,
     eval_candidates: int = 16,
-    eval_skill_pen: float = 0.5,
+    eval_skill_pen: float = 0.0,
     eval_gen_policies: int = 4,
     eval_gen_episodes: int = 4,
     eval_gen_dial: str = "exploit",
@@ -898,6 +898,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--freeze-jepa-after-stage0", action="store_true", default=False, help="Freeze MoP-JEPA after Stage 0 (default: OFF so WM adapts to newly discovered good states)")
     p.add_argument("--no-freeze-jepa-after-stage0", action="store_false", dest="freeze_jepa_after_stage0")
     p.add_argument("--jepa-slow-steps", type=int, default=8, help="Slow MoP-JEPA steps per cycle after Stage 0")
+    p.add_argument("--wm-refresh-every", type=int, default=10, help="Refresh stored replay latents under live MoP-JEPA EMA every N cycles when unfrozen (0=off)")
     p.add_argument("--wm-recency-frac", type=float, default=0.5, help="Fraction of MoP-JEPA batch sampled from recent episodes (balances new good states vs old replay)")
 
     # Node 1: Skill Layer & Feasibility Ensemble
@@ -934,8 +935,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     # Node 2: Strategy S & Node 3: Plain GT Strategy Critic V/Q (matched to main branch)
     p.add_argument("--strategy-hidden", type=int, default=32)
-    p.add_argument("--strategy-noise-dim", type=int, default=8, help="Random noise input dimension d_eps for correlated stochastic Strategy S(z, eps) (0 = legacy diag Gaussian)")
-    p.add_argument("--strategy-noise-scale", type=float, default=0.25, help="Per-dim std of Strategy noise input eps ~ N(0, sigma_eps^2 I) so eps matches state scale at init")
+    p.add_argument("--strategy-noise-dim", type=int, default=1, help="Random noise input dimension d_eps for correlated stochastic Strategy S(z, eps) (1 = scalar eps, 0 = legacy diag Gaussian)")
+    p.add_argument("--strategy-noise-scale", type=float, default=0.5, help="Per-dim std of Strategy noise input eps ~ N(0, sigma_eps^2 I) so eps matches state scale at init")
     p.add_argument("--strategy-max-row-norm", type=float, default=2.0)
     p.add_argument("--strategy-max-bias", type=float, default=1.0)
     p.add_argument("--critic-members", type=int, default=3)
@@ -1021,7 +1022,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--eval-episodes", type=int, default=16)
     p.add_argument("--eval-mode", type=str, default="fresh", choices=["fresh", "elite"], help="Eval policy source: fresh Architect (Option A) or legacy elites.best")
     p.add_argument("--eval-candidates", type=int, default=16, help="Fresh Architect candidates (50%% exploit / 50%% safe-feasible) Critic-screened for primary eval")
-    p.add_argument("--eval-skill-pen", type=float, default=0.5, help="Feasibility penalty weight used when Critic-screening fresh eval candidates")
+    p.add_argument("--eval-skill-pen", type=float, default=0.0, help="Feasibility penalty weight used when Critic-screening fresh eval candidates (0.0 = pure conservative V)")
     p.add_argument("--eval-gen-policies", type=int, default=4, help="Number of fresh Architect policies for secondary generator consistency eval (0 = off)")
     p.add_argument("--eval-gen-episodes", type=int, default=4, help="Deterministic episodes per policy in secondary generator eval")
     p.add_argument("--eval-gen-dial", type=str, default="exploit", help="Dial profile for secondary generator consistency eval")
@@ -1129,8 +1130,8 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
         d_z=d_z,
         hidden_dim=args.strategy_hidden,
         activation="tanh",
-        noise_dim=int(getattr(args, "strategy_noise_dim", 8)),
-        noise_scale=float(getattr(args, "strategy_noise_scale", 0.25)),
+        noise_dim=int(getattr(args, "strategy_noise_dim", 1)),
+        noise_scale=float(getattr(args, "strategy_noise_scale", 0.5)),
     )
 
     critic = Phase1StrategyCriticEnsemble(
@@ -1314,8 +1315,10 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                 wm_frozen = True
 
             # Scale-free auto-calibration of r_k to empirical p90(||z_{t+k} - z_t||_2) after Stage 0
+            # Anchored to max(macro_k, 4) (capped by k_max) so increasing k_max (e.g. 8 -> 16) does
+            # not inflate the Strategy's unit output scale r_k or Feasibility normalization.
             if stage >= 1 and getattr(args, "auto_r_k", True) and not r_k_calibrated:
-                k_step = min(max(1, int(args.k_max)), max(1, int(args.macro_k), int(args.k_max) // 2))
+                k_step = min(max(1, int(args.k_max)), max(1, int(args.macro_k), 4))
                 dk_list = [
                     np.linalg.norm(ep.z[k_step:] - ep.z[:-k_step], axis=-1)
                     for ep in buffer.episodes
@@ -1616,6 +1619,9 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                     wm.sync_ema(tau=args.wm_ema_tau)
                     last_wm_dyn = float(wm_stats.get("wm_dyn", last_wm_dyn))
                     last_wm_cos = float(wm_stats.get("wm_cos", last_wm_cos))
+                wm_ref_every = int(getattr(args, "wm_refresh_every", 10))
+                if stage >= 1 and wm_ref_every > 0 and ((cycle + 1) % wm_ref_every == 0):
+                    buffer.refresh_latents(wm, device=device)
             t_wm = time.perf_counter() - t_wm0
 
             # ---------------------------------------------------------------
@@ -2089,7 +2095,7 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                         cycle=cycle,
                         num_episodes=args.eval_episodes,
                         eval_candidates=int(getattr(args, "eval_candidates", 16)),
-                        eval_skill_pen=float(getattr(args, "eval_skill_pen", 0.5)),
+                        eval_skill_pen=float(getattr(args, "eval_skill_pen", 0.0)),
                         eval_gen_policies=int(getattr(args, "eval_gen_policies", 4)),
                         eval_gen_episodes=int(getattr(args, "eval_gen_episodes", 4)),
                         eval_gen_dial=str(getattr(args, "eval_gen_dial", "exploit")),
