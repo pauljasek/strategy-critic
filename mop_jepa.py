@@ -806,30 +806,53 @@ class Phase1ReplayBuffer:
         return sum(e.length for e in self.episodes)
 
     @torch.no_grad()
-    def refresh_latents(self, wm: MoPJEPAWorldModel, device: torch.device | str = "cpu") -> None:
-        """Re-encode stored raw episodes under updated MoP-JEPA EMA belief (if MoP-JEPA is not frozen)."""
+    def refresh_latents(
+        self,
+        wm: MoPJEPAWorldModel,
+        device: torch.device | str = "cpu",
+        *,
+        batch_size: int = 64,
+    ) -> None:
+        """Re-encode stored raw episodes under updated MoP-JEPA EMA belief (batched by length)."""
         if not self.episodes:
             return
         dev = torch.device(device)
         wm.eval()
-        for ep in self.episodes:
-            T = ep.length
-            obs_t = torch.from_numpy(ep.obs).unsqueeze(0).to(dev)  # [1, T+1, d_obs]
-            # Pad final dummy action for T+1 length alignment
-            act_pad = np.concatenate([ep.act_vec, np.zeros((1, ep.act_vec.shape[1]), dtype=np.float32)], axis=0)
-            act_t = torch.from_numpy(act_pad).unsqueeze(0).to(dev)
-            is_first = torch.zeros(1, T + 1, device=dev, dtype=torch.float32)
-            is_first[0, 0] = 1.0
-            z, _, _, _ = wm.encode_sequence(obs_t, act_t, is_first, use_ema=True)
-            ep.z = z[0].cpu().numpy().astype(np.float32)
-            # Refresh macro-transition anchor/next latents from refreshed ep.z so Critic
-            # history replay stays aligned with live MoP-JEPA coordinates.
-            t_cur = 0
-            for mt in ep.macro_transitions:
-                t_next = min(T, t_cur + max(1, int(mt.steps_taken)))
-                mt.z_tau = ep.z[t_cur].copy()
-                mt.z_next = ep.z[t_next].copy()
-                t_cur = t_next
+        # Sort episode indices by length so padded mini-batches waste minimal compute
+        order = sorted(range(len(self.episodes)), key=lambda i: self.episodes[i].length)
+        bs = max(1, int(batch_size))
+        d_obs = self.episodes[0].obs.shape[1]
+        d_act = self.episodes[0].act_vec.shape[1]
+
+        for start in range(0, len(order), bs):
+            chunk_idxs = order[start : start + bs]
+            chunk_eps = [self.episodes[i] for i in chunk_idxs]
+            B_c = len(chunk_eps)
+            max_tp1 = max(ep.length + 1 for ep in chunk_eps)
+            obs_b = np.zeros((B_c, max_tp1, d_obs), dtype=np.float32)
+            act_b = np.zeros((B_c, max_tp1, d_act), dtype=np.float32)
+            is_first_b = np.zeros((B_c, max_tp1), dtype=np.float32)
+            is_first_b[:, 0] = 1.0
+            for bi, ep in enumerate(chunk_eps):
+                T = ep.length
+                obs_b[bi, : T + 1] = ep.obs
+                act_b[bi, :T] = ep.act_vec
+            obs_t = torch.from_numpy(obs_b).to(dev)
+            act_t = torch.from_numpy(act_b).to(dev)
+            is_first_t = torch.from_numpy(is_first_b).to(dev)
+            z_b, _, _, _ = wm.encode_sequence(obs_t, act_t, is_first_t, use_ema=True)
+            z_np = z_b.cpu().numpy().astype(np.float32)
+            for bi, ep in enumerate(chunk_eps):
+                T = ep.length
+                ep.z = z_np[bi, : T + 1].copy()
+                # Refresh macro-transition anchor/next latents from refreshed ep.z so Critic
+                # history replay stays aligned with live MoP-JEPA coordinates.
+                t_cur = 0
+                for mt in ep.macro_transitions:
+                    t_next = min(T, t_cur + max(1, int(mt.steps_taken)))
+                    mt.z_tau = ep.z[t_cur].copy()
+                    mt.z_next = ep.z[t_next].copy()
+                    t_cur = t_next
 
     def sample_wm_sequences(
         self,
