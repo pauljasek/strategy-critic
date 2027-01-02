@@ -55,6 +55,7 @@ from phase1_strategy import (
     compute_output_space_diversity,
     compute_within_profile_peer_diversity,
     compute_wm_zero_action_drift,
+    sample_continuous_dials,
     sample_random_strategy_params,
 )
 from skill_layer import FeasibilityEnsemble, SkillController, decompose_delta_z
@@ -378,12 +379,19 @@ def rehearse_strategies_wm_skill(
     gamma: float = 1.0,
     discrete_temp: float = 1.0,
     stochastic: bool = True,
+    direct_critic_weight: float = 1.0,
+    imag_lambda: float = 1.0,
 ) -> dict[str, torch.Tensor]:
     """Differentiable closed-loop MoP-JEPA rehearsal: Stochastic Strategy S(z, eps) -> Deterministic Skill -> MoP-JEPA -> V.
 
     Uses Common Random Numbers (CRN: `shared_eps=True`) across the B strategies in the batch so
     each strategy experiences fresh stochasticity across steps/states while identical strategies
     cannot cheat trajectory diversity by amplifying noise.
+
+    - `direct_critic_weight`: scales direct weight-graph gradient `dV(theta_S, z)/dtheta_S`
+      (0.0 = pure Generalized Policy Iteration `V(sg(theta_S), z_h)` eliminating adversarial
+      weight-space hacking; 1.0 = full direct + physics gradient).
+    - `imag_lambda`: TD(lambda) mixing across imagined steps `h=1..H` (1.0 = terminal bootstrap only).
     """
     B = theta_s.shape[0]
     M = z0.shape[0]
@@ -410,6 +418,8 @@ def rehearse_strategies_wm_skill(
         disc_alive = torch.ones(B * M, device=device, dtype=dtype)
         wm_unc_acc = torch.zeros(B * M, device=device, dtype=dtype)
         z_traj_list: list[torch.Tensor] = []
+        r_macro_list: list[torch.Tensor] = []
+        c_macro_list: list[torch.Tensor] = []
         dz0_out = None
         total_micro = H_m * max(1, int(macro_k))
 
@@ -432,6 +442,8 @@ def rehearse_strategies_wm_skill(
                 dz0_out = dz_bm
             z_cmd = (z_bm + dz_bm).reshape(B * M, -1)
 
+            r_m = torch.zeros(B * M, device=device, dtype=dtype)
+            c_m = torch.ones(B * M, device=device, dtype=dtype)
             for _ in range(max(1, int(macro_k))):
                 a_vec = skill.differentiable_action(
                     z_cur, z_cmd, discrete_temp=discrete_temp, stochastic=False
@@ -439,27 +451,55 @@ def rehearse_strategies_wm_skill(
                 e_cur, h_cur, z_cur, r_hat, c_hat, wm_unc = wm.imagine_step_full(
                     e_cur, h_cur, z_cur, a_vec, mode_sampling="soft", detach_gru_action=True
                 )
+                r_m = r_m + c_m * r_hat
+                c_step = float(gamma) * c_hat.clamp(0.0, 1.0)
+                c_m = c_m * c_step
                 g_acc = g_acc + disc_alive * r_hat
                 wm_unc_acc = wm_unc_acc + wm_unc
-                disc_alive = disc_alive * (float(gamma) * c_hat.clamp(0.0, 1.0))
+                disc_alive = disc_alive * c_step
 
             z_traj_list.append(z_cur.view(B, M, -1))
+            r_macro_list.append(r_m.view(B, M))
+            c_macro_list.append(c_m.view(B, M))
 
-        z_term = z_cur.view(B, M, -1)
-        if getattr(critic, "use_dz", True):
-            mu_term, sig_term = batched_strategy_dist(
-                theta_s,
-                strategy_spec,
-                z_term,
-                r_k=r_k,
-                shared_eps=True,
-                deterministic=(not stochastic),
-            )
-            dz_term = (mu_term + sig_term * torch.randn_like(mu_term)) if (not is_noise_injected and stochastic) else mu_term
+        dw = float(direct_critic_weight)
+        if dw <= 0.0:
+            th_v = theta_s.detach()
+        elif dw >= 1.0:
+            th_v = theta_s
         else:
-            dz_term = None
-        q_term, sigma_q_term = critic.forward_mean_std(theta_s, z_term, dz_term, use_target=False)
-        g_hat = g_acc.view(B, M) + disc_alive.view(B, M) * q_term
+            th_v = theta_s.detach() + dw * (theta_s - theta_s.detach())
+
+        z_traj_stack = torch.stack(z_traj_list, dim=1)  # [B, H_m, M, d_z]
+        lam = float(imag_lambda)
+        if lam < 1.0 and H_m > 1 and not getattr(critic, "use_dz", True):
+            readouts = [net.encode_strategy(th_v) for net in critic.members]
+            z_all = z_traj_stack.reshape(B, H_m * M, -1)
+            q_all = critic.forward_from_readouts(readouts, z_all, None, use_target=False)  # [B, H_m*M, E]
+            v_all = q_all.mean(dim=-1).view(B, H_m, M)
+            sig_all = torch.sqrt(q_all.var(dim=-1, unbiased=False) + 1e-6).view(B, H_m, M)
+            g_lam = v_all[:, -1]
+            for hm in reversed(range(H_m)):
+                nxt = v_all[:, hm] if hm == H_m - 1 else ((1.0 - lam) * v_all[:, hm] + lam * g_lam)
+                g_lam = r_macro_list[hm] + c_macro_list[hm] * nxt
+            g_hat = g_lam
+            sigma_q_term = sig_all.mean(dim=1)
+        else:
+            z_term = z_cur.view(B, M, -1)
+            if getattr(critic, "use_dz", True):
+                mu_term, sig_term = batched_strategy_dist(
+                    theta_s,
+                    strategy_spec,
+                    z_term,
+                    r_k=r_k,
+                    shared_eps=True,
+                    deterministic=(not stochastic),
+                )
+                dz_term = (mu_term + sig_term * torch.randn_like(mu_term)) if (not is_noise_injected and stochastic) else mu_term
+            else:
+                dz_term = None
+            q_term, sigma_q_term = critic.forward_mean_std(th_v, z_term, dz_term, use_target=False)
+            g_hat = g_acc.view(B, M) + disc_alive.view(B, M) * q_term
     finally:
         for p, r in zip(wm.parameters(), wm_req):
             p.requires_grad_(r)
@@ -472,7 +512,7 @@ def rehearse_strategies_wm_skill(
         "g_hat": g_hat,
         "r_imag": g_acc.view(B, M),
         "sigma_q": sigma_q_term,
-        "z_traj": torch.stack(z_traj_list, dim=1),  # [B, H_m, M, d_z]
+        "z_traj": z_traj_stack,  # [B, H_m, M, d_z]
         "dz0": dz0_out,
         "sigma_wm": wm_unc_acc.view(B, M) / float(max(1, total_micro)),
     }
@@ -572,6 +612,10 @@ def compute_architect_wm_rehearsal_loss(
     div_weight_scale: float = 0.6,
     wm_curiosity_scale: float = 0.0,
     discrete_temp: float = 1.0,
+    direct_critic_weight: float = 1.0,
+    imag_lambda: float = 1.0,
+    continuous_dials: bool = False,
+    div_mult_max: float = 5.0,
     profiles: Sequence[DialProfile] = DIAL_PROFILES,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Train Strategy Architect A_phi via differentiable closed-loop (S -> Skill -> MoP-JEPA -> Q) rollouts.
@@ -581,19 +625,27 @@ def compute_architect_wm_rehearsal_loss(
     `z_traj` is strictly uncheatable.
     """
     device = z0.device
-    dial_list: list[int] = []
-    profile_objs: list[DialProfile] = []
-    for prof in profiles:
-        for _ in range(int(batch_per_profile)):
-            dial_list.append(prof.index)
-            profile_objs.append(prof)
-
-    B = len(dial_list)
     M = z0.shape[0]
-    xi = torch.randn(B, architect.seed_dim, device=device, dtype=z0.dtype)
-    dial_ids = torch.tensor(dial_list, device=device, dtype=torch.long)
+    if continuous_dials:
+        B = max(4, int(batch_per_profile) * max(1, len(profiles)))
+        xi = torch.randn(B, architect.seed_dim, device=device, dtype=z0.dtype)
+        dial_vecs = sample_continuous_dials(B, exploit_frac=0.25, device=device, dtype=z0.dtype)
+        dial_ids = None
+        profile_objs: list[DialProfile] = []
+        theta_s = architect(xi, dial_vecs)  # [B, P]
+    else:
+        dial_list: list[int] = []
+        profile_objs = []
+        for prof in profiles:
+            for _ in range(int(batch_per_profile)):
+                dial_list.append(prof.index)
+                profile_objs.append(prof)
+        B = len(dial_list)
+        xi = torch.randn(B, architect.seed_dim, device=device, dtype=z0.dtype)
+        dial_ids = torch.tensor(dial_list, device=device, dtype=torch.long)
+        dial_vecs = None
+        theta_s = architect(xi, dial_ids)  # [B, P]
 
-    theta_s = architect(xi, dial_ids)  # [B, P]
     reh = rehearse_strategies_wm_skill(
         theta_s,
         architect.graph_spec,
@@ -608,6 +660,8 @@ def compute_architect_wm_rehearsal_loss(
         r_k=r_k,
         gamma=gamma,
         discrete_temp=discrete_temp,
+        direct_critic_weight=direct_critic_weight,
+        imag_lambda=imag_lambda,
     )
 
     g_hat_b = reh["g_hat"].mean(dim=-1)  # [B]
@@ -663,6 +717,15 @@ def compute_architect_wm_rehearsal_loss(
             ref_dz_det, _ = batched_strategy_dist(
                 ep_dev, architect.graph_spec, e_z, r_k=r_k, deterministic=True
             )
+        elif continuous_dials:
+            ref_mask = (dial_vecs[:, 2] < 0.05) & (dial_vecs[:, 0] <= 0.05)
+            ref_idx = torch.nonzero(ref_mask, as_tuple=False).squeeze(-1)
+            if ref_idx.numel() > 0:
+                ref_z_traj = z_traj[ref_idx].detach()
+                ref_dz_det = dz0_det[ref_idx].detach()
+            else:
+                ref_z_traj = None
+                ref_dz_det = None
         else:
             ref_idx = [i for i, p in enumerate(profile_objs) if p.name in ("exploit", "safe-feasible")]
             ref_z_traj = z_traj[ref_idx].detach() if ref_idx else None
@@ -670,37 +733,56 @@ def compute_architect_wm_rehearsal_loss(
 
     r_scale = max(float(r_k), 1e-3)
     div_traj = compute_trajectory_diversity(z_traj, ref_z_traj, r_k=r_scale)
-    peer_traj = compute_within_profile_trajectory_diversity(z_traj, dial_ids, r_k=r_scale)
     div_dir = compute_output_space_diversity(dz0_det, ref_dz_det, r_k=r_scale, dz_drift=dz_drift)
-    peer_dir = compute_within_profile_peer_diversity(dz0_det, dial_ids, r_k=r_scale, dz_drift=dz_drift)
     div_b = 0.5 * div_traj + 0.5 * div_dir
-    peer_div_b = 0.5 * peer_traj + 0.5 * peer_dir
 
-    beta_vec = torch.tensor([p.beta_q for p in profile_objs], device=device, dtype=z0.dtype)
-    l_skill_vec = torch.tensor([p.lambda_skill for p in profile_objs], device=device, dtype=z0.dtype)
-    l_div_vec = torch.tensor([p.lambda_div for p in profile_objs], device=device, dtype=z0.dtype)
-    l_peer_div_vec = torch.tensor([p.lambda_peer_div for p in profile_objs], device=device, dtype=z0.dtype)
-    wm_cur_vec = torch.tensor(
-        [1.0 if p.name in ("strategy-explore", "skill-frontier", "novel-basin") else 0.0 for p in profile_objs],
-        device=device,
-        dtype=z0.dtype,
-    )
+    if continuous_dials:
+        beta_vec = dial_vecs[:, 0]
+        lam_feas_vec = dial_vecs[:, 1]
+        l_skill_vec = lam_feas_vec.abs()
+        u_skill_b = torch.where(
+            lam_feas_vec >= 0.0,
+            -mu_skill_b / r_scale,
+            sigma_skill_b / r_scale,
+        )
+        l_div_vec = dial_vecs[:, 2]
+        l_peer_div_vec = torch.zeros_like(l_div_vec)
+        peer_div_b = torch.zeros_like(div_b)
+        wm_cur_vec = ((beta_vec > 0.05) | (l_div_vec > 0.05)).to(z0.dtype)
+        # Note: compute_trajectory_diversity / compute_output_space_diversity already blend
+        # 0.7 * dist_to_exploit_ref + 0.3 * dist_to_nearest_batch_peer (both detached),
+        # weighted smoothly by l_div_vec (and strictly 0.0 at pure exploit where l_div_vec == 0.0).
+        div_raw_b = l_div_vec * div_b
+    else:
+        peer_traj = compute_within_profile_trajectory_diversity(z_traj, dial_ids, r_k=r_scale)
+        peer_dir = compute_within_profile_peer_diversity(dz0_det, dial_ids, r_k=r_scale, dz_drift=dz_drift)
+        peer_div_b = 0.5 * peer_traj + 0.5 * peer_dir
 
-    u_skill_parts = []
-    for i, prof in enumerate(profile_objs):
-        if prof.skill_mode == "safe_feasible":
-            u_skill_parts.append(-mu_skill_b[i] / r_scale)
-        elif prof.skill_mode == "skill_frontier":
-            u_skill_parts.append(sigma_skill_b[i] / r_scale)
-        else:
-            u_skill_parts.append(torch.zeros((), device=device, dtype=z0.dtype))
-    u_skill_b = torch.stack(u_skill_parts, dim=0)
+        beta_vec = torch.tensor([p.beta_q for p in profile_objs], device=device, dtype=z0.dtype)
+        l_skill_vec = torch.tensor([p.lambda_skill for p in profile_objs], device=device, dtype=z0.dtype)
+        l_div_vec = torch.tensor([p.lambda_div for p in profile_objs], device=device, dtype=z0.dtype)
+        l_peer_div_vec = torch.tensor([p.lambda_peer_div for p in profile_objs], device=device, dtype=z0.dtype)
+        wm_cur_vec = torch.tensor(
+            [1.0 if p.name in ("strategy-explore", "skill-frontier", "novel-basin") else 0.0 for p in profile_objs],
+            device=device,
+            dtype=z0.dtype,
+        )
 
-    div_raw_b = l_div_vec * div_b + l_peer_div_vec * peer_div_b
+        u_skill_parts = []
+        for i, prof in enumerate(profile_objs):
+            if prof.skill_mode == "safe_feasible":
+                u_skill_parts.append(-mu_skill_b[i] / r_scale)
+            elif prof.skill_mode == "skill_frontier":
+                u_skill_parts.append(sigma_skill_b[i] / r_scale)
+            else:
+                u_skill_parts.append(torch.zeros((), device=device, dtype=z0.dtype))
+        u_skill_b = torch.stack(u_skill_parts, dim=0)
+        div_raw_b = l_div_vec * div_b + l_peer_div_vec * peer_div_b
+
     wm_cur_term = torch.tanh(sigma_wm_b / r_scale)
 
     # Exact theta_S-level gradient-norm balancing so diversity actually prevents hypernetwork
-    # mode collapse (th_cos ~ 0.99) instead of being 500-1000x weaker than V_term.
+    # mode collapse while capping div_mult to avoid drowning out exploit value gradients.
     div_mult_val = float(q_scale.item())
     if float(div_weight_scale) > 0.0 and float((l_div_vec + l_peer_div_vec).sum().item()) > 0.0:
         g_q_th = torch.autograd.grad(-g_hat_b.mean(), theta_s, retain_graph=True, allow_unused=True)[0]
@@ -709,7 +791,8 @@ def compute_architect_wm_rehearsal_loss(
             gq_n = float(g_q_th.detach().norm().item())
             gd_floor = 0.05 / math.sqrt(float(max(1, B)))
             gd_n = max(float(g_d_th.detach().norm().item()), gd_floor)
-            div_mult_val = max(float(q_scale.item()), min(gq_n / gd_n, 25.0 * float(q_scale.item())))
+            cap_mult = max(1.0, float(div_mult_max))
+            div_mult_val = max(float(q_scale.item()), min(gq_n / gd_n, cap_mult * float(q_scale.item())))
 
     j_per_sample = (
         g_hat_b

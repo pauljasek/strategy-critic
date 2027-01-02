@@ -58,7 +58,9 @@ from phase1_strategy import (
     batched_strategy_dist,
     build_strategy_spec,
     compute_architect_loss,
+    label_continuous_dial,
     resolve_active_profiles,
+    sample_continuous_dials,
     sample_random_strategy_params,
     sample_strategy_displacement,
 )
@@ -896,6 +898,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--wm-batch-size", type=int, default=32)
     p.add_argument("--wm-lr", type=float, default=3e-4)
     p.add_argument("--wm-ema-tau", type=float, default=0.995)
+    p.add_argument("--wm-slow-ema-tau", type=float, default=-1.0, help="Post-Stage-0 MoP-JEPA EMA tau for ultra-stable latent coordinates (<0 reuses --wm-ema-tau)")
     p.add_argument("--freeze-jepa-after-stage0", action="store_true", default=False, help="Freeze MoP-JEPA after Stage 0 (default: OFF so WM adapts to newly discovered good states)")
     p.add_argument("--no-freeze-jepa-after-stage0", action="store_false", dest="freeze_jepa_after_stage0")
     p.add_argument("--jepa-slow-steps", type=int, default=8, help="Slow MoP-JEPA steps per cycle after Stage 0")
@@ -977,6 +980,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--arch-sigma-q-clip", type=float, default=50.0)
     p.add_argument("--arch-skill-scale", type=float, default=0.5, help="Q-scale-normalized skill dial weight")
     p.add_argument("--arch-div-scale", type=float, default=0.6, help="Gradient-norm-balanced latent directional diversity weight")
+    p.add_argument("--arch-div-mult-max", type=float, default=5.0, help="Max multiplier on q_scale for diversity grad balancing (caps div spikes)")
+    p.add_argument("--continuous-dials", action="store_true", default=False, help="Sample continuous 3D dial vectors (beta_q, lam_feas, lam_div) across the Pareto continuum")
+    p.add_argument("--no-continuous-dials", action="store_false", dest="continuous_dials")
     p.add_argument("--arch-realism-scale", type=float, default=1.2, help="Gradient-norm-balanced MoP-JEPA manifold-realism weight across all dials (<=0 disables)")
     p.add_argument("--arch-realism-samples", type=int, default=8, help="Number of sampled actions per state for continuous MoP-JEPA manifold realism")
 
@@ -984,6 +990,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--wm-imag-arch-horizon", type=int, default=0, help="Differentiable closed-loop (S -> Skill -> MoP-JEPA -> Q) Architect rehearsal horizon H (0 = off)")
     p.add_argument("--wm-imag-arch-min-cos", type=float, default=0.50, help="Minimum MoP-JEPA wm_cos required before activating closed-loop S->Skill->WM Architect rehearsal")
     p.add_argument("--wm-imag-arch-temp", type=float, default=1.0, help="Straight-through softmax temperature for discrete Skill in closed-loop WM Architect rehearsal")
+    p.add_argument("--wm-imag-arch-direct-weight", type=float, default=1.0, help="Scale on direct GraphCritic dV/dtheta_S gradient during closed-loop WM rehearsal (0.0 = pure GPI physics V(sg(theta_S), z_h))")
+    p.add_argument("--wm-imag-arch-lambda", type=float, default=1.0, help="TD(lambda) mixing over imagined horizon H in closed-loop WM Architect rehearsal (1.0 = terminal bootstrap only)")
     p.add_argument("--wm-rehearsal-horizon", type=int, default=0, help="Jumpy macro rehearsal horizon H for Architect (0 = single-step Q)")
     p.add_argument("--wm-rehearsal-r-rel-thresh", type=float, default=0.35, help="Max dimensionless jumpy reward error r_mae/r_scale before exploiting jumpy (<=0 = no gate)")
     p.add_argument("--wm-rehearsal-z-rel-thresh", type=float, default=0.65, help="Max dimensionless jumpy state error z_l2/step_norm before exploiting jumpy (<=0 = no gate)")
@@ -1433,6 +1441,17 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                         use_traj_diversity=bool(getattr(args, "traj_diversity", True)),
                         profiles=active_profiles,
                     )
+                    prof_names_cycle = [DIAL_PROFILES[did].name for did in dial_ids_cycle]
+                elif bool(getattr(args, "continuous_dials", False)):
+                    n_pols = max(1, int(args.rollouts_per_profile)) * max(1, len(active_profiles))
+                    dial_vecs_cycle = sample_continuous_dials(
+                        n_pols,
+                        exploit_frac=0.25,
+                        device=device,
+                    )
+                    with torch.no_grad():
+                        synth_params = architect.sample_strategies(dial_vecs_cycle, device=device)  # [B, P]
+                    prof_names_cycle = [label_continuous_dial(dial_vecs_cycle[bi]) for bi in range(n_pols)]
                 else:
                     dial_ids_cycle = []
                     for prof in active_profiles:
@@ -1440,9 +1459,9 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                             dial_ids_cycle.append(prof.index)
                     with torch.no_grad():
                         synth_params = architect.sample_strategies(dial_ids_cycle, device=device)  # [B, P]
+                    prof_names_cycle = [DIAL_PROFILES[did].name for did in dial_ids_cycle]
 
-                for bi, did in enumerate(dial_ids_cycle):
-                    prof = DIAL_PROFILES[did]
+                for bi, prof_name in enumerate(prof_names_cycle):
                     fp = synth_params[bi].detach().cpu()
                     sid = buffer.register_strategy(fp)
                     eps_p = []
@@ -1459,14 +1478,14 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                             k_max=args.k_max,
                             r_k=args.r_k,
                             gamma=args.gamma,
-                            dial_profile=prof.name,
+                            dial_profile=prof_name,
                             deterministic=False,
                             skill_deterministic=True,
                         )
                         buffer.add_episode(ep)
                         total_env_steps += ep.length
                         eps_p.append(ep)
-                    policy_groups.append((eps_p, fp, sid, prof.name))
+                    policy_groups.append((eps_p, fp, sid, prof_name))
 
             # Vectorized pre-update telemetry pass across all policies in one batch
             use_elite_archive = bool(getattr(args, "use_elite_archive", False))
@@ -1628,7 +1647,8 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                     wm_loss.backward()
                     nn.utils.clip_grad_norm_(wm.trainable_parameters(), 5.0)
                     optimizers["wm"].step()
-                    wm.sync_ema(tau=args.wm_ema_tau)
+                    slow_tau = float(getattr(args, "wm_slow_ema_tau", -1.0))
+                    wm.sync_ema(tau=slow_tau if (stage >= 1 and slow_tau >= 0.0) else args.wm_ema_tau)
                     last_wm_dyn = float(wm_stats.get("wm_dyn", last_wm_dyn))
                     last_wm_cos = float(wm_stats.get("wm_cos", last_wm_cos))
                 wm_ref_every = int(getattr(args, "wm_refresh_every", 10))
@@ -1964,6 +1984,8 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
             wm_imag_arch_h = int(getattr(args, "wm_imag_arch_horizon", 0))
             wm_imag_arch_min_cos = float(getattr(args, "wm_imag_arch_min_cos", 0.50))
             wm_imag_arch_temp = float(getattr(args, "wm_imag_arch_temp", 1.0))
+            wm_imag_arch_direct_w = float(getattr(args, "wm_imag_arch_direct_weight", 1.0))
+            wm_imag_arch_lam = float(getattr(args, "wm_imag_arch_lambda", 1.0))
             use_wm_imag_arch = (wm_imag_arch_h > 0) and (
                 wm_imag_arch_min_cos <= -1.0 or last_wm_cos >= wm_imag_arch_min_cos
             )
@@ -2015,6 +2037,10 @@ def train_phase1(argv: list[str] | None = None) -> dict[str, Any]:
                             div_weight_scale=args.arch_div_scale,
                             wm_curiosity_scale=wm_cur_scale,
                             discrete_temp=wm_imag_arch_temp,
+                            direct_critic_weight=wm_imag_arch_direct_w,
+                            imag_lambda=wm_imag_arch_lam,
+                            continuous_dials=bool(getattr(args, "continuous_dials", False)),
+                            div_mult_max=float(getattr(args, "arch_div_mult_max", 5.0)),
                             profiles=active_profiles,
                         )
                         arch_stats["wm_imag_arch_active"] = 1.0

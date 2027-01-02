@@ -711,7 +711,7 @@ DIAL_PROFILES: tuple[DialProfile, ...] = (
         lambda_skill=0.0,
         skill_mode="none",
         lambda_div=0.0,
-        lambda_peer_div=0.15,
+        lambda_peer_div=0.0,
     ),
     DialProfile(
         name="safe-feasible",
@@ -720,7 +720,7 @@ DIAL_PROFILES: tuple[DialProfile, ...] = (
         lambda_skill=1.0,
         skill_mode="safe_feasible",
         lambda_div=0.0,
-        lambda_peer_div=0.15,
+        lambda_peer_div=0.0,
     ),
     DialProfile(
         name="strategy-explore",
@@ -754,6 +754,7 @@ DIAL_PROFILES: tuple[DialProfile, ...] = (
 DIAL_NAME_TO_PROFILE: dict[str, DialProfile] = {p.name: p for p in DIAL_PROFILES}
 NUM_DIAL_PROFILES: int = len(DIAL_PROFILES)
 DEFAULT_ACTIVE_DIALS: tuple[str, ...] = ("exploit", "safe-feasible", "strategy-explore", "novel-basin")
+DIAL_VEC_DIM: int = 3  # (beta_q in [-0.25, 1.0], lam_feas in [-1, 1], lam_div in [0, 1])
 
 
 def resolve_active_profiles(names: str | Sequence[str] | None) -> tuple[DialProfile, ...]:
@@ -774,11 +775,122 @@ def resolve_active_profiles(names: str | Sequence[str] | None) -> tuple[DialProf
     return tuple(out)
 
 
-class StrategyArchitect(nn.Module):
-    """Node 4: From-scratch Conditional Hypernetwork A_phi(xi, d) -> theta_S.
+def profile_to_dial_vec(prof: DialProfile) -> tuple[float, float, float]:
+    """Convert a discrete DialProfile into its continuous 3D dial vector `(beta_q, lam_feas, lam_div)`."""
+    if prof.skill_mode == "safe_feasible":
+        lam_feas = float(prof.lambda_skill)
+    elif prof.skill_mode == "skill_frontier":
+        lam_feas = -float(prof.lambda_skill)
+    else:
+        lam_feas = 0.0
+    return (float(prof.beta_q), lam_feas, float(prof.lambda_div))
 
-    Maps random latent seed xi ~ N(0, I) and discrete dial profile d in {0..4} directly to
-    hard-norm-bounded 2-layer MLP weights theta_S.
+
+_PROFILE_DIAL_VECS: tuple[tuple[float, float, float], ...] = tuple(
+    profile_to_dial_vec(p) for p in DIAL_PROFILES
+)
+
+
+def dial_ids_to_vec(
+    dials: torch.Tensor | Sequence[int] | Sequence[Sequence[float]],
+    *,
+    device: torch.device | str | None = None,
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """Convert discrete dial indices `[B]` OR continuous dial vectors `[B, 3]` into `[B, 3]` float tensor."""
+    if torch.is_tensor(dials):
+        if dials.ndim == 2 and dials.shape[-1] == DIAL_VEC_DIM:
+            return dials.to(device=device or dials.device, dtype=dtype)
+        idx = dials.long()
+        dev = device or idx.device
+        table = torch.tensor(_PROFILE_DIAL_VECS, device=dev, dtype=dtype)
+        return table[idx.to(dev)]
+    if len(dials) > 0 and isinstance(dials[0], (tuple, list)):
+        return torch.as_tensor(dials, device=device, dtype=dtype)
+    idx = torch.tensor(list(dials), device=device, dtype=torch.long)
+    table = torch.tensor(_PROFILE_DIAL_VECS, device=idx.device, dtype=dtype)
+    return table[idx]
+
+
+def normalize_dial_vec(dial_vec: torch.Tensor) -> torch.Tensor:
+    """Map raw continuous dial vector `(beta_q, lam_feas, lam_div)` smoothly into ~[-1, 1]^3."""
+    b_norm = (dial_vec[..., 0] - 0.375) / 0.625  # [-0.25, 1.0] -> [-1, 1]
+    f_norm = dial_vec[..., 1].clamp(-1.0, 1.0)   # [-1, 1]
+    d_norm = 2.0 * dial_vec[..., 2].clamp(0.0, 1.0) - 1.0  # [0, 1] -> [-1, 1]
+    return torch.stack([b_norm, f_norm, d_norm], dim=-1)
+
+
+def sample_continuous_dials(
+    batch_size: int,
+    *,
+    exploit_frac: float = 0.25,
+    device: torch.device | str = "cpu",
+    dtype: torch.dtype = torch.float32,
+    generator: torch.Generator | None = None,
+) -> torch.Tensor:
+    """Sample continuous dial vectors `[B, 3]` across the Pareto continuum `(beta_q, lam_feas, lam_div)`.
+
+    - Keeps `exploit_frac` (at least 1) anchored at pure `exploit = (-0.25, 0.0, 0.0)` with zero
+      diversity repulsion.
+    - Samples remaining dials using exact arcsine `Beta(0.5, 0.5)` (`sin^2(pi/2 * U)`) with
+      sparse axis masking so pure edges/corners AND smooth interior blends are all covered.
+    """
+    B = max(1, int(batch_size))
+    dev = torch.device(device)
+    n_exp = max(1, min(B, int(round(B * float(exploit_frac)))))
+    out = torch.zeros((B, DIAL_VEC_DIM), device=dev, dtype=dtype)
+    out[:n_exp, 0] = -0.25  # pure exploit anchor: beta_q=-0.25, lam_feas=0, lam_div=0
+
+    n_rem = B - n_exp
+    if n_rem > 0:
+        u = torch.rand((n_rem, 3), device=dev, dtype=dtype, generator=generator)
+        # Exact Beta(0.5, 0.5) (U-shaped on [0, 1]) puts rich coverage at corners AND smoothly across (0, 1)
+        s = torch.sin(0.5 * math.pi * u).pow(2)
+        # Sparse axis masking so single-axis edges & interior blends both occur
+        keep = (torch.rand((n_rem, 3), device=dev, dtype=dtype, generator=generator) < 0.55)
+        none_kept = ~keep.any(dim=-1)
+        if none_kept.any():
+            rand_ax = torch.randint(0, 3, (int(none_kept.sum().item()),), device=dev, generator=generator)
+            keep[none_kept, rand_ax] = True
+        s = s * keep.to(dtype)
+        beta_raw = torch.where(keep[:, 0], -0.25 + 1.25 * s[:, 0], torch.zeros_like(s[:, 0]))
+        feas_raw = s[:, 1]  # [0, 1] safe-feasible continuum
+        div_raw = s[:, 2]   # [0, 1] behavioral/trajectory novelty continuum
+        out[n_exp:, 0] = beta_raw
+        out[n_exp:, 1] = feas_raw
+        out[n_exp:, 2] = div_raw
+    return out
+
+
+def label_continuous_dial(vec: Sequence[float] | torch.Tensor) -> str:
+    """Bucket a continuous 3D dial vector into a concise human-readable telemetry label."""
+    if torch.is_tensor(vec):
+        v = vec.detach().cpu().tolist()
+    else:
+        v = list(vec)
+    b, f, d = float(v[0]), float(v[1]), float(v[2])
+    if b <= 0.05 and abs(f) < 0.25 and d < 0.20:
+        return "exploit"
+    axes = [
+        ("strategy-explore", max(0.0, b)),
+        ("safe-feasible", max(0.0, f)),
+        ("novel-basin", max(0.0, d)),
+    ]
+    axes.sort(key=lambda kv: kv[1], reverse=True)
+    if axes[0][1] < 0.20:
+        return "exploit"
+    if axes[1][1] >= 0.40:
+        return "mixed"
+    return axes[0][0]
+
+
+class StrategyArchitect(nn.Module):
+    """Node 4: Single Conditional Hypernetwork A_phi(xi, c) -> theta_S with FiLM dial conditioning.
+
+    Maps random latent seed xi ~ N(0, I) and continuous dial vector c = (beta_q, lam_feas, lam_div)
+    (or legacy discrete dial index d in {0..4}) directly to hard-norm-bounded 2-layer MLP weights theta_S.
+    FiLM modulation at both trunk layers lets a single hypernetwork cleanly separate exploit and
+    exploration subspaces across the continuous dial manifold without cross-dial gradient collision.
     """
 
     def __init__(
@@ -786,7 +898,7 @@ class StrategyArchitect(nn.Module):
         graph_spec: PolicyGraphSpec,
         *,
         seed_dim: int = 32,
-        dial_embed_dim: int = 16,
+        dial_embed_dim: int = 32,
         hidden_dim: int = 256,
         num_profiles: int = NUM_DIAL_PROFILES,
         max_row_norm: float = 2.0,
@@ -800,15 +912,25 @@ class StrategyArchitect(nn.Module):
         self.max_row_norm = float(max_row_norm)
         self.max_bias = float(max_bias)
 
-        self.dial_emb = nn.Embedding(self.num_profiles, self.dial_embed_dim)
-        self.trunk = nn.Sequential(
-            nn.Linear(self.seed_dim + self.dial_embed_dim, hidden_dim),
-            nn.LayerNorm(hidden_dim),
+        # Continuous dial encoder -> smooth representation for FiLM modulation at every trunk layer
+        self.dial_mlp = nn.Sequential(
+            nn.Linear(DIAL_VEC_DIM, self.dial_embed_dim),
             nn.SiLU(),
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.LayerNorm(hidden_dim),
+            nn.Linear(self.dial_embed_dim, self.dial_embed_dim),
             nn.SiLU(),
         )
+        self.fc1 = nn.Linear(self.seed_dim + self.dial_embed_dim, hidden_dim)
+        self.ln1 = nn.LayerNorm(hidden_dim)
+        self.film1 = nn.Linear(self.dial_embed_dim, 2 * hidden_dim)
+        self.fc2 = nn.Linear(hidden_dim, hidden_dim)
+        self.ln2 = nn.LayerNorm(hidden_dim)
+        self.film2 = nn.Linear(self.dial_embed_dim, 2 * hidden_dim)
+
+        # Initialize FiLM near identity (gamma=0 -> scale 1+0=1, beta=0) for clean early conditioning
+        nn.init.normal_(self.film1.weight, std=0.02)
+        nn.init.zeros_(self.film1.bias)
+        nn.init.normal_(self.film2.weight, std=0.02)
+        nn.init.zeros_(self.film2.bias)
 
         # Per-layer weight & bias synthesis heads so scaling stays clean per layer
         self.weight_heads = nn.ModuleList()
@@ -826,10 +948,22 @@ class StrategyArchitect(nn.Module):
             self.weight_heads.append(w_head)
             self.bias_heads.append(b_head)
 
-    def forward(self, xi: torch.Tensor, dial_ids: torch.Tensor) -> torch.Tensor:
-        """Emit hard-norm-bounded flat strategy parameter vectors theta_S `[B, P]`."""
-        d_vec = self.dial_emb(dial_ids.long())
-        h = self.trunk(torch.cat([xi, d_vec], dim=-1))
+    def forward(self, xi: torch.Tensor, dials: torch.Tensor) -> torch.Tensor:
+        """Emit hard-norm-bounded flat strategy parameter vectors theta_S `[B, P]`.
+
+        `dials` can be either discrete dial indices `[B]` (legacy) or continuous `[B, 3]` vectors.
+        """
+        c_vec = dial_ids_to_vec(dials, device=xi.device, dtype=xi.dtype)  # [B, 3]
+        d_feat = self.dial_mlp(normalize_dial_vec(c_vec))  # [B, dial_embed_dim]
+
+        h = self.ln1(self.fc1(torch.cat([xi, d_feat], dim=-1)))
+        g1, b1 = self.film1(d_feat).chunk(2, dim=-1)
+        h = F.silu(h * (1.0 + g1) + b1)
+
+        h = self.ln2(self.fc2(h))
+        g2, b2 = self.film2(d_feat).chunk(2, dim=-1)
+        h = F.silu(h * (1.0 + g2) + b2)
+
         parts: list[torch.Tensor] = []
         for w_head, b_head in zip(self.weight_heads, self.bias_heads):
             parts.append(w_head(h))
@@ -845,19 +979,19 @@ class StrategyArchitect(nn.Module):
     @torch.no_grad()
     def sample_strategies(
         self,
-        dial_ids: Sequence[int],
+        dials: torch.Tensor | Sequence[int] | Sequence[Sequence[float]],
         *,
         device: torch.device | str = "cpu",
         rng: torch.Generator | None = None,
     ) -> torch.Tensor:
         dev = torch.device(device)
-        B = len(dial_ids)
+        c_vec = dial_ids_to_vec(dials, device=dev, dtype=torch.float32)
+        B = c_vec.shape[0]
         if rng is not None:
             xi = torch.randn((B, self.seed_dim), generator=rng, device=dev, dtype=torch.float32)
         else:
             xi = torch.randn((B, self.seed_dim), device=dev, dtype=torch.float32)
-        d = torch.tensor(list(dial_ids), device=dev, dtype=torch.long)
-        return self.forward(xi, d)
+        return self.forward(xi, c_vec)
 
 
 def _unit_delta_z(dz: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
